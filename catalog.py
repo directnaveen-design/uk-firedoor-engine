@@ -97,6 +97,12 @@ PARTS_CATALOG = {
         "unit": "Unit",
         "unit_price_gbp": 3.20,
     },
+    "SIGN_KEEP_LOCKED_PVC": {
+        "code": "SIGN_KEEP_LOCKED_PVC",
+        "description": "Rigid PVC Fire Door Keep Locked Shut Sign",
+        "unit": "Unit",
+        "unit_price_gbp": 2.40,
+    },
     "SIGN_KEEP_LOCKED": {
         "code": "SIGN_KEEP_LOCKED",
         "description": "Rigid Photoluminescent Fire Door Keep Locked Shut Sign",
