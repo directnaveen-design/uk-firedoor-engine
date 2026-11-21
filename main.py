@@ -296,14 +296,14 @@ async def extract_chunk_with_gemini(
         "1. door_id: keep exact printed ID (e.g. 'CCH-02-05 to CCH-02-07', 'CCH-03-10/A & B'). Do NOT include '(x3 Doors)' or '(Double Door)' inside door_id if avoidable.\n"
         "2. rating: keep exact printed fire rating including trailing S (e.g. FD30, FD30S, FD60, FD60S, FD90, FD90S, FD120, FD120S). Never drop 'S'.\n"
         "3. status: strictly one of 'pass', 'fail', 'no_access', or 'excluded' (use 'excluded' for ON HOLD, ASBESTOS, AIB, or M&E / Fire Alarm ONLY doors).\n"
-        "4. priority_text: survey's own priority words (e.g. 'CRITICAL - P1', 'HIGH - P1', 'MEDIUM - P2', 'REPLACEMENT'), else null.\n"
+        "4. priority_text: copy the survey's EXACT priority words verbatim (e.g. 'CRITICAL - P1', 'CRITICAL FAIL (P0 - REPLACEMENT)', 'HIGH - P1', 'MEDIUM - P2'), else null.\n"
         "5. est_time_minutes: integer TOTAL minutes for the row as printed (e.g. '2 hrs 15 mins' = 135, '4 hrs 30 mins' = 270, '1 hr 45 mins' = 105, '45 mins per door (2 hrs 15 mins total)' = 135), else null.\n"
         "6. client_supplied: true ONLY if the *entire* row has zero contractor-supplied parts. If a door has a client-supplied closer PLUS contractor-supplied drop seal and hinge pads, set client_supplied=false and put ONLY the contractor-supplied items in 'materials' (do NOT include the client-supplied closer in 'materials').\n"
         "7. materials (CRITICAL — MULTI-PART LIST): return a JSON array of ALL contractor-supplied materials required for this row, using exact codes from the CATALOGUE below. Do NOT drop secondary items like closers, hinge pads, drop seals, or signs!\n"
-        "   - EXACT DIMENSION MATCH: 915mm drop-down seal MUST map to DROP_SEAL_915 (NEVER DROP_SEAL_838). 838mm MUST map to DROP_SEAL_838. 1000mm MUST map to DROP_SEAL_1000.\n"
+        "   - EXACT DIMENSION & SPEC MATCH: 915mm drop-down seal MUST map to DROP_SEAL_915 (NEVER DROP_SEAL_838). 838mm -> DROP_SEAL_838. 1000mm -> DROP_SEAL_1000. Rigid PVC Keep Locked -> SIGN_KEEP_LOCKED_PVC; Photoluminescent Keep Locked -> SIGN_KEEP_LOCKED.\n"
         "   - INTUMESCENT STRIP TRADE LENGTHS: Prefer INTUM_STRIP_15X4_2100 or INTUM_STRIP_20X4_2100 (2.1m lengths). Standard single door (5.2m) = 3 lengths per door (so 3 doors = 9 lengths total).\n"
-        "   - FULL DOORSET / BER RULE: If required_works specifies BEYOND ECONOMIC REPAIR / full certified doorset replacement (e.g. FD60S single doorset), include ONLY the matching doorset code (DOORSET_FD60S_SGL, DOORSET_FD30S_SGL, or DOORSET_FD60S_DBL, qty 1) — do NOT list loose hinges, closer, seals, or signs separately.\n"
-        "   - If a required contractor-supplied item has NO matching code in the catalogue, use part_code 'UNMAPPED' with its qty.\n"
+        "   - FULL DOORSET / BER RULE: If required_works specifies BEYOND ECONOMIC REPAIR / full certified doorset replacement (e.g. FD60S or FD30S single doorset), include ONLY the matching doorset code (DOORSET_FD60S_SGL, DOORSET_FD30S_SGL, or DOORSET_FD60S_DBL, qty 1) — do NOT list loose hinges, closer, seals, or signs separately.\n"
+        "   - If a required contractor-supplied item has NO matching code in the catalogue (e.g. bespoke glazing cassette), use part_code 'UNMAPPED' with its qty.\n"
         f"CATALOGUE:\n{catalog_text}\n\n"
         f"{job_level_rule}\n"
         "Return strict JSON:\n"
@@ -367,7 +367,6 @@ def split_grouped_door_id(raw_id: str) -> list[str]:
     if not clean:
         return ["Unknown"]
 
-    # Strip trailing parenthetical annotations like "(x3 Doors)", "(Double Door)", "(Pair)"
     clean = re.sub(r"\s*\([^)]*\)\s*$", "", clean).strip()
     clean = re.sub(r"\s+", " ", clean)
     if not clean:
@@ -388,7 +387,7 @@ def split_grouped_door_id(raw_id: str) -> list[str]:
         base_p, c1, c2 = m_slash_pair.group(1), m_slash_pair.group(2).upper(), m_slash_pair.group(3).upper()
         return [f"{base_p}{c1}", f"{base_p}{c2}"]
 
-    # Pattern 3: Comma or ampersand separated e.g. "FD-12-005A, 005B & 006" or "FD-02-08 & #09"
+    # Pattern 3: Comma or ampersand separated e.g. "MVM-05-12 & MVM-05-13" or "FD-12-005A, 005B & 006"
     if "&" in clean or "," in clean:
         parts = [p.strip().lstrip("#").strip() for p in re.split(r"[&,]", clean) if p.strip()]
         if len(parts) > 1:
@@ -409,15 +408,25 @@ def split_grouped_door_id(raw_id: str) -> list[str]:
 
 
 def map_priority_deterministic(priority_text, findings: str = "", req_works: str = "") -> tuple[str, str]:
-    combined = f"{priority_text or ''} {findings} {req_works}".strip().lower()
-    if any(k in combined for k in ("critical", "p0", "immediate", "beyond economic repair", "doorset replacement", "full replacement")):
-        return "Critical (P0)", ""
-    if any(k in combined for k in ("high", "urgent", "p1", "replacement")):
-        return "High (P1)", ""
-    if any(k in combined for k in ("medium", "standard", "p2")):
-        return "Medium (P2)", ""
-    if any(k in combined for k in ("low", "advisory", "p3")):
-        return "Low (P3)", ""
+    # Preserve the source survey's explicit priority classification first (never silently upgrade P1 to P0)
+    p_low = str(priority_text or "").strip().lower()
+    if p_low:
+        if "p0" in p_low or "immediate" in p_low:
+            return "Critical (P0)", ""
+        if "critical" in p_low and "p1" in p_low:
+            return "Critical (P1)", ""
+        if "p1" in p_low or "high" in p_low or "urgent" in p_low:
+            return "High (P1)", ""
+        if "critical" in p_low:
+            return "Critical (P0)", ""
+        if "p2" in p_low or "medium" in p_low or "standard" in p_low:
+            return "Medium (P2)", ""
+        if "p3" in p_low or "low" in p_low or "advisory" in p_low:
+            return "Low (P3)", ""
+
+    combined = f"{findings} {req_works}".strip().lower()
+    if any(k in combined for k in ("beyond economic repair", "doorset replacement", "full replacement")):
+        return "Critical (P0)", "priority inferred"
     return "Medium (P2)", "priority not stated"
 
 
@@ -437,7 +446,6 @@ def distribute_qty(total_qty: int, count: int) -> list[int]:
         base_q = total_qty // count
         rem_q = total_qty % count
         return [base_q + (1 if idx < rem_q else 0) for idx in range(count)]
-    # Shared single item on a pair (e.g. 1 astragal seal across Leaf A & Leaf B) -> assign to first leaf only
     return [total_qty] + [0] * (count - 1)
 
 
@@ -456,7 +464,6 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> list[dict]:
                 continue
             items.append({"part_code": code, "qty": qty or 1})
     else:
-        # Backwards compatibility if LLM returns single part_code / qty
         code = str(d.get("part_code") or "").strip().upper()
         qty = safe_int(d.get("qty"), 1) or 1
         if code and code != "NO_PARTS_REQ":
@@ -498,7 +505,6 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list]:
         excluded_flag = is_excluded_door(status, findings, req_works)
         raw_materials = normalize_raw_materials(d, client_supplied)
 
-        # Pre-distribute each material's qty across split_ids
         per_door_mats: list[list[dict]] = [[] for _ in range(count)]
         for rm in raw_materials:
             q_dist = distribute_qty(rm["qty"], count)
@@ -520,7 +526,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list]:
                 else:
                     per_door_mats[idx].append({
                         "part_code": "UNMAPPED",
-                        "part_needed": f"UNMAPPED ({code})" if code and code != "UNMAPPED" else "UNMAPPED",
+                        "part_needed": "Bespoke / Specialist Item — Manual Trade Quote Required",
                         "unit": "Item",
                         "qty": q_dist[idx],
                         "unit_cost_gbp": 0.0,
@@ -569,7 +575,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list]:
                 materials_summary = "; ".join(f"{m['qty']}x {m['part_needed']}" for m in mats)
 
             est_m = mins_per_door[idx]
-            remedial_display = f"{req_works} ({prio_note})" if prio_note else req_works
+            remedial_base = f"[Per-Door Split — fit ONLY quantities in Proposed Materials] {req_works}" if count > 1 else req_works
+            remedial_display = f"{remedial_base} ({prio_note})" if prio_note else remedial_base
 
             failed_doors.append({
                 "door_id": single_id,
@@ -667,9 +674,9 @@ async def execute_pipeline(job: ProcessJobRequest):
                 if (missing_time_count / len(failed_doors)) > 0.30:
                     reasons.append(f"{missing_time_count}/{len(failed_doors)} failed doors missing est_time_minutes (>30%).")
                 if unmapped_door_ids:
-                    reasons.append(f"{len(unmapped_door_ids)} door(s) have UNMAPPED parts (£0.00): {', '.join(unmapped_door_ids[:10])}")
+                    reasons.append(f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {', '.join(unmapped_door_ids[:10])}")
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
-                reasons.append(f"Extracted {total_surveyed} doors vs {total_doors_declared} declared in survey.")
+                reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
             needs_review = len(reasons) > 0
 
             total_labour_hrs = round(sum(d["labour_mins"] for d in failed_doors) / 60.0, 2)
@@ -682,7 +689,9 @@ async def execute_pipeline(job: ProcessJobRequest):
                 "survey_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
                 "standard_version": effective_standard,
                 "total_doors_surveyed": total_surveyed,
+                "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
+                "passed_ids": [d["door_id"] for d in passed_doors],
                 "no_access_count": len(no_access_doors),
                 "excluded_count": len(excluded_doors),
                 "no_access_ids": [d["door_id"] for d in no_access_doors],
@@ -735,7 +744,7 @@ async def execute_pipeline(job: ProcessJobRequest):
                 f"📄 Files Ready ({job.job_id})\n"
                 f"Site: {site_name} ({end_client_name})\n"
                 f"Model: {', '.join(models_used)}\n"
-                f"Doors: {total_surveyed} total | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
+                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
                 f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\n"
                 f"{review_line}\n"
                 f"Calling Apps Script..."
@@ -818,4 +827,4 @@ async def start_job(
     if not hmac.compare_digest(x_webhook_secret or "", WEBHOOK_SECRET):
         raise HTTPException(status_code=401, detail="Invalid secret")
     bg.add_task(execute_pipeline, job)
-    return {"status": "accepted", "job_id": job.job_id}
+    return {"status": "accepted", "job_id"}
