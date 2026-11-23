@@ -135,6 +135,12 @@ PARTS_CATALOG = {
     },
 }
 
+DOORSET_CODES = frozenset({
+    "DOORSET_FD60S_SGL",
+    "DOORSET_FD60S_DBL",
+    "DOORSET_FD30S_SGL",
+})
+
 
 def catalog_prompt_summary() -> str:
     lines = []
