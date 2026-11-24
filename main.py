@@ -922,4 +922,268 @@ async def execute_pipeline(job: ProcessJobRequest):
         try:
             stage = "CLAIM_JOB"
             claimed = await claim_job_processing(client, job.job_id)
-        
+                    if not claimed:
+                await send_tg(client, f"ℹ️ Duplicate/already-processing job ignored: {job.job_id}")
+                return
+
+            stage = "DOWNLOAD_PDF"
+            # Server-derived storage path strictly bound to validated job_id
+            server_pdf_path = f"{job.job_id}/survey.pdf"
+            dl_resp = await client.get(
+                f"{SUPABASE_URL}/storage/v1/object/raw-surveys/{server_pdf_path}",
+                headers=sb_headers(content_type=""),
+                timeout=60.0,
+            )
+            dl_resp.raise_for_status()
+            pdf_bytes = dl_resp.content
+
+            stage = "PARSE_EMAIL_RATES"
+            commercial, commercial_warnings = await extract_commercial_from_email(client, job)
+            total_pages, chunks = split_pdf_into_chunks(pdf_bytes, pages_per_chunk=20, overlap=1)
+
+            await send_tg(
+                client,
+                f"🚀 Job Started: {job.job_id}\n"
+                f"Site: {job.building_name}\n"
+                f"PDF: {total_pages} page(s) ({len(chunks)} chunk)\n"
+                f"Rates: £{commercial['hourly_rate']:.2f}/hr | Markup {commercial['material_markup']*100:.1f}% | Fee £{commercial['setup_fee_gbp']:.2f} | VAT {commercial['vat_rate']*100:.0f}%"
+            )
+
+            stage = "AI_EXTRACTION"
+            sem = asyncio.Semaphore(3)
+            raw_chunk_outputs = await asyncio.gather(
+                *(
+                    extract_chunk_with_gemini(client, sem, start_p, c_bytes, idx == 0)
+                    for idx, (start_p, c_bytes) in enumerate(chunks)
+                ),
+                return_exceptions=True,
+            )
+
+            chunk_results = []
+            models_used_set = set()
+            chunk_errors = []
+            for idx, item in enumerate(raw_chunk_outputs):
+                if isinstance(item, Exception):
+                    chunk_errors.append(f"Chunk {idx + 1}: {safe_error_summary(item)}")
+                else:
+                    res, mdl = item
+                    chunk_results.append(res)
+                    models_used_set.add(mdl)
+
+            if not chunk_results:
+                raise RuntimeError("; ".join(chunk_errors) or "All PDF chunks failed extraction.")
+
+            models_used = sorted(models_used_set)
+            first_chunk = chunk_results[0] if chunk_results else {}
+            end_client_name = str(first_chunk.get("end_client_name") or "").strip() or job.client_name
+            contractor_company = str(first_chunk.get("contractor_company") or "").strip() or job.client_name
+            site_name = str(first_chunk.get("site_name") or job.building_name or "Commercial Site").lstrip("–-— ").strip()
+            extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
+            report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
+            display_date = extracted_survey_date or report_generated_at
+            total_doors_declared = safe_int(first_chunk.get("total_doors_declared"), None)
+            effective_standard = resolve_standard_label(first_chunk.get("survey_standard"), job.standard_version)
+
+            all_raw_doors = []
+            for r in chunk_results:
+                all_raw_doors.extend(r.get("doors") or [])
+
+            failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
+            total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(excluded_doors)
+
+            if total_surveyed == 0:
+                raise ValueError("ZeroDoorsError: No fire door inspection records were found in the uploaded PDF.")
+
+            reasons = list(commercial_warnings) + list(proc_warnings)
+            if chunk_errors:
+                reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors[:3])}")
+
+            unmapped_door_ids = [d["door_id"] for d in failed_doors if d["is_unmapped"]]
+            if failed_doors:
+                missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
+                if missing_time_ids:
+                    reasons.append(
+                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) missing est_time_minutes (labour=£0): {', '.join(missing_time_ids[:10])}"
+                    )
+                if unmapped_door_ids:
+                    reasons.append(
+                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {', '.join(unmapped_door_ids[:10])}"
+                    )
+            if total_doors_declared is not None and total_surveyed != total_doors_declared:
+                reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
+            needs_review = len(reasons) > 0
+
+            total_labour_hrs = round(sum(d["labour_mins"] for d in failed_doors) / 60.0, 2)
+            total_base_mat = round(sum(d["total_parts_gbp"] for d in failed_doors), 2)
+
+            b_info = {
+                "contractor_company": contractor_company,
+                "client_company": end_client_name,
+                "building_name": site_name,
+                "survey_date": display_date,
+                "report_generated_at": report_generated_at,
+                "standard_version": effective_standard,
+                "total_doors_surveyed": total_surveyed,
+                "total_doorsets_declared": total_doors_declared,
+                "passed_count": len(passed_doors),
+                "passed_ids": [d["door_id"] for d in passed_doors],
+                "no_access_count": len(no_access_doors),
+                "excluded_count": len(excluded_doors),
+                "no_access_ids": [d["door_id"] for d in no_access_doors],
+                "excluded_doors": excluded_doors,
+                "unmapped_door_ids": unmapped_door_ids,
+                "needs_review": needs_review,
+                "review_reasons": reasons,
+                "hourly_rate": commercial["hourly_rate"],
+                "material_markup": commercial["material_markup"],
+                "setup_fee_gbp": commercial["setup_fee_gbp"],
+                "site_fee": commercial["setup_fee_gbp"],
+                "vat_rate": commercial["vat_rate"],
+            }
+
+            stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
+            xlsx_remote = f"{job.job_id}/UK_FireDoor_Compliance_Pack.xlsx"
+            pdf_remote = f"{job.job_id}/UK_FireDoor_PreWork_Report.pdf"
+
+            with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
+                xlsx_local = os.path.join(tmpdir, f"{job.job_id}.xlsx")
+                pdf_local = os.path.join(tmpdir, f"{job.job_id}.pdf")
+                generate_excel_pack(b_info, failed_doors, xlsx_local)
+                generate_prework_pdf(b_info, failed_doors, pdf_local)
+
+                with open(xlsx_local, "rb") as f:
+                    up_x = await client.post(
+                        f"{SUPABASE_URL}/storage/v1/object/deliverables/{xlsx_remote}",
+                        headers=sb_headers(
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            extra={"x-upsert": "true"},
+                        ),
+                        content=f.read(),
+                        timeout=60.0,
+                    )
+                    up_x.raise_for_status()
+
+                with open(pdf_local, "rb") as f:
+                    up_p = await client.post(
+                        f"{SUPABASE_URL}/storage/v1/object/deliverables/{pdf_remote}",
+                        headers=sb_headers("application/pdf", extra={"x-upsert": "true"}),
+                        content=f.read(),
+                        timeout=60.0,
+                    )
+                    up_p.raise_for_status()
+
+            stage = "UPDATE_DB_COMPLETED"
+            await update_job_status(client, job.job_id, {
+                "status": "completed",
+                "xlsx_url": xlsx_remote,
+                "pdf_url": pdf_remote,
+                "extracted_doors_json": failed_doors,
+            })
+
+            review_line = f"⚠️ REVIEW NEEDED: {'; '.join(reasons[:4])}" if needs_review else "✅ Clean QA (0 unmapped)"
+            await send_tg(
+                client,
+                f"📄 Files Ready ({job.job_id})\n"
+                f"Site: {site_name}\n"
+                f"Model: {', '.join(models_used)}\n"
+                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
+                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\n"
+                f"{review_line}\n"
+                f"Calling Apps Script..."
+            )
+
+            stage = "APPS_SCRIPT_CALLBACK"
+            cb_resp = await client.post(
+                N8N_CALLBACK_URL,
+                json={
+                    "webhook_secret": WEBHOOK_SECRET,
+                    "job_id": job.job_id,
+                    "status": "completed",
+                    "gmail_thread_id": job.gmail_thread_id,
+                    "sender_email": job.sender_email,
+                    "client_name": end_client_name,
+                    "building_name": site_name,
+                    "standard_version": effective_standard,
+                    "total_surveyed": total_surveyed,
+                    "failed_count": len(failed_doors),
+                    "passed_count": len(passed_doors),
+                    "no_access_count": len(no_access_doors),
+                    "excluded_count": len(excluded_doors),
+                    "unmapped_door_ids": unmapped_door_ids,
+                    "needs_review": needs_review,
+                    "reasons": reasons,
+                    "xlsx_path": xlsx_remote,
+                    "pdf_path": pdf_remote,
+                },
+                timeout=60.0,
+            )
+
+            cb_ok = False
+            cb_preview = (cb_resp.text or "").strip()[:300]
+            if cb_resp.status_code < 400:
+                try:
+                    cb_json = cb_resp.json()
+                    cb_ok = isinstance(cb_json, dict) and cb_json.get("ok") is True
+                except Exception:
+                    cb_ok = False
+
+            if not cb_ok:
+                await update_job_status(client, job.job_id, {
+                    "status": "failed",
+                    "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_resp.status_code}: {redact_sensitive(cb_preview)}"[:500],
+                })
+                await send_tg(client, f"❌ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id}:\n{redact_sensitive(cb_preview)}")
+            else:
+                await send_tg(client, f"📤 Callback OK ({cb_resp.status_code}) for {job.job_id}:\n{redact_sensitive(cb_preview)}")
+
+        except Exception as exc:
+            err_msg = safe_error_summary(exc)
+            await send_tg(
+                client,
+                f"🚨 Railway Failed [{stage}]\n"
+                f"Job: {job.job_id}\n"
+                f"Site: {job.building_name}\n"
+                f"Error: {err_msg[:400]}"
+            )
+            try:
+                await update_job_status(client, job.job_id, {
+                    "status": "failed",
+                    "error_message": f"[{stage}] {err_msg}"[:500],
+                })
+            except Exception:
+                pass
+            try:
+                await client.post(
+                    N8N_CALLBACK_URL,
+                    json={
+                        "webhook_secret": WEBHOOK_SECRET,
+                        "job_id": job.job_id,
+                        "status": "failed",
+                        "gmail_thread_id": job.gmail_thread_id,
+                        "sender_email": job.sender_email,
+                        "error": f"[{stage}] {err_msg}"[:300],
+                    },
+                    timeout=30.0,
+                )
+            except Exception:
+                pass
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/api/v1/process-job", status_code=202)
+async def start_job(
+    job: ProcessJobRequest,
+    bg: BackgroundTasks,
+    x_webhook_secret: str = Header(None),
+):
+    if not WEBHOOK_SECRET or len(WEBHOOK_SECRET) < 32:
+        raise HTTPException(status_code=500, detail="Server webhook secret misconfigured")
+    if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret.strip(), WEBHOOK_SECRET):
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    bg.add_task(execute_pipeline, job)
+    return {"status": "accepted", "job_id": job.job_id}
+            
