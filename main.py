@@ -922,7 +922,7 @@ async def execute_pipeline(job: ProcessJobRequest):
         try:
             stage = "CLAIM_JOB"
             claimed = await claim_job_processing(client, job.job_id)
-                    if not claimed:
+            if not claimed:
                 await send_tg(client, f"ℹ️ Duplicate/already-processing job ignored: {job.job_id}")
                 return
 
