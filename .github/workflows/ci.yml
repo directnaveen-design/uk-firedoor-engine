@@ -35,5 +35,6 @@ jobs:
         run: bandit -r catalog.py main.py generators.py -ll
 
       - name: Run regression tests (pytest)
-        run: pytest -v tests/
+        run: python -m pytest -v tests/
+        
 
