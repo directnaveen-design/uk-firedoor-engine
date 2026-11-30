@@ -1,4 +1,5 @@
-# UK Fire Door Remediation Parts Catalog (Standard UK Trade Supply Rates)
+```python
+# UK Fire Door Remediation Parts Catalog (Standard UK Trade Supply Rates — BS 8214:2026 Ready)
 
 PARTS_CATALOG = {
     "DAMPER_600X300_60": {
@@ -25,11 +26,23 @@ PARTS_CATALOG = {
         "unit": "Set",
         "unit_price_gbp": 580.00,
     },
+    "DOORSET_FD30S_DBL": {
+        "code": "DOORSET_FD30S_DBL",
+        "description": "Certified FD30S Double Fire Doorset Replacement (Pre-Hung Assembly)",
+        "unit": "Set",
+        "unit_price_gbp": 950.00,
+    },
     "INTUM_STRIP_15X4_2100": {
         "code": "INTUM_STRIP_15X4_2100",
         "description": "15x4mm Plain Brown Intumescent Strip (2.1m Trade Length)",
         "unit": "Length (2.1m)",
         "unit_price_gbp": 7.35,
+    },
+    "INTUM_STRIP_15X4_SMOKE_2100": {
+        "code": "INTUM_STRIP_15X4_SMOKE_2100",
+        "description": "15x4mm FD30S Intumescent & Cold Smoke Brush Strip (2.1m Trade Length)",
+        "unit": "Length (2.1m)",
+        "unit_price_gbp": 8.40,
     },
     "INTUM_STRIP_20X4_2100": {
         "code": "INTUM_STRIP_20X4_2100",
@@ -39,13 +52,13 @@ PARTS_CATALOG = {
     },
     "INTUM_STRIP_15X4": {
         "code": "INTUM_STRIP_15X4",
-        "description": "15x4mm Plain Brown Intumescent Strip (Per Metre)",
+        "description": "15x4mm Plain Brown Intumescent Strip (Per Metre, whole metres only)",
         "unit": "Metre",
         "unit_price_gbp": 3.50,
     },
     "INTUM_STRIP_20X4": {
         "code": "INTUM_STRIP_20X4",
-        "description": "20x4mm FD60 Intumescent & Cold Smoke Brush Strip (Per Metre)",
+        "description": "20x4mm FD60 Intumescent & Cold Smoke Brush Strip (Per Metre, whole metres only)",
         "unit": "Metre",
         "unit_price_gbp": 4.80,
     },
@@ -54,6 +67,12 @@ PARTS_CATALOG = {
         "description": "1mm Graphite Intumescent Hinge Pad",
         "unit": "Pad",
         "unit_price_gbp": 1.25,
+    },
+    "HINGE_GRADE13_EACH": {
+        "code": "HINGE_GRADE13_EACH",
+        "description": "Grade 13 Fire-Rated Ball Bearing Butt Hinge (Single)",
+        "unit": "Each",
+        "unit_price_gbp": 7.25,
     },
     "HINGE_GRADE13_PAIR": {
         "code": "HINGE_GRADE13_PAIR",
@@ -139,13 +158,17 @@ DOORSET_CODES = frozenset({
     "DOORSET_FD60S_SGL",
     "DOORSET_FD60S_DBL",
     "DOORSET_FD30S_SGL",
+    "DOORSET_FD30S_DBL",
 })
 
 
 def catalog_prompt_summary() -> str:
-    lines = []
+    lines = [
+        "NOTE: Prefer 2.1m trade length strips (INTUM_STRIP_*_2100) over per-metre SKUs, and use HINGE_GRADE13_EACH for odd hinge counts (e.g., 3 hinges)."
+    ]
     for code, item in PARTS_CATALOG.items():
         lines.append(
             f"- {code}: {item['description']} (Unit: {item['unit']}, £{item['unit_price_gbp']:.2f})"
         )
     return "\n".join(lines)
+```
