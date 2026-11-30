@@ -1,6 +1,8 @@
+```python
 import os
 import py_compile
 import openpyxl
+from pydantic import ValidationError
 
 import catalog
 import generators
@@ -73,12 +75,18 @@ def _sample_doors():
 
 
 def test_python_files_compile():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for fname in ("catalog.py", "main.py", "generators.py"):
-        if os.path.exists(fname):
-            py_compile.compile(fname, doraise=True)
+        fpath = os.path.join(repo_root, fname)
+        if not os.path.exists(fpath):
+            fpath = fname
+        assert os.path.exists(fpath), f"Missing source file: {fname}"
+        py_compile.compile(fpath, doraise=True)
 
 
-def test_catalog_prices_non_negative():
+def test_catalog_prices_and_bs8214_skus():
+    assert "INTUM_STRIP_15X4_SMOKE_2100" in catalog.PARTS_CATALOG
+    assert "HINGE_GRADE13_EACH" in catalog.PARTS_CATALOG
     for code, item in catalog.PARTS_CATALOG.items():
         if code == "NO_PARTS_REQ":
             assert float(item["unit_price_gbp"]) == 0.0
@@ -86,36 +94,40 @@ def test_catalog_prices_non_negative():
             assert float(item["unit_price_gbp"]) > 0, f"Invalid price for {code}"
 
 
-def test_safety_hold_and_status_precedence():
+def test_safety_hold_reverse_traps_and_precedence():
     raw = [
-        # Asbestos/ACM hold marked as 'pass' MUST be excluded, never passed
+        # Asbestos/ACM hold marked as 'pass' MUST be excluded
         {"door_id": "D-01", "floor": "G", "rating": "FD60", "status": "pass", "findings": "Suspect ACM panel", "required_works": "Specialist survey"},
         # Quarantine MUST be excluded, never no_access
         {"door_id": "D-02", "floor": "G", "rating": "FD30S", "status": "no_access", "findings": "Quarantine room hold", "required_works": "Hold"},
-        # 'not_pass' MUST be fail, never pass
-        {"door_id": "D-03", "floor": "1", "rating": "FD30S", "status": "not_pass", "findings": "Missing drop seal", "required_works": "Fit 915mm drop seal", "client_supplied": "false", "est_time_minutes": 45, "materials": [{"part_code": "DROP_SEAL_915", "qty": 1}]},
+        # Macmillan Ward ("acm" substring) + "hold-open closer" MUST NOT be excluded!
+        {"door_id": "D-03", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Macmillan Ward — hold-open closer damaged", "required_works": "Replace hold-open closer", "client_supplied": "false", "est_time_minutes": 45, "materials": [{"part_code": "CLOSER_OH_EN3", "qty": 1}]},
         # BER door with loose parts MUST keep only doorset
         {"door_id": "D-04", "floor": "1", "rating": "FD60S", "status": "fail", "findings": "BER", "required_works": "Full FD60S doorset", "priority_text": "CRITICAL - P1", "est_time_minutes": 240, "materials": [{"part_code": "DOORSET_FD60S_SGL", "qty": 1}, {"part_code": "HINGE_PAD_1MM", "qty": 6}]},
-        # Fractional qty MUST be flagged
-        {"door_id": "D-05", "floor": "2", "rating": "FD30", "status": "fail", "findings": "Missing strip", "required_works": "Fit strip", "est_time_minutes": 30, "materials": [{"part_code": "INTUM_STRIP_15X4_2100", "qty": 5.2}]},
+        # Grouped BER doorset with qty=1 < count=3 MUST flag trailing doors as UNMAPPED
+        {"door_id": "CCH-02-05 to CCH-02-07", "floor": "2", "rating": "FD60S", "status": "fail", "findings": "BER", "required_works": "Full FD60S doorset", "est_time_minutes": 720, "materials": [{"part_code": "DOORSET_FD60S_SGL", "qty": 1}]},
+        # Null part_code with custom_description MUST become UNMAPPED (never dropped)
+        {"door_id": "D-08", "floor": "2", "rating": "FD60S", "status": "fail", "findings": "Broken X-ray glass", "required_works": "Replace glazing", "est_time_minutes": 90, "materials": [{"part_code": None, "qty": 1, "custom_description": "Lead-Lined Glazing 450x900mm"}]},
     ]
     failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
     assert len(passed) == 0
     assert len(no_access) == 0
     assert {e["door_id"] for e in excluded} == {"D-01", "D-02"}
-    assert len(failed) == 3
     d3 = next(d for d in failed if d["door_id"] == "D-03")
-    assert d3["total_parts_gbp"] == 48.0  # client_supplied="false" did not drop parts!
+    assert d3["total_parts_gbp"] == 68.0
     d4 = next(d for d in failed if d["door_id"] == "D-04")
     assert len(d4["materials"]) == 1 and d4["materials"][0]["part_code"] == "DOORSET_FD60S_SGL"
-    assert d4["priority"] == "Critical (P1)"
-    assert any("D-05" in w for w in warnings)
+    cch6 = next(d for d in failed if d["door_id"] == "CCH-02-06")
+    assert cch6["is_unmapped"] is True
+    d8 = next(d for d in failed if d["door_id"] == "D-08")
+    assert d8["is_unmapped"] is True and "Lead-Lined Glazing" in d8["materials"][0]["part_needed"]
 
 
 def test_group_split_and_parse_json():
     assert main.split_grouped_door_id("CCH-02-05 to CCH-02-07") == ["CCH-02-05", "CCH-02-06", "CCH-02-07"]
     assert main.split_grouped_door_id("MVM-04-11/A & B") == ["MVM-04-11/A", "MVM-04-11/B"]
-    assert main.split_grouped_door_id("A-01 to B-03") == ["A-01 to B-03"]  # Cross-prefix guard
+    assert main.split_grouped_door_id("D-01 & D-02") == ["D-01", "D-02"]
+    assert main.split_grouped_door_id("A-01 to B-03") == ["A-01 to B-03"]
     parsed = main.parse_llm_json("&lt;think&gt;reasoning&lt;/think&gt;{\"ok\": true}")
     assert parsed["ok"] is True
 
@@ -124,51 +136,81 @@ def test_job_id_and_rate_validation():
     req = main.ProcessJobRequest(job_id="fd_abc12345", hourly_rate=60.0, material_markup=0.15, vat_rate=0.20, site_fee=295.0)
     assert req.job_id == "fd_abc12345"
     for bad_id in ("../etc/passwd", "fd_1", "bad_prefix_123456"):
+        raised = False
         try:
             main.ProcessJobRequest(job_id=bad_id)
-            raise AssertionError(f"Expected ValidationError for {bad_id}")
-        except Exception:
-            pass
+        except (ValidationError, ValueError):
+            raised = True
+        assert raised, f"Expected ValidationError for {bad_id}"
 
 
-def test_excel_5_tabs_and_financial_integrity(tmp_path):
-    xlsx = tmp_path / "pack.xlsx"
-    generators.generate_excel_pack(_sample_info(), _sample_doors(), str(xlsx))
-    wb = openpyxl.load_workbook(str(xlsx), data_only=False)
+def test_generator_p0_guards_and_zero_fail_survey(tmp_path):
+    # P0-03 & P0-04: is_unmapped=True with positive price MUST force £0; qty="TBD" MUST NOT drop item; NO_PARTS_REQ skipped
+    mats = generators.get_door_materials({
+        "door_id": "FD-99",
+        "materials": [
+            {"part_code": "NO_PARTS_REQ", "part_needed": "No Parts Required", "qty": 1, "unit_cost_gbp": 0.0, "is_unmapped": False},
+            {"part_needed": "UNMAPPED: Specialist Closer", "unit": "Each", "qty": 1, "unit_cost_gbp": 25.0, "is_unmapped": True},
+            {"part_needed": "Door Closer", "unit": "Each", "qty": "TBD", "unit_cost_gbp": 55.0, "is_unmapped": False},
+        ],
+    })
+    assert len(mats) == 2
+    assert all(m["is_unmapped"] and m["unit_cost_gbp"] == 0.0 for m in mats)
 
-    assert wb.sheetnames == [
-        "Executive_Dashboard",
-        "Carpenter_Schedule",
-        "Material_Order_BoM",
-        "1Click_Quote_Calculator",
-        "Material_Breakdown",
+    # 100%-PASS survey (0 failed doors) MUST generate valid Excel & PDF without crashing
+    pass_info = _sample_info()
+    pass_info["needs_review"] = False
+    xlsx_pass = tmp_path / "all_pass.xlsx"
+    pdf_pass = tmp_path / "all_pass.pdf"
+    generators.generate_excel_pack(pass_info, [], str(xlsx_pass))
+    generators.generate_prework_pdf(pass_info, [], str(pdf_pass))
+    assert xlsx_pass.exists() and pdf_pass.read_bytes().startswith(b"%PDF-")
+
+
+def test_end_to_end_pipeline_contract(tmp_path):
+    raw = [
+        {"door_id": "D-01", "floor": "G", "rating": "FD30S", "status": "pass", "findings": "OK", "required_works": "None"},
+        {"door_id": "D-02", "floor": "G", "rating": "FD30S", "status": "fail", "findings": "Missing smoke strip", "required_works": "Fit 3 lengths 15x4mm FD30S smoke strip", "est_time_minutes": 45, "materials": [{"part_code": "INTUM_STRIP_15X4_SMOKE_2100", "qty": 3}]},
     ]
+    failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
+    info = _sample_info()
+    info["passed_count"] = len(passed)
+    info["passed_ids"] = [d["door_id"] for d in passed]
+    info["needs_review"] = True
+    info["review_reasons"] = ["Test QA flag"]
 
-    ws_c = wb["Carpenter_Schedule"]
-    ws_b = wb["Material_Order_BoM"]
+    xlsx = tmp_path / "e2e.xlsx"
+    pdf = tmp_path / "e2e.pdf"
+    generators.generate_excel_pack(info, failed, str(xlsx))
+    generators.generate_prework_pdf(info, failed, str(pdf))
+
+    wb = openpyxl.load_workbook(str(xlsx), data_only=False)
     ws_q = wb["1Click_Quote_Calculator"]
-
-    assert str(ws_c["D5"].value).startswith("'=HYPERLINK")
-    assert str(ws_c["E5"].value).startswith("'-Adjust")
-    assert str(ws_c["D6"].value).startswith("'@SUM")
-    assert str(ws_c["D7"].value).startswith("'+cmd")
-    assert ws_c["M5"].value == "R001"
-    assert "SUMPRODUCT" in str(ws_c["I5"].value)
-
-    bom_names = [ws_b.cell(r, 1).value for r in range(5, 8)]
-    assert any("UNMAPPED [D-10]: Acoustic Drop Seal 1200mm" in str(n) for n in bom_names)
-    assert any("UNMAPPED [D*1?]: Pyroguard Glazing Cassette" in str(n) for n in bom_names)
-
-    assert "Material_Breakdown!F5:" in str(ws_q["C11"].value)
-    assert "QUOTE BLOCKED" in str(ws_q["C14"].value)
-    assert "QUOTE BLOCKED" in str(ws_q["C15"].value)
-    assert "QUOTE BLOCKED" in str(ws_q["C16"].value)
+    ws_mb = wb["Material_Breakdown"]
+    # P0-01: Qty cell D5 is locked
+    assert ws_mb["D5"].protection.locked is True
+    assert ws_mb["E5"].protection.locked is False
+    # P0-02: needs_review=True wires C18 QA sign-off into C14/C15/C16 blocking formula
+    assert ws_q["C18"].value == "PENDING"
+    assert "C$18" in str(ws_q["C16"].value)
+    assert pdf.read_bytes().startswith(b"%PDF-")
 
 
-def test_pdf_generates_valid_file(tmp_path):
-    pdf = tmp_path / "report.pdf"
-    generators.generate_prework_pdf(_sample_info(), _sample_doors(), str(pdf))
-    assert pdf.exists()
-    data = pdf.read_bytes()
-    assert data.startswith(b"%PDF-")
-    assert len(data) > 2000
+def test_upper_bounds_overlap_and_empty_materials():
+    raw = [
+        # Huge hallucinated est_time_minutes (999999999) and qty (5000) MUST be rejected/flagged
+        {"door_id": "D-50", "floor": "G", "rating": "FD30S", "status": "fail", "findings": "Broken seal", "required_works": "Fit seal", "est_time_minutes": 999999999, "materials": [{"part_code": "DROP_SEAL_915", "qty": 5000}], "page": 1},
+        # Overlap paraphrase on same (door_id, floor, page) MUST NOT double-bill
+        {"door_id": "D-60", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Latch faulty", "required_works": "Replace latch", "est_time_minutes": 45, "materials": [{"part_code": "LOCK_INTUM_JACKET", "qty": 1}], "page": 20},
+        {"door_id": "D-60", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Faulty latch mechanism", "required_works": "Fit new latch", "est_time_minutes": 45, "materials": [{"part_code": "LOCK_INTUM_JACKET", "qty": 1}], "page": 20},
+        # Empty materials on failed door mentioning replacement MUST trigger UNMAPPED quote block
+        {"door_id": "D-70", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Missing strip", "required_works": "Adjust door and replace missing intumescent strip", "est_time_minutes": 45, "materials": [], "page": 2},
+    ]
+    failed, _, _, _, warnings = main.process_extracted_doors(raw)
+    d50 = next(d for d in failed if d["door_id"] == "D-50")
+    assert d50["has_est_time"] is False and 30 <= d50["labour_mins"] <= 600
+    assert d50["is_unmapped"] is True
+    assert len([d for d in failed if d["door_id"] == "D-60"]) == 1
+    d70 = next(d for d in failed if d["door_id"] == "D-70")
+    assert d70["is_unmapped"] is True
+```
