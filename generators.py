@@ -1,3 +1,4 @@
+```python
 import math
 import os
 import re
@@ -6,6 +7,7 @@ from xml.sax.saxutils import escape
 import openpyxl
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, Protection
+from openpyxl.worksheet.datavalidation import DataValidation
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib import colors
 from reportlab.pdfgen import canvas as rl_canvas
@@ -18,7 +20,7 @@ DEFAULT_TALLY_URL = "https://tally.so/r/BEdLx4"
 def _resolve_tally_url() -> str:
     raw = (os.getenv("TALLY_FORM_URL") or DEFAULT_TALLY_URL).strip()
     parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme == "https" and parsed.netloc and "google.com" not in parsed.netloc.lower():
+    if parsed.scheme == "https" and parsed.netloc.lower() in ("tally.so", "tally.app"):
         return raw.split("?")[0]
     return DEFAULT_TALLY_URL
 
@@ -48,10 +50,11 @@ def build_tally_link(building: str, door_id: str, defect: str) -> str:
 
 
 def safe_plain_text(val, default: str = "") -> str:
-    """Normalize control chars and whitespace for non-Excel outputs (e.g. PDF)."""
+    """Normalize control chars, stray HTML entity semicolons, and whitespace."""
     if val is None:
         return default
     s = _CTRL_RE.sub(" ", str(val)).strip()
+    s = re.sub(r"\b(R&D|M&E);", r"\1", s)
     return s if s else default
 
 
@@ -80,7 +83,23 @@ def _safe_float(val, default: float = 0.0) -> float:
         return default
 
 
+def _parse_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val == 1
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no", "null", "none", ""):
+            return False
+    return default
+
+
 def _safe_int(val, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
     try:
         f = float(val)
         if not math.isfinite(f):
@@ -90,20 +109,38 @@ def _safe_int(val, default: int = 0) -> int:
         return default
 
 
+def _parse_strict_qty(val) -> tuple[int | None, bool]:
+    if val is None or isinstance(val, bool):
+        return None, True
+    try:
+        f = float(val)
+        if not math.isfinite(f) or f <= 0 or not f.is_integer():
+            return None, True
+        return int(f), False
+    except (ValueError, TypeError):
+        return None, True
+
+
 def normalize_material_display(name: str, is_unmapped: bool, door_id: str = "") -> str:
     raw = safe_plain_text(name, "")
     if is_unmapped or "UNMAPPED" in raw.upper() or "MANUAL TRADE QUOTE" in raw.upper():
-        cleaned = re.sub(
-            r"^(?:UNMAPPED\s*[:\-–—]?\s*|Bespoke\s*/\s*Specialist\s*Item\s*[—\-–:]?\s*|Manual\s*Trade\s*Quote\s*Required\s*)",
-            "",
-            raw,
-            flags=re.IGNORECASE,
-        ).strip(" :—–-")
-        cleaned = re.sub(r"\s*[—\-–]\s*Manual Trade Quote Required$", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"^UNMAPPED(?:\s*\[[^\]]*\])?\s*[:\-–—]?\s*", "", raw, flags=re.IGNORECASE)
+        cleaned = re.sub(r"Bespoke\s*/\s*Specialist\s*Item", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"Manual\s*Trade\s*Quote\s*Required", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^[\s:—–-]+|[\s:—–-]+$", "", cleaned).strip()
         spec = cleaned if cleaned else "Bespoke / Specialist Item"
         door_tag = safe_plain_text(door_id, "Unknown")
         return f"UNMAPPED [{door_tag}]: {spec} — Manual Trade Quote Required"
     return raw if raw else UNMAPPED_LABEL
+
+
+_LABOUR_ONLY_SENTINELS = frozenset({
+    "no parts required",
+    "no_parts_req",
+    "client-supplied (labour only)",
+    "labour only — no parts required",
+    "labour only",
+})
 
 
 def get_door_materials(d: dict) -> list[dict]:
@@ -115,16 +152,24 @@ def get_door_materials(d: dict) -> list[dict]:
             if not isinstance(m, dict):
                 continue
             raw_name = safe_plain_text(m.get("part_needed"), UNMAPPED_LABEL)
+            code_low = safe_plain_text(m.get("part_code"), "").lower()
+            if raw_name.lower() in _LABOUR_ONLY_SENTINELS or code_low == "no_parts_req":
+                continue
             is_unm = (
-                bool(m.get("is_unmapped", False))
+                _parse_bool(m.get("is_unmapped", False))
                 or "UNMAPPED" in raw_name.upper()
                 or "MANUAL TRADE QUOTE" in raw_name.upper()
             )
-            qty = _safe_int(m.get("qty", 0), 0)
+            qty, bad_qty = _parse_strict_qty(m.get("qty"))
             unit_cost = _safe_float(m.get("unit_cost_gbp", 0.0), 0.0)
-            if qty <= 0:
-                continue
-            if unit_cost <= 0:
+            if bad_qty or qty is None:
+                # Never silently drop malformed/TBD/fractional required materials — force QUOTE BLOCKED
+                is_unm = True
+                qty = 1
+                unit_cost = 0.0
+                raw_name = f"UNMAPPED: {raw_name} (Invalid Qty: {m.get('qty')})"
+            if is_unm or unit_cost <= 0:
+                # Force £0.00 on unmapped items so pre-filled estimates cannot bypass QUOTE BLOCKED
                 is_unm = True
                 unit_cost = 0.0
             out.append({
@@ -137,16 +182,18 @@ def get_door_materials(d: dict) -> list[dict]:
         return out
 
     part_name = safe_plain_text(d.get("part_needed"), UNMAPPED_LABEL)
+    if part_name.lower() in _LABOUR_ONLY_SENTINELS or safe_plain_text(d.get("part_code"), "").lower() == "no_parts_req":
+        return []
     is_unm = (
-        bool(d.get("is_unmapped", False))
+        _parse_bool(d.get("is_unmapped", False))
         or "UNMAPPED" in part_name.upper()
         or "MANUAL TRADE QUOTE" in part_name.upper()
     )
-    qty = _safe_int(d.get("qty", 0), 0)
+    qty, bad_qty = _parse_strict_qty(d.get("qty"))
     unit_cost = _safe_float(d.get("unit_cost_gbp", 0.0), 0.0)
-    if qty <= 0 or part_name in ("No Parts Required", "Client-Supplied (Labour Only)"):
+    if bad_qty or qty is None:
         return []
-    if unit_cost <= 0:
+    if is_unm or unit_cost <= 0:
         is_unm = True
         unit_cost = 0.0
     return [{
@@ -226,11 +273,11 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
             ))
             if m["is_unmapped"] or m["unit_cost_gbp"] <= 0:
                 has_unmapped_any = True
-            part_key = (part_excel, unit_excel)
+            part_key = (part_excel.casefold(), unit_excel.casefold())
             if part_key not in unique_parts:
-                unique_parts[part_key] = m["is_unmapped"]
+                unique_parts[part_key] = [part_excel, unit_excel, m["is_unmapped"]]
             else:
-                unique_parts[part_key] = unique_parts[part_key] or m["is_unmapped"]
+                unique_parts[part_key][2] = unique_parts[part_key][2] or m["is_unmapped"]
 
     # Dynamic formula ceilings so large 500+ door surveys never drop rows
     carp_max_row = max(500, 5 + len(doors) + 50)
@@ -238,10 +285,23 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 
     # Cross-platform unpriced/invalid price counter (catches 0, negative, blank, or text like "TBD")
     unpriced_expr = (
-        f"SUMPRODUCT((ISNUMBER(Material_Breakdown!$D$5:$D${mb_max_row}))"
-        f"*(Material_Breakdown!$D$5:$D${mb_max_row}>0)"
-        f"*(((NOT(ISNUMBER(Material_Breakdown!$E$5:$E${mb_max_row})))"
-        f"+(Material_Breakdown!$E$5:$E${mb_max_row}<=0))>0))"
+        f'SUMPRODUCT((Material_Breakdown!$B$5:$B${mb_max_row}<>"")'
+        f'*(((NOT(ISNUMBER(Material_Breakdown!$D$5:$D${mb_max_row})))'
+        f'+(Material_Breakdown!$D$5:$D${mb_max_row}<=0)'
+        f'+NOT(ISNUMBER(Material_Breakdown!$E$5:$E${mb_max_row}))'
+        f'+(Material_Breakdown!$E$5:$E${mb_max_row}<=0))>0))'
+    )
+    needs_review_flag = _parse_bool(building_info.get("needs_review", False))
+    rate_bad_expr = (
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$5)),'1Click_Quote_Calculator'!$C$5<=0,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$6)),'1Click_Quote_Calculator'!$C$6<0,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$7)),'1Click_Quote_Calculator'!$C$7<0,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$13)),'1Click_Quote_Calculator'!$C$13<0"
+    )
+    qa_block_expr = (
+        f'OR({unpriced_expr}>0, UPPER(TRIM(\'1Click_Quote_Calculator\'!$C$18))<>"APPROVED", {rate_bad_expr})'
+        if needs_review_flag else
+        f"OR({unpriced_expr}>0, {rate_bad_expr})"
     )
 
     # =========================================================================
@@ -259,10 +319,12 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         f'=IF({unpriced_expr}>0,'
         f'"QUOTE BLOCKED — ESTIMATOR REVIEW REQUIRED: "&{unpriced_expr}'
         f'&" item(s) unpriced or invalid in Material_Breakdown — enter valid positive trade price (> £0) to unlock.",'
-        f'"OK: All active remedial materials priced from UK trade catalogue.")'
+        f'IF({qa_block_expr},'
+        f'"QUOTE BLOCKED — QA REVIEW FLAGS ACTIVE: Verify PDF review flags & type APPROVED in 1Click_Quote_Calculator!C18 to unlock.",'
+        f'"OK: All active remedial materials priced and QA verified."))'
     )
-    ws_dash["B6"].fill = p1_fill if has_unmapped_any else p3_fill
-    ws_dash["B6"].font = warn_font if has_unmapped_any else ok_font
+    ws_dash["B6"].fill = p1_fill if (has_unmapped_any or needs_review_flag) else p3_fill
+    ws_dash["B6"].font = warn_font if (has_unmapped_any or needs_review_flag) else ok_font
     ws_dash["B6"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws_dash["B6"].border = border
     ws_dash["C6"].border = border
@@ -301,7 +363,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ("No Access (Re-Book Required)", _safe_int(building_info.get("no_access_count", 0), 0)),
         ("Excluded / On Hold (Asbestos / M&E / IPC)", _safe_int(building_info.get("excluded_count", len(excluded_doors)), len(excluded_doors))),
         ("Critical Priority (P0 / Critical P1)", f'=COUNTIF(Carpenter_Schedule!K5:K{carp_max_row}, "Critical*")'),
-        ("High Priority (P1 - Urgent)", f'=COUNTIF(Carpenter_Schedule!K5:K{carp_max_row}, "High (P1)")'),
+        ("High Priority (P1 - Urgent)", f'=COUNTIF(Carpenter_Schedule!K5:K{carp_max_row}, "*High*")'),
         ("Medium Priority (P2 - Standard)", f'=COUNTIF(Carpenter_Schedule!K5:K{carp_max_row}, "Medium (P2)")'),
         ("Low Priority (P3 - Advisory)", f'=COUNTIF(Carpenter_Schedule!K5:K{carp_max_row}, "Low (P3)")'),
         ("Total Estimated Joinery Labour (Hours)", f"=ROUND(SUM(Carpenter_Schedule!J5:J{carp_max_row})/60, 2)"),
@@ -448,6 +510,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     col_widths = [20, 16, 10, 34, 38, 46, 10, 16, 14, 13, 15, 22, 10]
     for idx, w in enumerate(col_widths, start=1):
         ws_carp.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
+    ws_carp.protection.sheet = True
 
     # =========================================================================
     # TAB 3: Material_Order_BoM (100% live-linked to Material_Breakdown!F)
@@ -470,8 +533,8 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = border
 
-    parts_list = list(unique_parts.items()) or [(("No Catalogue Materials Required", "Unit"), False)]
-    for idx, ((p_name, p_unit), is_unm) in enumerate(parts_list):
+    parts_list = list(unique_parts.values()) or [["No Catalogue Materials Required", "Unit", False]]
+    for idx, (p_name, p_unit, is_unm) in enumerate(parts_list):
         r = 5 + idx
         c_name = ws_bom.cell(r, 1, p_name)
         c_name.border = border
@@ -551,10 +614,12 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         f'=IF({unpriced_expr}>0,'
         f'"QUOTE BLOCKED: "&{unpriced_expr}'
         f'&" unpriced or invalid item(s) in Material_Breakdown — enter valid positive trade cost (> £0) to unlock!",'
-        f'"OK: All material line items priced from catalogue / estimator.")'
+        f'IF({qa_block_expr},'
+        f'"QUOTE BLOCKED — QA FLAGS ACTIVE: Review PDF flags and type APPROVED in cell C18 below to unlock.",'
+        f'"OK: All material line items priced and QA verified."))'
     )
-    ws_q["B3"].fill = p1_fill if has_unmapped_any else p3_fill
-    ws_q["B3"].font = warn_font if has_unmapped_any else ok_font
+    ws_q["B3"].fill = p1_fill if (has_unmapped_any or needs_review_flag) else p3_fill
+    ws_q["B3"].font = warn_font if (has_unmapped_any or needs_review_flag) else ok_font
     ws_q["B3"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws_q["B3"].border = border
     ws_q["C3"].border = border
@@ -567,10 +632,10 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ws_q[col].font = white_bold
         ws_q[col].border = border
 
-    hourly_rate = _safe_float(building_info.get("hourly_rate", 55.0), 55.0)
-    material_markup = _safe_float(building_info.get("material_markup", 0.15), 0.15)
-    vat_rate = _safe_float(building_info.get("vat_rate", 0.20), 0.20)
-    site_fee = _safe_float(building_info.get("site_fee", 0.0), 0.0)
+    hourly_rate = max(1.0, min(500.0, _safe_float(building_info.get("hourly_rate", 55.0), 55.0)))
+    material_markup = max(0.0, min(1.0, _safe_float(building_info.get("material_markup", 0.15), 0.15)))
+    vat_rate = max(0.0, min(0.50, _safe_float(building_info.get("vat_rate", 0.20), 0.20)))
+    site_fee = max(0.0, min(50000.0, _safe_float(building_info.get("site_fee", 0.0), 0.0)))
 
     quote_rows = [
         ("Joiner Hourly Rate (\u00a3/hr)", hourly_rate, GBP_FMT, True),
@@ -584,9 +649,9 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ("Base Material Cost (\u00a3)", f"=SUM(Material_Breakdown!F5:F{mb_max_row})", GBP_FMT, False),
         ("Material Total with Markup (\u00a3)", "=ROUND(C11*(1+C6), 2)", GBP_FMT, False),
         ("Site Setup / Admin Fee (GBP)", site_fee, GBP_FMT, True),
-        ("NET QUOTE SUBTOTAL (Excl. VAT)", f'=IF({unpriced_expr}>0, "QUOTE BLOCKED", C10+C12+C13)', GBP_FMT, False),
-        ("UK VAT Amount (\u00a3)", f'=IF({unpriced_expr}>0, "QUOTE BLOCKED", ROUND(C14*C7, 2))', GBP_FMT, False),
-        ("GROSS CLIENT QUOTE (Incl. VAT)", f'=IF({unpriced_expr}>0, "QUOTE BLOCKED — PRICE UNPRICED ITEMS", C14+C15)', GBP_FMT, False),
+        ("NET QUOTE SUBTOTAL (Excl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", C10+C12+C13)', GBP_FMT, False),
+        ("UK VAT Amount (\u00a3)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", ROUND(C14*C7, 2))', GBP_FMT, False),
+        ("GROSS CLIENT QUOTE (Incl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED — REVIEW / PRICE ITEMS", C14+C15)', GBP_FMT, False),
     ]
     for offset, (label, val, num_fmt, is_input) in enumerate(quote_rows):
         r = 5 + offset
@@ -631,6 +696,27 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 
     ws_q.column_dimensions["B"].width = 44
     ws_q.column_dimensions["C"].width = 38
+    dv_rate = DataValidation(type="decimal", operator="between", formula1="0.01", formula2="500", allow_blank=False)
+    dv_pct = DataValidation(type="decimal", operator="between", formula1="0", formula2="1", allow_blank=False)
+    dv_fee = DataValidation(type="decimal", operator="between", formula1="0", formula2="50000", allow_blank=False)
+    ws_q.add_data_validation(dv_rate)
+    ws_q.add_data_validation(dv_pct)
+    ws_q.add_data_validation(dv_fee)
+    dv_rate.add(ws_q["C5"])
+    dv_pct.add(ws_q["C6"])
+    dv_pct.add(ws_q["C7"])
+    dv_fee.add(ws_q["C13"])
+
+    ws_q["B18"] = "Estimator QA Sign-Off (Type APPROVED to clear QA flags)"
+    ws_q["B18"].font = bold_font
+    ws_q["B18"].border = border
+    ws_q["B18"].protection = locked
+    ws_q["C18"] = "PENDING" if needs_review_flag else "APPROVED"
+    ws_q["C18"].font = warn_font if needs_review_flag else ok_font
+    ws_q["C18"].fill = yellow_fill if needs_review_flag else p3_fill
+    ws_q["C18"].border = border
+    ws_q["C18"].alignment = Alignment(horizontal="center")
+    ws_q["C18"].protection = unlocked
     ws_q.protection.sheet = True
 
     # =========================================================================
@@ -662,7 +748,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 
         c5.number_format = GBP_FMT
         c6.number_format = GBP_FMT
-        c4.protection = unlocked
+        c4.protection = locked
         c5.protection = unlocked
         for c_cell in (c1, c2, c3, c6, c7):
             c_cell.protection = locked
@@ -766,7 +852,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
                 unmapped_count += 1
     total_labour_hrs = round(total_labour_mins / 60.0, 2)
 
-    needs_review = bool(building_info.get("needs_review", False)) or unmapped_count > 0
+    needs_review = _parse_bool(building_info.get("needs_review", False)) or unmapped_count > 0
     review_reasons = building_info.get("review_reasons") or []
 
     elements = [
@@ -810,7 +896,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         ]))
         elements.extend([banner_tbl, Spacer(1, 8)])
 
-    total_d = _safe_int(building_info.get("total_doors_surveyed", 0), 0)
+    total_d = _safe_int(building_info.get("total_doors_surveyed", len(doors)), len(doors))
     surveyed_label = format_surveyed_label(total_d, building_info.get("total_doorsets_declared"))
     fail_d = len(doors)
     no_access_d = _safe_int(building_info.get("no_access_count", 0), 0)
@@ -879,7 +965,18 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
             Paragraph(evidence_html, cell_style),
         ])
 
-    main_table = Table(table_data, colWidths=[72, 65, 45, 165, 185, 138, 58, 72], repeatRows=1)
+    if not doors:
+        table_data.append([
+            Paragraph("None", cell_style),
+            Paragraph("-", cell_style),
+            Paragraph("-", cell_style),
+            Paragraph("No active remedial defects recorded.", cell_style),
+            Paragraph("No carpentry remedial works required.", cell_style),
+            Paragraph("None", cell_style),
+            Paragraph("PASS", cell_style),
+            Paragraph("N/A", cell_style),
+        ])
+    main_table = Table(table_data, colWidths=[72, 65, 45, 165, 185, 138, 58, 72], repeatRows=1, splitInRow=1)
     main_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2C5282")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -929,3 +1026,4 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         ),
     ])
     doc.build(elements, canvasmaker=_NumberedCanvas)
+```
