@@ -1,4 +1,4 @@
-```python
+
 # UK Fire Door Remediation Parts Catalog (Standard UK Trade Supply Rates — BS 8214:2026 Ready)
 
 PARTS_CATALOG = {
@@ -171,4 +171,4 @@ def catalog_prompt_summary() -> str:
             f"- {code}: {item['description']} (Unit: {item['unit']}, £{item['unit_price_gbp']:.2f})"
         )
     return "\n".join(lines)
-```
+
