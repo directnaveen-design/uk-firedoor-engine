@@ -1,4 +1,4 @@
-```python
+
 import os
 import io
 import re
@@ -1328,4 +1328,4 @@ async def start_job(
         raise HTTPException(status_code=401, detail="Invalid secret")
     bg.add_task(execute_pipeline, job)
     return {"status": "accepted", "job_id": job.job_id}
-```
+
