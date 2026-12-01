@@ -1,4 +1,4 @@
-```python
+
 import os
 import py_compile
 import openpyxl
@@ -213,4 +213,4 @@ def test_upper_bounds_overlap_and_empty_materials():
     assert len([d for d in failed if d["door_id"] == "D-60"]) == 1
     d70 = next(d for d in failed if d["door_id"] == "D-70")
     assert d70["is_unmapped"] is True
-```
+
