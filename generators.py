@@ -1,4 +1,4 @@
-```python
+
 import math
 import os
 import re
@@ -1026,4 +1026,4 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         ),
     ])
     doc.build(elements, canvasmaker=_NumberedCanvas)
-```
+
