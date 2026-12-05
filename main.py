@@ -831,7 +831,7 @@ def estimate_standard_labour_mins(mats: list[dict]) -> int:
 
 def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, list[str]]:
     seen_keys = set()
-    seen_door_page = {}  # (norm_id, norm_floor, page) -> dedupe_key (prevents overlap double-billing)
+    seen_door_page = {}  # (norm_id, norm_floor, page) -> failed door record (None = pass/no_access/excluded)
     passed_doors = []
     no_access_doors = []
     excluded_doors = []
@@ -919,14 +919,33 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 continue
             page_key = (norm_key(single_id), norm_key(floor), page_num)
             if not single_id.startswith("Unknown-") and page_key in seen_door_page:
-                # Same Door ID + Floor + Page extracted across overlapping chunks with rephrased text:
-                # prevent silent double-billing and flag for estimator reconciliation
+                existing_failed = seen_door_page[page_key]
+                would_be_failed = (not excluded_flag) and status not in ("pass", "no_access")
+                if existing_failed is not None and would_be_failed:
+                    est_m_new = mins_per_door[idx]
+                    has_time_new = est_m_new is not None and est_m_new > 0
+                    new_candidate = {
+                        "defect": findings,
+                        "remedial_action": req_works,
+                        "materials": per_door_mats[idx],
+                        "has_est_time": has_time_new,
+                        "labour_mins": est_m_new if has_time_new else estimate_standard_labour_mins(per_door_mats[idx]),
+                    }
+                    if merge_same_page_failed_door(existing_failed, new_candidate, estimate_standard_labour_mins):
+                        # New distinct materials/findings merged into the existing record
+                        seen_keys.add(dedupe_key)
+                        continue
+                    # Identical overlap material — skip duplicate to prevent double-billing
+                    processing_warnings.append(
+                        f"Door {single_id} (p.{page_num}): overlapping chunk paraphrase with identical materials — duplicate skipped (no double-billing)."
+                    )
+                    continue
+                # Collision with a pass / no_access / excluded record, or new record is not failed
                 processing_warnings.append(
                     f"Door {single_id} (p.{page_num}): duplicate/overlapping entry detected across chunks — kept first record, verify no second task missed."
                 )
                 continue
             seen_keys.add(dedupe_key)
-            seen_door_page[page_key] = dedupe_key
 
             if excluded_flag:
                 excluded_doors.append({
@@ -936,6 +955,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "reason": f"{findings} — {req_works}".strip(" —"),
                     "page": page_num,
                 })
+                seen_door_page[page_key] = None
                 continue
             if status == "no_access":
                 no_access_doors.append({
@@ -945,6 +965,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "findings": findings,
                     "page": page_num,
                 })
+                seen_door_page[page_key] = None
                 continue
             if status == "pass":
                 passed_doors.append({
@@ -953,6 +974,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "rating": rating,
                     "page": page_num,
                 })
+                seen_door_page[page_key] = None
                 continue
 
             mats = per_door_mats[idx]
@@ -1023,7 +1045,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             notes = [n for n in (prio_note, "" if has_explicit_time else "std UK labour est.") if n]
             remedial_display = f"{remedial_base} ({'; '.join(notes)})" if notes else remedial_base
 
-            failed_doors.append({
+            new_failed_record = {
                 "door_id": single_id,
                 "floor": floor,
                 "rating": rating,
@@ -1042,7 +1064,9 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 "priority": prio,
                 "source_priority_raw": raw_prio,
                 "source_page": page_num,
-            })
+            }
+            failed_doors.append(new_failed_record)
+            seen_door_page[page_key] = new_failed_record
 
     return failed_doors, passed_doors, no_access_doors, excluded_doors, processing_warnings
 
