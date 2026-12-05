@@ -1,4 +1,3 @@
-
 # UK Fire Door Remediation Parts Catalog (Standard UK Trade Supply Rates — BS 8214:2026 Ready)
 
 PARTS_CATALOG = {
@@ -146,6 +145,42 @@ PARTS_CATALOG = {
         "unit": "Unit",
         "unit_price_gbp": 6.50,
     },
+    "HARDWOOD_LIPPING_6MM": {
+        "code": "HARDWOOD_LIPPING_6MM",
+        "description": "Hardwood Edge Lipping 6-8mm x 2.1m (Excess Perimeter Gap Remediation)",
+        "unit": "Length (2.1m)",
+        "unit_price_gbp": 18.50,
+    },
+    "MORTICE_LATCH_CE_FD": {
+        "code": "MORTICE_LATCH_CE_FD",
+        "description": "CE/UKCA Fire-Rated Mortice Sashlock / Deadlatch (BS EN 12209)",
+        "unit": "Unit",
+        "unit_price_gbp": 28.00,
+    },
+    "EURO_CYLINDER_THUMBTURN": {
+        "code": "EURO_CYLINDER_THUMBTURN",
+        "description": "Fire-Rated Euro Profile Thumbturn Cylinder (BS EN 1303)",
+        "unit": "Unit",
+        "unit_price_gbp": 22.00,
+    },
+    "GLAZING_VISION_PACK_FD30_60": {
+        "code": "GLAZING_VISION_PACK_FD30_60",
+        "description": "Certified Fire-Rated Vision Panel Glazing & Intumescent Bead Pack (30/60m)",
+        "unit": "Pack",
+        "unit_price_gbp": 135.00,
+    },
+    "FLUSH_BOLT_INTUM_PAIR": {
+        "code": "FLUSH_BOLT_INTUM_PAIR",
+        "description": "Fire-Rated Lever Action Flush Bolts with Intumescent Liner (Pair)",
+        "unit": "Pair",
+        "unit_price_gbp": 26.00,
+    },
+    "LETTERPLATE_FIRE_FD30_60": {
+        "code": "LETTERPLATE_FIRE_FD30_60",
+        "description": "Certified Intumescent Fire & Smoke Rated Letterplate Assembly",
+        "unit": "Unit",
+        "unit_price_gbp": 58.00,
+    },
     "NO_PARTS_REQ": {
         "code": "NO_PARTS_REQ",
         "description": "No Parts Required",
@@ -171,4 +206,3 @@ def catalog_prompt_summary() -> str:
             f"- {code}: {item['description']} (Unit: {item['unit']}, £{item['unit_price_gbp']:.2f})"
         )
     return "\n".join(lines)
-
