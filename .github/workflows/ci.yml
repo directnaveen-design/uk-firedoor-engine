@@ -26,13 +26,13 @@ jobs:
           pip install pytest ruff bandit
 
       - name: Syntax check (py_compile)
-        run: python -m py_compile catalog.py main.py generators.py
+        run: python -m py_compile catalog.py main.py generators.py engine_guard.py
 
       - name: Fatal lint check (ruff)
-        run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py
+        run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py engine_guard.py
 
       - name: Security scan (bandit medium/high)
-        run: bandit -r catalog.py main.py generators.py -ll
+        run: bandit -r catalog.py main.py generators.py engine_guard.py -ll
 
       - name: Run regression tests (pytest)
         run: python -m pytest -v tests/
