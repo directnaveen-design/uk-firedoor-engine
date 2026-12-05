@@ -20,6 +20,16 @@ import httpx
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
+from engine_guard import (
+    CHUNK_CONCURRENCY,
+    MAX_NVIDIA_MODELS,
+    apply_trial_cap,
+    merge_same_page_failed_door,
+    parse_email_rates_local,
+    run_chunks_with_pacing,
+    slice_pdf_for_trial,
+    smart_extract_text_and_density,
+)
 
 JOB_ID_RE = re.compile(r"^fd_[A-Za-z0-9_-]{6,64}$")
 MAX_PDF_BYTES = 25 * 1024 * 1024
@@ -104,6 +114,7 @@ class ProcessJobRequest(BaseModel):
     standard_version: str = "BS 8214:2026"
     raw_pdf_path: str = ""
     email_text: str = ""
+    is_trial: bool = False
 
     @_field_validator("job_id")
     def check_job_id(cls, v: str) -> str:
@@ -248,6 +259,8 @@ def split_pdf_into_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20, overlap: 
     start = 0
     while start < total_pages:
         end = min(start + pages_per_chunk, total_pages)
+        if 0 < total_pages - end <= 3:
+            end = total_pages
         chunks.extend(_split_slice_by_bytes(reader, start, end))
         if end >= total_pages:
             break
@@ -294,7 +307,7 @@ async def call_nvidia_json(client: httpx.AsyncClient, prompt_text: str, timeout:
     if not NVIDIA_API_KEY:
         raise RuntimeError("NVIDIA_API_KEY is not configured")
     last_exc = None
-    for model_id in NVIDIA_MODELS:
+    for model_id in NVIDIA_MODELS[:MAX_NVIDIA_MODELS]:
         for attempt in range(2):
             try:
                 resp = await client.post(
@@ -331,6 +344,9 @@ async def call_nvidia_json(client: httpx.AsyncClient, prompt_text: str, timeout:
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                     # Bad API key — fail fast without burning retries across all models
                     raise
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (400, 404):
+                    # Model unavailable or request rejected — move straight to next model, no retry
+                    break
                 if attempt == 0 and (
                     not isinstance(exc, httpx.HTTPStatusError)
                     or exc.response.status_code in (429, 500, 502, 503, 504)
@@ -408,8 +424,12 @@ def _bound_float(val, default: float, lo: float, hi: float, strict_lo: bool = Fa
         if (strict_lo and f <= lo) or (not strict_lo and f < lo) or f > hi:
             return default, True
         return f, False
-    except (ValueError, TypeError):
-        return default, True
+    if not job.email_text.strip():
+        return defaults, []
+
+    local_rates, skip_llm = parse_email_rates_local(job.email_text, defaults)
+    if skip_llm:
+        return local_rates, []
 
 
 async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJobRequest) -> tuple[dict, list[str]]:
@@ -497,8 +517,8 @@ async def extract_chunk_with_gemini(
         '"materials": [{"part_code": "...", "qty": <int>, "custom_description": "... or null"}], "page": <int>}]}'
     )
 
-    chunk_text, sufficient_density = await asyncio.to_thread(extract_text_and_density, chunk_bytes, start_page)
     async with sem:
+        chunk_text, sufficient_density = await asyncio.to_thread(smart_extract_text_and_density, chunk_bytes, start_page)
         if NVIDIA_API_KEY and sufficient_density:
             try:
                 return await call_nvidia_json(
