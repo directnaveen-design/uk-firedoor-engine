@@ -1115,6 +1115,11 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
 
             stage = "PARSE_EMAIL_RATES"
             commercial, commercial_warnings = await extract_commercial_from_email(client, job)
+            if job.is_trial:
+                stage = "TRIAL_SLICE"
+                pdf_bytes, trial_orig_pages = await asyncio.to_thread(slice_pdf_for_trial, pdf_bytes)
+            else:
+                trial_orig_pages = 0
             total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
             del pdf_bytes
 
@@ -1127,14 +1132,11 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             )
 
             stage = "AI_EXTRACTION"
-            sem = asyncio.Semaphore(3)
-            raw_chunk_outputs = await asyncio.gather(
-                *(
-                    extract_chunk_with_gemini(client, sem, start_p, c_bytes, idx == 0)
-                    for idx, (start_p, c_bytes) in enumerate(chunks)
-                ),
-                return_exceptions=True,
-            )
+            sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
+            raw_chunk_outputs = await run_chunks_with_pacing([
+                (lambda sp=start_p, cb=c_bytes, first=(idx == 0): extract_chunk_with_gemini(client, sem, sp, cb, first))
+                for idx, (start_p, c_bytes) in enumerate(chunks)
+            ])
 
             chunk_results = []
             models_used_set = set()
@@ -1201,7 +1203,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
-            needs_review = len(reasons) > 0
+            needs_review = bool(unmapped_door_ids) or bool(proc_warnings) or bool(commercial_warnings) or bool(job.is_trial)
 
             total_labour_hrs = round(sum(d["labour_mins"] for d in failed_doors) / 60.0, 2)
             total_base_mat = round(sum(d["total_parts_gbp"] for d in failed_doors), 2)
@@ -1319,10 +1321,9 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
 
             if not cb_ok:
                 await update_job_status(client, job.job_id, {
-                    "status": "failed",
                     "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_resp.status_code}: {redact_sensitive(cb_preview)}"[:500],
                 })
-                await send_tg(client, f"❌ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id}:\n{redact_sensitive(cb_preview)}")
+                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\n{redact_sensitive(cb_preview)}")
             else:
                 await send_tg(client, f"📤 Callback OK ({cb_resp.status_code}) for {job.job_id}:\n{redact_sensitive(cb_preview)}")
 
