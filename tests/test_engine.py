@@ -76,7 +76,7 @@ def _sample_doors():
 
 def test_python_files_compile():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for fname in ("catalog.py", "main.py", "generators.py"):
+    for fname in ("catalog.py", "main.py", "generators.py", "engine_guard.py"):
         fpath = os.path.join(repo_root, fname)
         if not os.path.exists(fpath):
             fpath = fname
