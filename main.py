@@ -1151,6 +1151,10 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             if chunk_errors:
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors[:3])}")
             failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
+            if job.is_trial:
+                failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = apply_trial_cap(
+                    failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings, trial_orig_pages
+                )
             total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(excluded_doors)
 
             if total_surveyed == 0:
