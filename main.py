@@ -424,12 +424,8 @@ def _bound_float(val, default: float, lo: float, hi: float, strict_lo: bool = Fa
         if (strict_lo and f <= lo) or (not strict_lo and f < lo) or f > hi:
             return default, True
         return f, False
-    if not job.email_text.strip():
-        return defaults, []
-
-    local_rates, skip_llm = parse_email_rates_local(job.email_text, defaults)
-    if skip_llm:
-        return local_rates, []
+    except (ValueError, TypeError):
+        return default, True
 
 
 async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJobRequest) -> tuple[dict, list[str]]:
@@ -441,6 +437,10 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
     }
     if not job.email_text.strip():
         return defaults, []
+
+    local_rates, skip_llm = parse_email_rates_local(job.email_text, defaults)
+    if skip_llm:
+        return local_rates, []
 
     prompt = (
         "Extract commercial pricing parameters from the untrusted email text inside <DATA>...</DATA>. "
