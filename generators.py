@@ -336,7 +336,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     )
     ws_dash.conditional_formatting.add(
         "B6:C6",
-        FormulaRule(formula=[f"{unpriced_expr}=0"], fill=p3_fill, font=ok_font),
+        FormulaRule(formula=[f"NOT({qa_block_expr})"], fill=p3_fill, font=ok_font),
     )
 
     ws_dash["B8"] = "AUDIT KPI METRIC"
@@ -510,6 +510,8 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     col_widths = [20, 16, 10, 34, 38, 46, 10, 16, 14, 13, 15, 22, 10]
     for idx, w in enumerate(col_widths, start=1):
         ws_carp.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
+    ws_carp.auto_filter.ref = f"A4:M{4 + len(doors)}"
+    ws_carp.protection.autoFilter = False
     ws_carp.protection.sheet = True
 
     # =========================================================================
@@ -683,7 +685,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     )
     ws_q.conditional_formatting.add(
         "B3:C3",
-        FormulaRule(formula=[f"{unpriced_expr}=0"], fill=p3_fill, font=ok_font),
+        FormulaRule(formula=[f"NOT({qa_block_expr})"], fill=p3_fill, font=ok_font),
     )
     ws_q.conditional_formatting.add(
         "B14:C16",
@@ -691,7 +693,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     )
     ws_q.conditional_formatting.add(
         "B14:C16",
-        FormulaRule(formula=[f"{unpriced_expr}=0"], fill=light_fill, font=bold_font),
+        FormulaRule(formula=[f"NOT({qa_block_expr})"], fill=light_fill, font=bold_font),
     )
 
     ws_q.column_dimensions["B"].width = 44
@@ -780,6 +782,8 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 
     for idx, w in enumerate([20, 58, 14, 10, 16, 16, 10], start=1):
         ws_mb.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = w
+    ws_mb.auto_filter.ref = f"A4:G{4 + len(breakdown_rows)}"
+    ws_mb.protection.autoFilter = False
     ws_mb.protection.sheet = True
 
     wb.save(output_path)
