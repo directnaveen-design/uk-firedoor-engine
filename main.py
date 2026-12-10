@@ -1123,14 +1123,6 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
             del pdf_bytes
 
-            await send_tg(
-                client,
-                f"🚀 Job Started: {job.job_id}\n"
-                f"Site: {job.building_name}\n"
-                f"PDF: {total_pages} page(s) ({len(chunks)} chunk)\n"
-                f"Rates: £{commercial['hourly_rate']:.2f}/hr | Markup {commercial['material_markup']*100:.1f}% | Fee £{commercial['setup_fee_gbp']:.2f} | VAT {commercial['vat_rate']*100:.0f}%"
-            )
-
             stage = "AI_EXTRACTION"
             sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
             raw_chunk_outputs = await run_chunks_with_pacing([
@@ -1272,18 +1264,6 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 "extracted_doors_json": failed_doors,
             })
 
-            review_line = f"⚠️ REVIEW NEEDED: {'; '.join(reasons[:4])}" if needs_review else "✅ Clean QA (0 unmapped)"
-            await send_tg(
-                client,
-                f"📄 Files Ready ({job.job_id})\n"
-                f"Site: {site_name}\n"
-                f"Model: {', '.join(models_used)}\n"
-                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
-                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\n"
-                f"{review_line}\n"
-                f"Calling Apps Script..."
-            )
-
             stage = "APPS_SCRIPT_CALLBACK"
             cb_resp = await client.post(
                 N8N_CALLBACK_URL,
@@ -1323,9 +1303,24 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 await update_job_status(client, job.job_id, {
                     "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_resp.status_code}: {redact_sensitive(cb_preview)}"[:500],
                 })
-                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\n{redact_sensitive(cb_preview)}")
+                gmail_draft_status = "Status: Gmail Draft Not Confirmed — Apps Script callback failed"
             else:
-                await send_tg(client, f"📤 Callback OK ({cb_resp.status_code}) for {job.job_id}:\n{redact_sensitive(cb_preview)}")
+                gmail_draft_status = "Status: Gmail Draft Ready for QA"
+
+            review_line = f"⚠️ REVIEW NEEDED: {'; '.join(reasons[:4])}" if needs_review else "✅ Clean QA (0 unmapped)"
+            await send_tg(
+                client,
+                f"📄 Files Ready ({job.job_id})\\n"
+                f"Site: {site_name}\\n"
+                f"Model: {', '.join(models_used)}\\n"
+                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\\n"
+                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\\n"
+                f"Unmapped / QUOTE BLOCKED: {len(unmapped_door_ids)} door(s)\\n"
+                f"{review_line}\\n"
+                f"{gmail_draft_status}"
+            )
+            if not cb_ok:
+                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\\n{redact_sensitive(cb_preview)}")
 
         except Exception as exc:
             err_msg = safe_error_summary(exc)

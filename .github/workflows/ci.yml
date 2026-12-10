@@ -8,13 +8,22 @@ on:
 
 jobs:
   verify:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan git history for leaked secrets
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: "pip"
@@ -23,7 +32,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install pytest ruff bandit
+          pip install pytest ruff bandit hypothesis
 
       - name: Syntax check (py_compile)
         run: python -m py_compile catalog.py main.py generators.py engine_guard.py
@@ -34,7 +43,15 @@ jobs:
       - name: Security scan (bandit medium/high)
         run: bandit -r catalog.py main.py generators.py engine_guard.py -ll
 
+      - name: Dependency and configuration scan (Trivy)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,misconfig,secret"
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: true
+          exit-code: "1"
+
       - name: Run regression tests (pytest)
         run: python -m pytest -v tests/
-        
-

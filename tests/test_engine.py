@@ -2,6 +2,8 @@
 import os
 import py_compile
 import openpyxl
+import pytest
+from hypothesis import given, settings, strategies as st
 from pydantic import ValidationError
 
 import catalog
@@ -214,3 +216,69 @@ def test_upper_bounds_overlap_and_empty_materials():
     d70 = next(d for d in failed if d["door_id"] == "D-70")
     assert d70["is_unmapped"] is True
 
+
+
+
+# Property-based checks: keep these tests pure and fast (no API/PDF/Excel generation loops).
+@settings(max_examples=50)
+@given(
+    hourly_rate=st.floats(min_value=0.000001, max_value=500.0, allow_nan=False, allow_infinity=False),
+    material_markup=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+    vat_rate=st.floats(min_value=0.0, max_value=0.50, allow_nan=False, allow_infinity=False),
+    site_fee=st.floats(min_value=0.0, max_value=50000.0, allow_nan=False, allow_infinity=False),
+    invalid_value=st.one_of(
+        st.sampled_from([float("nan"), float("inf"), float("-inf")]),
+        st.floats(max_value=-0.000001, allow_nan=False, allow_infinity=False),
+        st.floats(min_value=50001.0, max_value=1e100, allow_nan=False, allow_infinity=False),
+    ),
+)
+def test_process_job_request_numeric_bounds_are_enforced(
+    hourly_rate, material_markup, vat_rate, site_fee, invalid_value
+):
+    payload = {
+        "job_id": "fd_prop12345",
+        "hourly_rate": hourly_rate,
+        "material_markup": material_markup,
+        "vat_rate": vat_rate,
+        "site_fee": site_fee,
+    }
+    validated = main.ProcessJobRequest(**payload)
+    assert 0 < validated.hourly_rate <= 500
+    assert 0 <= validated.material_markup <= 1.0
+    assert 0 <= validated.vat_rate <= 0.50
+    assert 0 <= validated.site_fee <= 50000
+
+    for field in ("hourly_rate", "material_markup", "vat_rate", "site_fee"):
+        invalid_payload = dict(payload)
+        invalid_payload[field] = invalid_value
+        with pytest.raises(ValidationError):
+            main.ProcessJobRequest(**invalid_payload)
+
+
+@settings(max_examples=50)
+@given(
+    total_qty=st.integers(min_value=1, max_value=1_000_000_000),
+    count=st.integers(min_value=1, max_value=250),
+)
+def test_distribute_qty_conserves_total_and_never_goes_negative(total_qty, count):
+    quantities, _needs_review = main.distribute_qty(total_qty, count)
+    assert len(quantities) == count
+    assert sum(quantities) == total_qty
+    assert all(quantity >= 0 for quantity in quantities)
+
+
+@settings(max_examples=50)
+@given(
+    raw=st.text(max_size=200),
+    formula_prefix=st.sampled_from(["=", "+", "-", "@", "\\x00=", "\\x01+", "\\t-", "\\n@", "\\r="]),
+)
+def test_grouped_door_parser_and_excel_text_handle_adversarial_strings(raw, formula_prefix):
+    candidate = formula_prefix + raw
+    parsed_ids = main.split_grouped_door_id(candidate)
+    assert isinstance(parsed_ids, list)
+    assert parsed_ids
+    assert all(isinstance(door_id, str) for door_id in parsed_ids)
+
+    safe_value = generators.safe_excel_text(candidate)
+    assert safe_value.startswith("'")
+    assert not any(ord(char) < 32 or ord(char) == 127 for char in safe_value)
