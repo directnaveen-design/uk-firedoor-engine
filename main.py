@@ -687,6 +687,13 @@ def _add_gemini_backup_breadcrumb(provider: str, location: str):
             data={"provider": "Gemini", "key_index": int(match.group(1)), "location": location[:80]},
         )
 
+def _gemini_provider_trace(provider: str, location: str) -> str:
+    match = re.search(r"key#(\d+)", provider or "")
+    if match and int(match.group(1)) > 1:
+        return f"⚠️ Emergency Key Used: Gemini backup key#{int(match.group(1))} — {location}: {provider}"
+    return f"{location}: {provider}"
+
+
 
 def _bound_float(val, default: float, lo: float, hi: float, strict_lo: bool = False) -> tuple[float, bool]:
     """Returns (value, out_of_bounds_flag)."""
@@ -735,12 +742,16 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
                 parsed, provider = await call_nvidia_json(client, prompt, timeout=60.0)
             except Exception as nvidia_exc:
                 nvidia_transient = _is_transient_provider_failure(nvidia_exc)
+                if provider_trace is not None:
+                    provider_trace.append(f"Email rates: NVIDIA → {_format_provider_failure(nvidia_exc)}.")
                 if not GEMINI_API_KEYS:
                     raise
                 try:
                     parsed, provider = await call_gemini_json(client, [{"text": prompt}], timeout=60.0)
                     _add_gemini_backup_breadcrumb(provider, "email commercial rates")
                 except Exception as gemini_exc:
+                    if provider_trace is not None:
+                        provider_trace.append(f"Email rates: Gemini → {_format_provider_failure(gemini_exc)}.")
                     if (
                         nvidia_transient
                         and _is_transient_provider_failure(gemini_exc)
@@ -759,7 +770,12 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
             raise RuntimeError("No primary AI provider is configured for email rate extraction")
 
         if provider_trace is not None:
-            provider_trace.append(f"Email rates: {provider}.")
+            if provider.startswith("DeepSeek:"):
+                provider_trace.append(f"⚠️ Emergency Key Used: {provider} — email rates.")
+            elif provider.startswith("Gemini:"):
+                provider_trace.append(_gemini_provider_trace(provider, "Email rates"))
+            else:
+                provider_trace.append(f"Email rates: {provider}.")
         hr, b_hr = _bound_float(parsed.get("hourly_rate"), job.hourly_rate, 0.0, 500.0, strict_lo=True)
         mk, b_mk = _bound_float(parsed.get("material_markup"), job.material_markup, 0.0, 1.0)
         sf, b_sf = _bound_float(parsed.get("setup_fee_gbp"), job.site_fee, 0.0, 50000.0)
@@ -865,7 +881,7 @@ async def extract_chunk_with_gemini(
                 _add_gemini_backup_breadcrumb(provider, chunk_label)
                 elapsed = time.perf_counter() - started
                 if provider_trace is not None:
-                    provider_trace.append(f"{chunk_label}: {provider} ({elapsed:.1f}s).")
+                    provider_trace.append(_gemini_provider_trace(provider, f"{chunk_label} ({elapsed:.1f}s)"))
                 return parsed, f"{provider} ({elapsed:.1f}s)"
             except Exception as exc:
                 gemini_exc = exc
@@ -1574,6 +1590,12 @@ def run_predraft_xray_audit(
         if missing_sheets:
             excel_integrity = False
             excel_errors.append(f"missing sheets: {', '.join(missing_sheets)}")
+        for sheet_name in required_sheets:
+            if sheet_name in workbook.sheetnames:
+                sheet = workbook[sheet_name]
+                if sheet.max_row < 2 or sheet.max_column < 2:
+                    excel_integrity = False
+                    excel_errors.append(f"{sheet_name} appears blank or structurally incomplete")
         if "1Click_Quote_Calculator" in workbook.sheetnames:
             quote_sheet = workbook["1Click_Quote_Calculator"]
             if not quote_sheet.protection.sheet:
@@ -1597,12 +1619,6 @@ def run_predraft_xray_audit(
                         and any(token in cell.value.upper() for token in excel_error_tokens)
                     ):
                         formula_errors.append(f"{sheet.title}!{cell.coordinate}={cell.value}")
-                        if len(formula_errors) >= 20:
-                            break
-                if len(formula_errors) >= 20:
-                    break
-            if len(formula_errors) >= 20:
-                break
         if formula_errors:
             excel_integrity = False
             excel_errors.extend(formula_errors)
@@ -1727,7 +1743,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 f"🚀 <b>Job Started</b>\\nJob: {html.escape(job.job_id)}\\nSite: {html.escape(job.building_name)}\\nStatus: preparing survey download",
                 parse_mode="HTML",
             )
-            sentry_breadcrumb("Job claimed for processing", category="pipeline", data={"job_id": job.job_id})
+            sentry_breadcrumb("Job claimed for processing", category="pipeline")
             stage = "DOWNLOAD_PDF"
             current_location = f"Downloading raw-surveys/{job.job_id}/survey.pdf."
             # Server-derived storage path strictly bound to validated job_id (streamed with size cap)
@@ -1769,8 +1785,25 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 parse_mode="HTML",
             )
             sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
+            chunk_progress = {"completed": 0}
+            progress_lock = asyncio.Lock()
+
+            async def extract_one_chunk(index: int, start_page: int, chunk_bytes: bytes, first_chunk_flag: bool):
+                try:
+                    return await extract_chunk_with_gemini(
+                        client, sem, start_page, chunk_bytes, first_chunk_flag, job, index + 1, provider_trail
+                    )
+                finally:
+                    async with progress_lock:
+                        chunk_progress["completed"] += 1
+                        await tracker.update(
+                            client,
+                            f"🧠 AI extraction: {chunk_progress['completed']}/{len(chunks)} chunks complete.",
+                            parse_mode=None,
+                        )
+
             raw_chunk_outputs = await run_chunks_with_pacing([
-                (lambda sp=start_p, cb=c_bytes, first=(idx == 0): extract_chunk_with_gemini(client, sem, sp, cb, first, job, idx + 1, provider_trail))
+                (lambda idx=idx, sp=start_p, cb=c_bytes, first=(idx == 0): extract_one_chunk(idx, sp, cb, first))
                 for idx, (start_p, c_bytes) in enumerate(chunks)
             ])
 
@@ -1966,7 +1999,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 preview_buttons.append({"text": "Preview PDF (1 hr)", "url": pdf_preview_url})
             if preview_buttons:
                 inline_rows.append(preview_buttons)
-            if SENTRY_ISSUE_URL:
+            if SENTRY_ISSUE_URL and xray_result is not None and xray_result["risk"] != "🟢 CLEAN":
                 inline_rows.append([{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}])
             preview_keyboard = {"inline_keyboard": inline_rows} if inline_rows else None
 
@@ -2045,17 +2078,17 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 sentry_breadcrumb(
                     "Apps Script callback confirmed Gmail draft readiness",
                     category="pipeline",
-                    data={"job_id": job.job_id},
+                    data={"result": "gmail_draft_ready"},
                 )
 
         except Exception as exc:
             err_msg = safe_error_summary(exc)
-            sentry_capture_exception(exc, stage=stage, tags={"job_id": job.job_id, "site": job.building_name})
+            sentry_capture_exception(exc, stage=stage)
             sentry_breadcrumb(
                 f"Job failed at stage {stage}",
                 category="pipeline.failure",
                 level="error",
-                data={"job_id": job.job_id, "stage": stage, "location": current_location, "error_type": type(exc).__name__},
+                data={"stage": stage, "error_type": type(exc).__name__},
             )
             forensic_details = [
                 f"1. EXACT STAGE: {stage}",
@@ -2073,7 +2106,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                     reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
                 )
             except Exception as telegram_exc:
-                sentry_capture_exception(telegram_exc, stage="TELEGRAM_FAILURE_CARD", tags={"job_id": job.job_id})
+                sentry_capture_exception(telegram_exc, stage="TELEGRAM_FAILURE_CARD")
             try:
                 await update_job_status(client, job.job_id, {
                     "status": "failed",
