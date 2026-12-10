@@ -1,0 +1,56 @@
+name: Supabase Nightly Encrypted Backup
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    env:
+      HC_BACKUP_URL: ${{ secrets.HC_BACKUP_URL }}
+    steps:
+      - name: Install PostgreSQL client & GPG
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client gnupg
+
+      - name: Dump & Encrypt Supabase DB
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          BACKUP_GPG_PASSPHRASE: ${{ secrets.BACKUP_GPG_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_DB_URL" || { echo "::error::Missing repository secret SUPABASE_DB_URL"; exit 1; }
+          test -n "$BACKUP_GPG_PASSPHRASE" || { echo "::error::Missing repository secret BACKUP_GPG_PASSPHRASE"; exit 1; }
+
+          TS=$(date -u +"%Y%m%d_%H%M%S")
+          DUMP_FILE="supabase_$TS.sql"
+          trap 'rm -f "$DUMP_FILE"' EXIT
+
+          pg_dump "$SUPABASE_DB_URL" --no-owner --no-acl --format=plain --file="$DUMP_FILE"
+
+          # Passphrase is sent over stdin, not as a visible process argument.
+          printf '%s' "$BACKUP_GPG_PASSPHRASE" | gpg \
+            --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
+            --output "$DUMP_FILE.gpg" "$DUMP_FILE"
+
+      - name: Upload Encrypted Backup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-db-backup-${{ github.run_id }}
+          path: supabase_*.sql.gpg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Ping Healthchecks (Optional)
+        if: ${{ env.HC_BACKUP_URL != '' }}
+        env:
+          HC_BACKUP_URL: ${{ secrets.HC_BACKUP_URL }}
+        run: curl -fsS -m 10 --retry 3 "$HC_BACKUP_URL"
