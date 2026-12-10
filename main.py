@@ -573,7 +573,7 @@ async def call_deepseek_json(
 
 
 def _add_gemini_backup_breadcrumb(provider: str, location: str):
-    match = re.search(r"key#(\\d+)", provider or "")
+    match = re.search(r"key#(\d+)", provider or "")
     if match and int(match.group(1)) > 1:
         sentry_breadcrumb(
             f"Emergency Gemini backup key #{match.group(1)} used",
@@ -719,7 +719,7 @@ async def extract_chunk_with_gemini(
             try:
                 parsed, provider = await call_nvidia_json(
                     client,
-                    f"{prompt}\\n\\n<DATA>\\n{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\\n</DATA>",
+                    f"{prompt}\n\n<DATA>\n{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\n</DATA>",
                     timeout=180.0,
                 )
                 return parsed, f"{provider} ({time.perf_counter() - started:.1f}s)"
@@ -768,8 +768,8 @@ async def extract_chunk_with_gemini(
         ):
             started = time.perf_counter()
             text_prompt = (
-                f"{prompt}\\n\\n<DATA>\\n"
-                f"{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\\n</DATA>"
+                f"{prompt}\n\n<DATA>\n"
+                f"{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\n</DATA>"
             )
             parsed, provider = await call_deepseek_json(
                 client, text_prompt, timeout=180.0, location=chunk_label

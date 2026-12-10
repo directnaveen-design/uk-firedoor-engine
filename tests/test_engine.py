@@ -2,6 +2,7 @@
 import os
 import py_compile
 import openpyxl
+import httpx
 import pytest
 from hypothesis import given, settings, strategies as st
 from pydantic import ValidationError
@@ -282,3 +283,38 @@ def test_grouped_door_parser_and_excel_text_handle_adversarial_strings(raw, form
     safe_value = generators.safe_excel_text(candidate)
     assert safe_value.startswith("'")
     assert not any(ord(char) < 32 or ord(char) == 127 for char in safe_value)
+
+
+
+def test_deepseek_emergency_gate_requires_switch_and_per_job_consent(monkeypatch):
+    job = main.ProcessJobRequest(job_id="fd_gate12345")
+    monkeypatch.setattr(main, "ALLOW_EMERGENCY_DEEPSEEK", False)
+    monkeypatch.setattr(main, "DEEPSEEK_API_KEYS", ["test-key"])
+    assert main._deepseek_is_allowed(job) is False
+
+    monkeypatch.setattr(main, "ALLOW_EMERGENCY_DEEPSEEK", True)
+    assert main._deepseek_is_allowed(job) is False
+
+    consented_job = main.ProcessJobRequest(
+        job_id="fd_gate12345",
+        deepseek_data_consent=True,
+    )
+    assert main._deepseek_is_allowed(consented_job) is True
+
+
+def test_deepseek_failover_only_accepts_transient_provider_errors():
+    timeout_error = httpx.ReadTimeout("provider timeout")
+    assert main._is_transient_provider_failure(timeout_error) is True
+
+    request = httpx.Request("POST", "https://provider.invalid")
+    for status in (429, 500, 502, 503, 504):
+        response = httpx.Response(status, request=request)
+        error = httpx.HTTPStatusError("temporary failure", request=request, response=response)
+        assert main._is_transient_provider_failure(error) is True
+
+    for status in (400, 401, 402, 403, 404):
+        response = httpx.Response(status, request=request)
+        error = httpx.HTTPStatusError("non-transient failure", request=request, response=response)
+        assert main._is_transient_provider_failure(error) is False
+
+    assert main._is_transient_provider_failure(ValueError("invalid JSON")) is False
