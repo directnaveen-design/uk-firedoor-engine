@@ -198,6 +198,30 @@ def test_end_to_end_pipeline_contract(tmp_path):
     assert "C$18" in str(ws_q["C16"].value)
     assert pdf.read_bytes().startswith(b"%PDF-")
 
+    xray = main.run_predraft_xray_audit(
+        str(xlsx),
+        str(pdf),
+        total_pages=1,
+        scanned_pages=0,
+        declared_doors=2,
+        total_surveyed=2,
+        failed_doors=failed,
+        excluded_doors=[],
+        processing_warnings=warnings,
+        commercial={
+            "hourly_rate": 60.0,
+            "material_markup": 0.20,
+            "setup_fee_gbp": 295.0,
+            "vat_rate": 0.20,
+        },
+        provider_trail=["Chunk 1: TEST (0.1s)"],
+    )
+    assert xray["integrity_pass"] is True
+    assert xray["excel_integrity"] is True
+    assert xray["pdf_integrity"] is True
+    assert any("APPLIED RATES" in detail for detail in xray["details"])
+    assert any("HYBRID PAGE / BILLING PREVIEW" in detail for detail in xray["details"])
+
 
 def test_upper_bounds_overlap_and_empty_materials():
     raw = [
