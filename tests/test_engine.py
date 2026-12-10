@@ -342,3 +342,13 @@ def test_deepseek_failover_only_accepts_transient_provider_errors():
         assert main._is_transient_provider_failure(error) is False
 
     assert main._is_transient_provider_failure(ValueError("invalid JSON")) is False
+
+
+
+def test_gemini_backup_key_trace_uses_backup_index():
+    assert "Emergency Key Used: Gemini backup key#1" in main._gemini_provider_trace(
+        "Gemini:deepseek-like-model(key#2)", "Chunk 2 (page 20)"
+    )
+    assert main._gemini_provider_trace(
+        "Gemini:primary-model(key#1)", "Chunk 1 (page 1)"
+    ) == "Chunk 1 (page 1): Gemini:primary-model(key#1)"

@@ -681,7 +681,7 @@ def _add_gemini_backup_breadcrumb(provider: str, location: str):
     match = re.search(r"key#(\d+)", provider or "")
     if match and int(match.group(1)) > 1:
         sentry_breadcrumb(
-            f"Emergency Gemini backup key #{match.group(1)} used",
+            f"Emergency Gemini backup key #{int(match.group(1)) - 1} used",
             category="ai.failover",
             level="warning",
             data={"provider": "Gemini", "key_index": int(match.group(1)), "location": location[:80]},
@@ -690,7 +690,7 @@ def _add_gemini_backup_breadcrumb(provider: str, location: str):
 def _gemini_provider_trace(provider: str, location: str) -> str:
     match = re.search(r"key#(\d+)", provider or "")
     if match and int(match.group(1)) > 1:
-        return f"⚠️ Emergency Key Used: Gemini backup key#{int(match.group(1))} — {location}: {provider}"
+        return f"⚠️ Emergency Key Used: Gemini backup key#{int(match.group(1)) - 1} — {location}: {provider}"
     return f"{location}: {provider}"
 
 
@@ -838,9 +838,10 @@ async def extract_chunk_with_gemini(
 
     async with sem:
         chunk_text, sufficient_density = await asyncio.to_thread(smart_extract_text_and_density, chunk_bytes, start_page)
+        chunk_has_scanned_pages = await asyncio.to_thread(count_scanned_pdf_pages, chunk_bytes) > 0
         nvidia_transient = False
         chunk_label = f"Chunk {chunk_number} (page {start_page})"
-        if NVIDIA_API_KEY and sufficient_density:
+        if NVIDIA_API_KEY and sufficient_density and not chunk_has_scanned_pages:
             started = time.perf_counter()
             try:
                 parsed, provider = await call_nvidia_json(
@@ -897,6 +898,7 @@ async def extract_chunk_with_gemini(
         # DeepSeek is text-only: it is never called for scanned/vision-only chunks.
         if (
             sufficient_density
+            and not chunk_has_scanned_pages
             and nvidia_transient
             and gemini_exc is not None
             and _is_transient_provider_failure(gemini_exc)
