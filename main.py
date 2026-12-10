@@ -1830,7 +1830,7 @@ async def execute_pipeline(job: ProcessJobRequest):
         await _execute_pipeline_locked(job)
 
 
-async def _execute_pipeline_locked(job: ProcessJobRequest):
+async def _execute_pipeline_core(job: ProcessJobRequest):
     stage = "INIT"
     tracker = TelegramJobTracker(job.job_id)
     provider_trail: list[str] = []
@@ -1972,6 +1972,19 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors)}")
 
             unmapped_door_ids = [d["door_id"] for d in failed_doors if d["is_unmapped"]]
+            all_extracted_records = failed_doors + passed_doors + no_access_doors + excluded_doors
+            unknown_id_doors = [
+                str(d.get("door_id") or "Unknown") for d in all_extracted_records
+                if str(d.get("door_id") or "").strip().lower().startswith("unknown")
+            ]
+            unknown_rating_doors = [
+                str(d.get("door_id") or "Unknown") for d in all_extracted_records
+                if str(d.get("rating") or "").strip().lower() in ("", "unknown", "n/a")
+            ]
+            if unknown_id_doors:
+                reasons.append(f"{len(unknown_id_doors)} record(s) have Unknown/missing Door IDs: {', '.join(unknown_id_doors)}")
+            if unknown_rating_doors:
+                reasons.append(f"{len(unknown_rating_doors)} record(s) have Unknown/missing fire ratings: {', '.join(unknown_rating_doors)}")
             if failed_doors:
                 missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
                 if missing_time_ids:
@@ -1984,7 +1997,14 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
-            needs_review = bool(unmapped_door_ids) or bool(proc_warnings) or bool(commercial_warnings) or bool(job.is_trial)
+            needs_review = (
+                bool(unmapped_door_ids)
+                or bool(unknown_id_doors)
+                or bool(unknown_rating_doors)
+                or bool(proc_warnings)
+                or bool(commercial_warnings)
+                or bool(job.is_trial)
+            )
 
             total_labour_hrs = round(sum(d["labour_mins"] for d in failed_doors) / 60.0, 2)
             total_base_mat = round(sum(d["total_parts_gbp"] for d in failed_doors), 2)
@@ -2127,6 +2147,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             stage = "UPDATE_DB_COMPLETED"
             await update_job_status(client, job.job_id, {
                 "status": "completed",
+                "delivery_status": "pending_callback",
                 "xlsx_url": xlsx_remote,
                 "pdf_url": pdf_remote,
                 "extracted_doors_json": failed_doors,
@@ -2135,46 +2156,42 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             stage = "APPS_SCRIPT_CALLBACK"
             current_location = "Calling Apps Script to create a Gmail draft after X-Ray publication."
             await tracker.append_status(client, "X-Ray complete — preparing the Gmail draft callback.")
-            cb_resp = await client.post(
-                N8N_CALLBACK_URL,
-                json={
-                    "webhook_secret": WEBHOOK_SECRET,
-                    "job_id": job.job_id,
-                    "status": "completed",
-                    "gmail_thread_id": job.gmail_thread_id,
-                    "sender_email": job.sender_email,
-                    "client_name": end_client_name,
-                    "building_name": site_name,
-                    "standard_version": effective_standard,
-                    "total_surveyed": total_surveyed,
-                    "failed_count": len(failed_doors),
-                    "passed_count": len(passed_doors),
-                    "no_access_count": len(no_access_doors),
-                    "excluded_count": len(excluded_doors),
-                    "unmapped_door_ids": unmapped_door_ids,
-                    "needs_review": needs_review,
-                    "reasons": reasons,
-                    "xlsx_path": xlsx_remote,
-                    "pdf_path": pdf_remote,
-                },
-                timeout=60.0,
+            callback_payload = {
+                "webhook_secret": WEBHOOK_SECRET,
+                "job_id": job.job_id,
+                "status": "completed",
+                "delivery_status": "pending_callback",
+                "gmail_thread_id": job.gmail_thread_id,
+                "sender_email": job.sender_email,
+                "client_name": end_client_name,
+                "building_name": site_name,
+                "standard_version": effective_standard,
+                "pdf_sha256": pdf_sha256,
+                "total_pages": total_pages,
+                "scanned_pages": scanned_pdf_pages,
+                "total_surveyed": total_surveyed,
+                "failed_count": len(failed_doors),
+                "passed_count": len(passed_doors),
+                "no_access_count": len(no_access_doors),
+                "excluded_count": len(excluded_doors),
+                "unmapped_door_ids": unmapped_door_ids,
+                "needs_review": needs_review,
+                "reasons": reasons,
+                "xlsx_path": xlsx_remote,
+                "pdf_path": pdf_remote,
+            }
+            cb_ok, cb_code, cb_preview = await post_callback_with_retry(
+                client, callback_payload, attempts=3, timeout=60.0
             )
-
-            cb_ok = False
-            cb_preview = (cb_resp.text or "").strip()[:300]
-            if cb_resp.status_code < 400:
-                try:
-                    cb_json = cb_resp.json()
-                    cb_ok = isinstance(cb_json, dict) and cb_json.get("ok") is True
-                except Exception:
-                    cb_ok = False
 
             if not cb_ok:
                 await update_job_status(client, job.job_id, {
-                    "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_resp.status_code}: {redact_sensitive(cb_preview)}"[:500],
+                    "delivery_status": "callback_failed",
+                    "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
                 })
-                gmail_draft_status = "Status: Gmail Draft Not Confirmed — Apps Script callback failed"
+                gmail_draft_status = f"Status: Gmail Draft Not Confirmed — callback failed after 3 attempts (HTTP {cb_code})"
             else:
+                await update_job_status(client, job.job_id, {"delivery_status": "delivered"})
                 gmail_draft_status = "Status: Gmail Draft Ready for QA"
 
             await tracker.append_status(client, gmail_draft_status)
@@ -2219,25 +2236,101 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             try:
                 await update_job_status(client, job.job_id, {
                     "status": "failed",
+                    "delivery_status": "pending_callback",
                     "error_message": f"[{stage}] {err_msg}"[:500],
                 })
             except Exception:
                 pass
             try:
-                await client.post(
-                    N8N_CALLBACK_URL,
-                    json={
+                failure_payload = {
+                    "webhook_secret": WEBHOOK_SECRET,
+                    "job_id": job.job_id,
+                    "status": "failed",
+                    "delivery_status": "pending_callback",
+                    "release_required": True,
+                    "gmail_thread_id": job.gmail_thread_id,
+                    "sender_email": job.sender_email,
+                    "error": f"[{stage}] {err_msg}"[:300],
+                }
+                failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
+                    client, failure_payload, attempts=3, timeout=30.0
+                )
+                await update_job_status(
+                    client,
+                    job.job_id,
+                    {"delivery_status": "delivered" if failure_ok else "callback_failed"},
+                )
+            except Exception as callback_exc:
+                sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
+
+
+async def _execute_pipeline_locked(job: ProcessJobRequest):
+    try:
+        await asyncio.wait_for(
+            _execute_pipeline_core(job),
+            timeout=PIPELINE_HARD_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        stage = "PIPELINE_HARD_TIMEOUT"
+        error_message = (
+            f"PipelineTimeoutError: job exceeded {PIPELINE_HARD_TIMEOUT_SECONDS}s hard timeout. "
+            "Inspect Railway logs for the last completed stage before retrying."
+        )
+        sentry_capture_exception(exc, stage=stage)
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            timeout_tracker = TelegramJobTracker(job.job_id)
+            timeout_details = [
+                f"1. EXACT STAGE: {stage}",
+                "2. EXACT LOCATION: Pipeline exceeded configured hard timeout; check Railway logs for the last recorded stage.",
+                "3. PROVIDER TRAIL: See Railway/Sentry breadcrumbs for the last completed provider call.",
+                "4. ROOT CAUSE: The processing task did not finish inside the configured time limit.",
+                "5. CREDIT / NEXT ACTION: Failure callback includes release_required=true. Verify the credit ledger and check Gmail for an existing draft before retrying.",
+            ]
+            try:
+                await update_job_status(
+                    client,
+                    job.job_id,
+                    {
+                        "status": "failed",
+                        "delivery_status": "pending_callback",
+                        "error_message": error_message[:500],
+                    },
+                )
+            except Exception as status_exc:
+                sentry_capture_exception(status_exc, stage="TIMEOUT_STATUS_UPDATE")
+            try:
+                await timeout_tracker.publish_xray(
+                    client,
+                    f"🚨 PIPELINE HARD TIMEOUT — {job.job_id}",
+                    timeout_details,
+                    reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
+                )
+            except Exception as telegram_exc:
+                sentry_capture_exception(telegram_exc, stage="TIMEOUT_TELEGRAM")
+            try:
+                ok, _code, _preview = await post_callback_with_retry(
+                    client,
+                    {
                         "webhook_secret": WEBHOOK_SECRET,
                         "job_id": job.job_id,
                         "status": "failed",
+                        "delivery_status": "pending_callback",
+                        "release_required": True,
                         "gmail_thread_id": job.gmail_thread_id,
                         "sender_email": job.sender_email,
-                        "error": f"[{stage}] {err_msg}"[:300],
+                        "error": error_message[:300],
                     },
+                    attempts=3,
                     timeout=30.0,
                 )
-            except Exception:
-                pass
+                await update_job_status(
+                    client,
+                    job.job_id,
+                    {"delivery_status": "delivered" if ok else "callback_failed"},
+                )
+            except Exception as callback_exc:
+                sentry_capture_exception(callback_exc, stage="TIMEOUT_FAILURE_CALLBACK")
+
 
 
 @app.get("/health")
