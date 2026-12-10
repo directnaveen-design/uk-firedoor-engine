@@ -8,6 +8,7 @@ import math
 import base64
 import asyncio
 import tempfile
+import html
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -156,17 +157,120 @@ class ProcessJobRequest(BaseModel):
         return float(v)
 
 
-async def send_tg(client: httpx.AsyncClient, text: str):
+
+async def telegram_api_request(client: httpx.AsyncClient, method: str, payload: dict):
+    """Telegram Bot API wrapper: three attempts, with 2-second backoff and Sentry capture."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    try:
-        await client.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text[:3800]},
-            timeout=10.0,
+        return None
+    last_exc = None
+    for attempt in range(3):
+        try:
+            response = await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+                json=payload,
+                timeout=15.0,
+            )
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                raise RuntimeError(f"Telegram {method} returned an unsuccessful API response")
+            return result.get("result")
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                await asyncio.sleep(2)
+            else:
+                sentry_capture_exception(exc, stage="TELEGRAM", tags={"telegram_method": method})
+                sentry_breadcrumb(
+                    f"Telegram {method} failed after three attempts",
+                    category="telegram.delivery",
+                    level="error",
+                    data={"method": method, "error_type": type(exc).__name__},
+                )
+    if last_exc is not None:
+        return None
+    return None
+
+
+class TelegramJobTracker:
+    """One editable control-tower message per job, with overflow sent as numbered detail parts."""
+    def __init__(self, job_id: str):
+        self.job_id = job_id
+        self.message_id = None
+        self.last_body = ""
+        self.reply_markup = None
+
+    async def update(self, client: httpx.AsyncClient, text: str, reply_markup: dict | None = None, parse_mode: str | None = None):
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+            return False
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": str(text)[:3900]}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        keyboard = reply_markup if reply_markup is not None else self.reply_markup
+        if keyboard:
+            payload["reply_markup"] = keyboard
+        if self.message_id:
+            payload["message_id"] = self.message_id
+            result = await telegram_api_request(client, "editMessageText", payload)
+        else:
+            result = await telegram_api_request(client, "sendMessage", payload)
+            if isinstance(result, dict):
+                self.message_id = result.get("message_id")
+        if reply_markup is not None:
+            self.reply_markup = reply_markup
+        if result is not None:
+            self.last_body = payload["text"]
+            return True
+        return False
+
+    async def publish_xray(self, client: httpx.AsyncClient, summary: str, details: list[str], reply_markup: dict | None = None):
+        complete = "\n".join(str(item) for item in details) or "No additional close-review findings."
+        first_part = complete[:1500]
+        body = (
+            f"<b>{html.escape(summary)}</b>\n"
+            f"<blockquote expandable>{html.escape(first_part)}</blockquote>"
         )
-    except Exception:
-        return
+        await self.update(client, body, reply_markup=reply_markup, parse_mode="HTML")
+
+        remaining = complete[1500:]
+        if remaining:
+            part_size = 3200
+            parts = [remaining[i:i + part_size] for i in range(0, len(remaining), part_size)]
+            for index, part in enumerate(parts, 2):
+                await telegram_api_request(
+                    client,
+                    "sendMessage",
+                    {
+                        "chat_id": TELEGRAM_CHAT_ID,
+                        "parse_mode": "HTML",
+                        "text": f"<b>X-Ray Details — Part {index}/{len(parts) + 1}</b>\n{html.escape(part)}",
+                    },
+                )
+
+    async def append_status(self, client: httpx.AsyncClient, status_line: str):
+        base = self.last_body or f"<b>Job {html.escape(self.job_id)}</b>"
+        # Keep status visible even when the expandable detail section is lengthy.
+        body = f"{base}\n\n<b>{html.escape(status_line)}</b>"
+        await self.update(client, body, reply_markup=self.reply_markup, parse_mode="HTML")
+
+
+async def send_tg(client: httpx.AsyncClient, text: str):
+    """Send plain-text Telegram messages in safe-size chunks; never silently swallow API errors."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return None
+    safe_text = str(text or "")
+    chunks = [safe_text[i:i + 3800] for i in range(0, len(safe_text), 3800)] or [""]
+    first_result = None
+    for index, chunk in enumerate(chunks, 1):
+        suffix = f"\n(Part {index}/{len(chunks)})" if len(chunks) > 1 else ""
+        result = await telegram_api_request(
+            client,
+            "sendMessage",
+            {"chat_id": TELEGRAM_CHAT_ID, "text": chunk + suffix},
+        )
+        if index == 1:
+            first_result = result
+    return first_result
 
 
 def sb_headers(content_type: str = "application/json", extra: dict | None = None) -> dict:
@@ -1314,6 +1418,243 @@ def resolve_standard_label(survey_std: str | None, fallback_std: str) -> str:
             return "BS 8214:2016 (Superseded by BS 8214:2026)"
         return s
     return fallback_std or "BS 8214:2026"
+
+
+
+def count_scanned_pdf_pages(pdf_bytes: bytes) -> int:
+    """Count pages with insufficient selectable text; operates on in-memory bytes only."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    return sum(1 for page in reader.pages if len((page.extract_text() or "").strip()) < 30)
+
+
+async def create_supabase_signed_preview_url(
+    client: httpx.AsyncClient,
+    bucket: str,
+    object_path: str,
+    expires_in: int = 3600,
+) -> str | None:
+    """Create a one-hour read-only preview URL for a delivered object."""
+    response = await client.post(
+        f"{SUPABASE_URL}/storage/v1/object/sign/{bucket}/{object_path}",
+        headers=sb_headers(),
+        json={"expiresIn": expires_in},
+        timeout=20.0,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    signed_url = payload.get("signedURL") or payload.get("signedUrl")
+    if not signed_url:
+        return None
+    if str(signed_url).startswith("http://") or str(signed_url).startswith("https://"):
+        return str(signed_url)
+    if str(signed_url).startswith("/storage/v1/"):
+        return f"{SUPABASE_URL}{signed_url}"
+    if str(signed_url).startswith("/"):
+        return f"{SUPABASE_URL}/storage/v1{signed_url}"
+    return f"{SUPABASE_URL}/storage/v1/{str(signed_url).lstrip('/')}"
+
+
+def _door_page_label(door: dict) -> str:
+    page = door.get("source_page") or door.get("page") or "?"
+    return f"Door {door.get('door_id') or 'Unknown'} (p.{page})"
+
+
+def run_predraft_xray_audit(
+    xlsx_path: str,
+    pdf_path: str,
+    total_pages: int,
+    scanned_pages: int,
+    declared_doors: int | None,
+    total_surveyed: int,
+    failed_doors: list[dict],
+    excluded_doors: list[dict],
+    processing_warnings: list[str],
+    commercial: dict,
+    provider_trail: list[str],
+) -> dict:
+    """Inspect generated files and every door-level blocking/review finding before Gmail callback."""
+    details = []
+    unmapped_rows = []
+    missing_time_doors = [door for door in failed_doors if not door.get("has_est_time", False)]
+
+    if declared_doors is not None and declared_doors != total_surveyed:
+        delta = total_surveyed - declared_doors
+        sign = "+" if delta > 0 else ""
+        details.append(
+            f"DOOR COUNT PARITY: Declared {declared_doors} vs Extracted {total_surveyed} ({sign}{delta}) — verify doorset/leaf splits."
+        )
+    else:
+        details.append(f"DOOR COUNT PARITY: Declared {declared_doors if declared_doors is not None else 'not stated'}; extracted {total_surveyed} leaves.")
+
+    for door in failed_doors:
+        materials = door.get("materials") if isinstance(door.get("materials"), list) else []
+        for material in materials:
+            if not isinstance(material, dict):
+                continue
+            try:
+                unit_cost = float(material.get("unit_cost_gbp") or 0)
+            except (TypeError, ValueError):
+                unit_cost = 0.0
+            if material.get("is_unmapped") or unit_cost <= 0:
+                page = door.get("source_page") or "?"
+                name = material.get("part_needed") or material.get("custom_description") or material.get("part_code") or "Unspecified item"
+                line = (
+                    f"QUOTE BLOCKED: Door {door.get('door_id') or 'Unknown'} | p.{page} | "
+                    f"{name} | qty={material.get('qty', '?')} | applied cost £{unit_cost:.2f}"
+                )
+                unmapped_rows.append(line)
+    details.extend(unmapped_rows or ["UNMAPPED / £0 MATERIALS: none detected."])
+
+    for door in excluded_doors:
+        details.append(
+            f"SAFETY / SCOPE HOLD: Door {door.get('door_id') or 'Unknown'} | p.{door.get('page') or '?'} | "
+            f"{door.get('reason') or 'Excluded / hold — inspect source survey.'}"
+        )
+    if not excluded_doors:
+        details.append("SAFETY / SCOPE HOLDS: no excluded records detected.")
+
+    if missing_time_doors:
+        details.append(
+            f"SILENT LABOUR FALLBACKS: {len(missing_time_doors)}/{len(failed_doors)} failed doors used standard UK minutes: "
+            + ", ".join(_door_page_label(door) for door in missing_time_doors)
+        )
+    else:
+        details.append("SILENT LABOUR FALLBACKS: none.")
+
+    grouped_warnings = [
+        warning for warning in processing_warnings
+        if re.search(r"grouped|overlap|duplicate|client_supplied|client-supplied|mixed m&e|ownership|quantity", warning, re.IGNORECASE)
+    ]
+    details.extend(f"GROUP / OVERLAP / OWNERSHIP: {warning}" for warning in grouped_warnings)
+    if not grouped_warnings:
+        details.append("GROUP / OVERLAP / OWNERSHIP: no specific warnings recorded.")
+
+    other_warnings = [warning for warning in processing_warnings if warning not in grouped_warnings]
+    details.extend(f"PROCESSING REVIEW: {warning}" for warning in other_warnings)
+
+    details.append(
+        "APPLIED RATES: "
+        f"£{float(commercial.get('hourly_rate') or 0):.2f}/hr | "
+        f"Markup {float(commercial.get('material_markup') or 0) * 100:.1f}% | "
+        f"Fee £{float(commercial.get('setup_fee_gbp') or 0):.2f} | "
+        f"VAT {float(commercial.get('vat_rate') or 0) * 100:.1f}%."
+    )
+
+    excel_integrity = True
+    excel_errors = []
+    try:
+        workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
+        required_sheets = [
+            "Executive_Dashboard",
+            "Carpenter_Schedule",
+            "Material_Order_BoM",
+            "1Click_Quote_Calculator",
+            "Material_Breakdown",
+        ]
+        missing_sheets = [name for name in required_sheets if name not in workbook.sheetnames]
+        if missing_sheets:
+            excel_integrity = False
+            excel_errors.append(f"missing sheets: {', '.join(missing_sheets)}")
+        if "1Click_Quote_Calculator" in workbook.sheetnames:
+            quote_sheet = workbook["1Click_Quote_Calculator"]
+            if not quote_sheet.protection.sheet:
+                excel_integrity = False
+                excel_errors.append("1-Click Quote Calculator sheet protection is off")
+            for cell_ref in ("C14", "C15", "C16"):
+                cell = quote_sheet[cell_ref]
+                if cell.data_type != "f" or not str(cell.value).startswith("="):
+                    excel_integrity = False
+                    excel_errors.append(f"{cell_ref} formula missing")
+            if quote_sheet["C18"].protection.locked is not False:
+                excel_integrity = False
+                excel_errors.append("C18 QA sign-off is not editable")
+        formula_errors = []
+        excel_error_tokens = ("#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#N/A")
+        for sheet in workbook.worksheets:
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.data_type == "e" or (
+                        isinstance(cell.value, str)
+                        and any(token in cell.value.upper() for token in excel_error_tokens)
+                    ):
+                        formula_errors.append(f"{sheet.title}!{cell.coordinate}={cell.value}")
+                        if len(formula_errors) >= 20:
+                            break
+                if len(formula_errors) >= 20:
+                    break
+            if len(formula_errors) >= 20:
+                break
+        if formula_errors:
+            excel_integrity = False
+            excel_errors.extend(formula_errors)
+        workbook.close()
+    except Exception as exc:
+        excel_integrity = False
+        excel_errors.append(f"openpyxl inspection failed: {type(exc).__name__}")
+
+    pdf_integrity = True
+    pdf_errors = []
+    try:
+        pdf_reader = PdfReader(pdf_path)
+        if len(pdf_reader.pages) < 1:
+            pdf_integrity = False
+            pdf_errors.append("PDF has zero pages")
+        readable_text = sum(len((page.extract_text() or "").strip()) for page in pdf_reader.pages)
+        if readable_text < 40:
+            pdf_integrity = False
+            pdf_errors.append("generated PDF contains insufficient readable text")
+    except Exception as exc:
+        pdf_integrity = False
+        pdf_errors.append(f"PDF parsing failed: {type(exc).__name__}")
+
+    integrity_pass = excel_integrity and pdf_integrity
+    details.append(
+        f"EXCEL & PDF INTEGRITY: {'PASS' if integrity_pass else 'FAIL'} "
+        f"(Excel {'PASS' if excel_integrity else 'FAIL'}; PDF {'PASS' if pdf_integrity else 'FAIL'})."
+    )
+    details.extend(f"FILE INTEGRITY FAILURE: {item}" for item in excel_errors + pdf_errors)
+
+    scanned_pages = max(0, min(int(scanned_pages), int(total_pages)))
+    digital_pages = max(0, int(total_pages) - scanned_pages)
+    wpu = digital_pages + (2 * scanned_pages)
+    hybrid_multiplier = round(wpu / max(1, int(total_pages)), 2)
+    planned_slots = max(1, math.ceil(wpu / 80))
+    details.append(
+        f"HYBRID PAGE / BILLING PREVIEW: Pages {total_pages} ({scanned_pages} scanned, {digital_pages} digital) | "
+        f"WPU {wpu} | Hybrid multiplier {hybrid_multiplier:.2f}x | estimated 80-WPU slots {planned_slots}."
+    )
+    details.append(
+        "AI PROVIDER / SPEED TRAIL: " + ("; ".join(provider_trail) if provider_trail else "No successful chunk provider details recorded.")
+    )
+
+    quote_blocked = bool(unmapped_rows)
+    close_review = bool(
+        (declared_doors is not None and declared_doors != total_surveyed)
+        or missing_time_doors
+        or excluded_doors
+        or processing_warnings
+    )
+    if not integrity_pass:
+        risk = "🔴 QUOTE BLOCKED — OUTPUT INTEGRITY FAILURE"
+    elif quote_blocked:
+        risk = "🔴 QUOTE BLOCKED"
+    elif close_review:
+        risk = "🟡 CLOSE REVIEW"
+    else:
+        risk = "🟢 CLEAN"
+
+    return {
+        "risk": risk,
+        "integrity_pass": integrity_pass,
+        "excel_integrity": excel_integrity,
+        "pdf_integrity": pdf_integrity,
+        "quote_blocked": quote_blocked,
+        "unmapped_count": len(unmapped_rows),
+        "wpu": wpu,
+        "planned_slots": planned_slots,
+        "hybrid_multiplier": hybrid_multiplier,
+        "details": details,
+    }
 
 
 async def execute_pipeline(job: ProcessJobRequest):
