@@ -486,3 +486,62 @@ def test_count_scanned_pages_handles_empty_and_scanned_pdfs():
     buffer = io.BytesIO()
     writer.write(buffer)
     assert count_scanned_pages(buffer.getvalue()) == 1
+
+
+def test_claim_job_processing_reclaims_stale_processing_lease(monkeypatch):
+    import asyncio
+    from urllib.parse import parse_qs
+
+    calls = []
+
+    def handler(request):
+        params = dict(request.url.params)
+        calls.append(params)
+        if params.get("status") == "eq.pending":
+            return httpx.Response(200, json=[])
+        if params.get("status") == "eq.processing" and "updated_at" in params:
+            return httpx.Response(200, json=[{"job_id": "fd_stale123"}])
+        return httpx.Response(400, text="unexpected request")
+
+    async def run():
+        monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+        monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await main.claim_job_processing(client, "fd_stale123")
+
+    claimed, reclaimed = asyncio.run(run())
+    assert claimed is True
+    assert reclaimed is True
+    assert calls[0].get("status") == "eq.pending"
+    assert calls[1].get("status") == "eq.processing"
+    assert "updated_at" in calls[1]
+
+
+def test_update_job_status_retries_without_missing_delivery_status_column(monkeypatch):
+    import asyncio
+
+    calls = []
+
+    def handler(request):
+        import json as json_module
+        calls.append(json_module.loads(request.content.decode("utf-8")))
+        if len(calls) == 1:
+            return httpx.Response(400, text='column "delivery_status" does not exist')
+        return httpx.Response(204)
+
+    async def run():
+        monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+        monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await main.update_job_status(
+                client,
+                "fd_schema123",
+                {"status": "completed", "delivery_status": "delivered"},
+            )
+
+    asyncio.run(run())
+    assert len(calls) == 2
+    assert calls[0]["delivery_status"] == "delivered"
+    assert "delivery_status" not in calls[1]
+    assert "updated_at" in calls[1]
+

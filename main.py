@@ -2066,7 +2066,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest):
                     total_surveyed,
                     failed_doors,
                     excluded_doors,
-                    list(proc_warnings) + list(commercial_warnings),
+                    reasons,
                     commercial,
                     provider_trail,
                 )
