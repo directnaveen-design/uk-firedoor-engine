@@ -12,7 +12,7 @@ import html
 import openpyxl
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel
 try:
@@ -27,6 +27,8 @@ from generators import generate_excel_pack, generate_prework_pdf
 from engine_guard import (
     CHUNK_CONCURRENCY,
     MAX_NVIDIA_MODELS,
+    compute_pdf_sha256,
+    count_scanned_pages,
     apply_trial_cap,
     merge_same_page_failed_door,
     parse_email_rates_local,
@@ -79,6 +81,18 @@ WEBHOOK_SECRET = (os.getenv("INTERNAL_WEBHOOK_SECRET") or os.getenv("WEBHOOK_SEC
 IS_PRODUCTION = os.getenv("ENV", "production").strip().lower() == "production"
 
 
+def _positive_int_env(name: str, default: int, maximum: int = 3600) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, maximum))
+
+
+STALE_PROCESSING_MINUTES = _positive_int_env("STALE_PROCESSING_MINUTES", 15, 1440)
+PIPELINE_HARD_TIMEOUT_SECONDS = _positive_int_env("PIPELINE_HARD_TIMEOUT_SECONDS", 600, 7200)
+
+
 def validate_runtime_config():
     missing = []
     if not SUPABASE_URL:
@@ -91,8 +105,8 @@ def validate_runtime_config():
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
     if len(WEBHOOK_SECRET) < 32:
         raise RuntimeError("WEBHOOK_SECRET / INTERNAL_WEBHOOK_SECRET must be at least 32 characters long.")
-    if not NVIDIA_API_KEY and not GEMINI_API_KEYS:
-        raise RuntimeError("At least one AI provider key (NVIDIA_API_KEY or GEMINI_PAID_API_KEY / GEMINI_BACKUP_API_KEYS) must be configured.")
+    if not NVIDIA_API_KEY and not GEMINI_API_KEYS and not (ALLOW_EMERGENCY_DEEPSEEK and DEEPSEEK_API_KEYS):
+        raise RuntimeError("At least one AI provider key (NVIDIA_API_KEY, Gemini API key, or enabled emergency DeepSeek key) must be configured.")
 
 
 @asynccontextmanager
@@ -193,6 +207,43 @@ async def telegram_api_request(client: httpx.AsyncClient, method: str, payload: 
     return None
 
 
+def format_xray_telegram_messages(header_html: str, detail_lines: list[str], max_len: int = 3850) -> list[str]:
+    """Split audit details into complete Telegram HTML blocks without cutting tags or entities."""
+    if max_len < 256 or max_len > 4096:
+        raise ValueError("max_len must be between 256 and 4096")
+    if len(header_html) > max_len - 64:
+        raise ValueError("X-Ray header is too long for a Telegram message")
+    if not detail_lines:
+        return [header_html]
+
+    plain = "\n".join(str(line) for line in detail_lines)
+    messages = []
+    offset = 0
+    part_number = 1
+    while offset < len(plain):
+        if part_number == 1:
+            prefix = f"{header_html}\n\n<blockquote expandable>"
+        else:
+            prefix = f"<b>🔍 X-Ray Details — Part {part_number}</b>\n<blockquote expandable>"
+        suffix = "</blockquote>"
+        capacity = max_len - len(prefix) - len(suffix)
+        escaped_chars = []
+        used = 0
+        start_offset = offset
+        while offset < len(plain):
+            escaped_char = html.escape(plain[offset])
+            if used + len(escaped_char) > capacity:
+                break
+            escaped_chars.append(escaped_char)
+            used += len(escaped_char)
+            offset += 1
+        if offset == start_offset:
+            raise ValueError("Unable to fit an escaped audit character in Telegram message")
+        messages.append(prefix + "".join(escaped_chars) + suffix)
+        part_number += 1
+    return messages
+
+
 class TelegramJobTracker:
     """One editable control-tower message per job, with overflow sent as numbered detail parts."""
     def __init__(self, job_id: str):
@@ -225,28 +276,18 @@ class TelegramJobTracker:
         return False
 
     async def publish_xray(self, client: httpx.AsyncClient, summary: str, details: list[str], reply_markup: dict | None = None):
-        complete = "\n".join(str(item) for item in details) or "No additional close-review findings."
-        first_part = complete[:1500]
-        body = (
-            f"<b>{html.escape(summary)}</b>\n"
-            f"<blockquote expandable>{html.escape(first_part)}</blockquote>"
-        )
-        await self.update(client, body, reply_markup=reply_markup, parse_mode="HTML")
-
-        remaining = complete[1500:]
-        if remaining:
-            part_size = 3200
-            parts = [remaining[i:i + part_size] for i in range(0, len(remaining), part_size)]
-            for index, part in enumerate(parts, 2):
-                await telegram_api_request(
-                    client,
-                    "sendMessage",
-                    {
-                        "chat_id": TELEGRAM_CHAT_ID,
-                        "parse_mode": "HTML",
-                        "text": f"<b>X-Ray Details — Part {index}/{len(parts) + 1}</b>\n{html.escape(part)}",
-                    },
-                )
+        messages = format_xray_telegram_messages(f"<b>{html.escape(summary)}</b>", details)
+        await self.update(client, messages[0], reply_markup=reply_markup, parse_mode="HTML")
+        for message in messages[1:]:
+            await telegram_api_request(
+                client,
+                "sendMessage",
+                {
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "parse_mode": "HTML",
+                    "text": message,
+                },
+            )
 
     async def append_status(self, client: httpx.AsyncClient, status_line: str):
         base = self.last_body or f"<b>Job {html.escape(self.job_id)}</b>"
@@ -386,30 +427,99 @@ def safe_error_summary(exc: Exception) -> str:
     return f"{type(exc).__name__}: {redact_sensitive(str(exc))[:200]}"
 
 
+async def post_callback_with_retry(
+    client: httpx.AsyncClient,
+    payload: dict,
+    attempts: int = 3,
+    timeout: float = 60.0,
+) -> tuple[bool, int, str]:
+    """Retry Apps Script callback on 429/5xx and transient network failures."""
+    attempts = max(1, min(int(attempts), 5))
+    last_code = 0
+    last_preview = ""
+    for index in range(attempts):
+        try:
+            response = await client.post(N8N_CALLBACK_URL, json=payload, timeout=timeout)
+            last_code = response.status_code
+            last_preview = redact_sensitive((response.text or "").strip())[:300]
+            if response.status_code < 400:
+                try:
+                    data = response.json()
+                    if isinstance(data, dict) and data.get("ok") is True:
+                        return True, last_code, last_preview
+                except (ValueError, json.JSONDecodeError):
+                    pass
+            if 400 <= response.status_code < 500 and response.status_code != 429:
+                return False, last_code, last_preview
+        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+            last_code = 0
+            last_preview = safe_error_summary(exc)[:300]
+        if index < attempts - 1:
+            await asyncio.sleep(3 * (index + 1))
+    return False, last_code, last_preview
+
+
 async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dict):
-    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-    resp = await client.patch(
+    body = dict(payload)
+    body["updated_at"] = datetime.now(timezone.utc).isoformat()
+    response = await client.patch(
         f"{SUPABASE_URL}/rest/v1/compliance_jobs",
         params={"job_id": f"eq.{job_id}"},
         headers=sb_headers(),
-        json=payload,
+        json=body,
         timeout=30.0,
     )
-    resp.raise_for_status()
+    if (
+        response.status_code == 400
+        and "delivery_status" in body
+        and "delivery_status" in (response.text or "").lower()
+    ):
+        # Optional column migration may not yet have been applied in Supabase.
+        body.pop("delivery_status", None)
+        response = await client.patch(
+            f"{SUPABASE_URL}/rest/v1/compliance_jobs",
+            params={"job_id": f"eq.{job_id}"},
+            headers=sb_headers(),
+            json=body,
+            timeout=30.0,
+        )
+    response.raise_for_status()
 
 
-async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> bool:
-    """Atomically transition job from pending -> processing to prevent duplicate execution."""
-    resp = await client.patch(
+async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[bool, bool]:
+    """Atomically claim pending jobs or reclaim processing jobs with an expired lease."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    claim_response = await client.patch(
         f"{SUPABASE_URL}/rest/v1/compliance_jobs",
         params={"job_id": f"eq.{job_id}", "status": "eq.pending"},
         headers=sb_headers(extra={"Prefer": "return=representation"}),
-        json={"status": "processing", "updated_at": datetime.now(timezone.utc).isoformat()},
+        json={"status": "processing", "updated_at": now_iso},
         timeout=30.0,
     )
-    resp.raise_for_status()
-    rows = resp.json()
-    return isinstance(rows, list) and len(rows) > 0
+    claim_response.raise_for_status()
+    rows = claim_response.json()
+    if isinstance(rows, list) and rows:
+        return True, False
+
+    stale_cutoff = (now - timedelta(minutes=STALE_PROCESSING_MINUTES)).isoformat()
+    reclaim_response = await client.patch(
+        f"{SUPABASE_URL}/rest/v1/compliance_jobs",
+        params={
+            "job_id": f"eq.{job_id}",
+            "status": "eq.processing",
+            "updated_at": f"lt.{stale_cutoff}",
+        },
+        headers=sb_headers(extra={"Prefer": "return=representation"}),
+        json={"status": "processing", "updated_at": now_iso},
+        timeout=30.0,
+    )
+    reclaim_response.raise_for_status()
+    reclaimed_rows = reclaim_response.json()
+    if isinstance(reclaimed_rows, list) and reclaimed_rows:
+        return True, True
+    return False, False
+
 
 
 def validate_pdf_bytes(pdf_bytes: bytes) -> PdfReader:
@@ -838,7 +948,7 @@ async def extract_chunk_with_gemini(
 
     async with sem:
         chunk_text, sufficient_density = await asyncio.to_thread(smart_extract_text_and_density, chunk_bytes, start_page)
-        chunk_has_scanned_pages = await asyncio.to_thread(count_scanned_pdf_pages, chunk_bytes) > 0
+        chunk_has_scanned_pages = await asyncio.to_thread(count_scanned_pages, chunk_bytes) > 0
         nvidia_transient = False
         chunk_label = f"Chunk {chunk_number} (page {start_page})"
         if NVIDIA_API_KEY and sufficient_density and not chunk_has_scanned_pages:
@@ -1458,12 +1568,6 @@ def resolve_standard_label(survey_std: str | None, fallback_std: str) -> str:
 
 
 
-def count_scanned_pdf_pages(pdf_bytes: bytes) -> int:
-    """Count pages with insufficient selectable text; operates on in-memory bytes only."""
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    return sum(1 for page in reader.pages if len((page.extract_text() or "").strip()) < 30)
-
-
 async def create_supabase_signed_preview_url(
     client: httpx.AsyncClient,
     bucket: str,
@@ -1735,10 +1839,12 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
     async with httpx.AsyncClient(follow_redirects=True) as client:
         try:
             stage = "CLAIM_JOB"
-            claimed = await claim_job_processing(client, job.job_id)
+            claimed, was_reclaimed = await claim_job_processing(client, job.job_id)
             if not claimed:
                 await tracker.update(client, f"ℹ️ Duplicate/already-processing job ignored: {job.job_id}")
                 return
+            if was_reclaimed:
+                provider_trail.append(f"LEASE_RECLAIMED(>{STALE_PROCESSING_MINUTES}m)")
 
             await tracker.update(
                 client,
@@ -1764,6 +1870,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                         raise ValueError(f"PDFValidationError: PDF exceeds {MAX_PDF_BYTES} byte limit.")
             pdf_bytes = bytes(buf)
             del buf
+            pdf_sha256 = await asyncio.to_thread(compute_pdf_sha256, pdf_bytes)
             current_location = "PDF downloaded; preparing trial slice and page-density counts."
             await tracker.update(client, f"⬇️ <b>PDF Downloaded</b>\\nSize: {len(pdf_bytes)} bytes\\nStatus: parsing email rates", parse_mode="HTML")
 
@@ -1775,7 +1882,7 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             else:
                 trial_orig_pages = 0
             total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
-            scanned_pdf_pages = await asyncio.to_thread(count_scanned_pdf_pages, pdf_bytes)
+            scanned_pdf_pages = await asyncio.to_thread(count_scanned_pages, pdf_bytes)
             audit_total_pages = total_pages
             del pdf_bytes
 
