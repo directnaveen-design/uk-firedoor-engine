@@ -2198,7 +2198,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest):
             if not cb_ok:
                 await tracker.append_status(
                     client,
-                    f"Apps Script callback failed: HTTP {cb_resp.status_code}. Supabase job stays COMPLETED; check Gmail before any retry.",
+                    f"Apps Script callback failed: HTTP {cb_code}. Supabase job stays COMPLETED; check Gmail before any retry.",
                 )
             else:
                 sentry_breadcrumb(
