@@ -9,6 +9,7 @@ import base64
 import asyncio
 import tempfile
 import html
+import openpyxl
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -702,7 +703,7 @@ def _bound_float(val, default: float, lo: float, hi: float, strict_lo: bool = Fa
         return default, True
 
 
-async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJobRequest) -> tuple[dict, list[str]]:
+async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJobRequest, provider_trace: list[str] | None = None) -> tuple[dict, list[str]]:
     defaults = {
         "hourly_rate": job.hourly_rate,
         "material_markup": job.material_markup,
@@ -714,6 +715,8 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
 
     local_rates, skip_llm = parse_email_rates_local(job.email_text, defaults)
     if skip_llm:
+        if provider_trace is not None:
+            provider_trace.append("Email rates: local deterministic parser — no AI call.")
         return local_rates, []
 
     prompt = (
@@ -755,6 +758,8 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
         else:
             raise RuntimeError("No primary AI provider is configured for email rate extraction")
 
+        if provider_trace is not None:
+            provider_trace.append(f"Email rates: {provider}.")
         hr, b_hr = _bound_float(parsed.get("hourly_rate"), job.hourly_rate, 0.0, 500.0, strict_lo=True)
         mk, b_mk = _bound_float(parsed.get("material_markup"), job.material_markup, 0.0, 1.0)
         sf, b_sf = _bound_float(parsed.get("setup_fee_gbp"), job.site_fee, 0.0, 50000.0)
@@ -776,6 +781,7 @@ async def extract_chunk_with_gemini(
     is_first_chunk: bool,
     job: ProcessJobRequest | None = None,
     chunk_number: int = 1,
+    provider_trace: list[str] | None = None,
 ) -> tuple[dict, str]:
     catalog_text = catalog_prompt_summary()
     job_level_rule = (
@@ -826,9 +832,14 @@ async def extract_chunk_with_gemini(
                     f"{prompt}\n\n<DATA>\n{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\n</DATA>",
                     timeout=180.0,
                 )
-                return parsed, f"{provider} ({time.perf_counter() - started:.1f}s)"
+                elapsed = time.perf_counter() - started
+                if provider_trace is not None:
+                    provider_trace.append(f"{chunk_label}: {provider} ({elapsed:.1f}s).")
+                return parsed, f"{provider} ({elapsed:.1f}s)"
             except Exception as nvidia_exc:
                 nvidia_transient = _is_transient_provider_failure(nvidia_exc)
+                if provider_trace is not None:
+                    provider_trace.append(f"{chunk_label}: NVIDIA → {_format_provider_failure(nvidia_exc)}.")
                 sentry_breadcrumb(
                     f"NVIDIA tier failed for {chunk_label}",
                     category="ai.failover",
@@ -852,9 +863,14 @@ async def extract_chunk_with_gemini(
                     timeout=180.0,
                 )
                 _add_gemini_backup_breadcrumb(provider, chunk_label)
-                return parsed, f"{provider} ({time.perf_counter() - started:.1f}s)"
+                elapsed = time.perf_counter() - started
+                if provider_trace is not None:
+                    provider_trace.append(f"{chunk_label}: {provider} ({elapsed:.1f}s).")
+                return parsed, f"{provider} ({elapsed:.1f}s)"
             except Exception as exc:
                 gemini_exc = exc
+                if provider_trace is not None:
+                    provider_trace.append(f"{chunk_label}: Gemini → {_format_provider_failure(exc)}.")
                 sentry_breadcrumb(
                     f"Gemini tier failed for {chunk_label}",
                     category="ai.failover",
@@ -878,7 +894,10 @@ async def extract_chunk_with_gemini(
             parsed, provider = await call_deepseek_json(
                 client, text_prompt, timeout=180.0, location=chunk_label
             )
-            return parsed, f"{provider} ({time.perf_counter() - started:.1f}s)"
+            elapsed = time.perf_counter() - started
+            if provider_trace is not None:
+                provider_trace.append(f"⚠️ Emergency Key Used: {provider} ({elapsed:.1f}s) — {chunk_label}.")
+            return parsed, f"{provider} ({elapsed:.1f}s)"
 
         if gemini_exc is not None:
             raise gemini_exc
@@ -1655,6 +1674,33 @@ def run_predraft_xray_audit(
         "hybrid_multiplier": hybrid_multiplier,
         "details": details,
     }
+
+
+def _format_provider_failure(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"Timeout ({type(exc).__name__})"
+    if isinstance(exc, httpx.TransportError):
+        return f"Transport error ({type(exc).__name__})"
+    return type(exc).__name__
+
+
+def _plain_failure_cause(exc: Exception, stage: str) -> str:
+    message = str(exc or "")
+    low = message.lower()
+    if "encrypted" in low or "password-protected" in low:
+        return "The survey PDF is password-protected or encrypted; request an unlocked PDF."
+    if "invalid extraction schema" in low or "'doors' is not a list" in low:
+        return "The AI response did not contain the required doors array; this job was stopped before draft creation."
+    if "zero fire door" in low:
+        return "No usable fire-door records were extracted from the supplied survey."
+    if stage == "APPS_SCRIPT_CALLBACK":
+        return "Apps Script did not confirm draft creation; check its execution log before retrying to avoid duplicate drafts."
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"A remote service returned HTTP {exc.response.status_code} during {stage}; inspect the service log and retry only after checking job status."
+    return f"{type(exc).__name__} occurred during {stage}: {safe_error_summary(exc)}"
+
 
 
 async def execute_pipeline(job: ProcessJobRequest):
