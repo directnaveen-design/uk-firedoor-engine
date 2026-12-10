@@ -207,7 +207,7 @@ def test_end_to_end_pipeline_contract(tmp_path):
         total_surveyed=2,
         failed_doors=failed,
         excluded_doors=[],
-        processing_warnings=warnings,
+        processing_warnings=info["review_reasons"] + warnings,
         commercial={
             "hourly_rate": 60.0,
             "material_markup": 0.20,
@@ -485,7 +485,7 @@ def test_count_scanned_pages_handles_empty_and_scanned_pdfs():
     writer.add_blank_page(width=595, height=842)
     buffer = io.BytesIO()
     writer.write(buffer)
-    assert count_scanned_pages(buffer.getvalue()) == 1
+    assert count_scanned_pages(buffer.getvalue()) == 0
 
 
 def test_claim_job_processing_reclaims_stale_processing_lease(monkeypatch):
@@ -545,3 +545,188 @@ def test_update_job_status_retries_without_missing_delivery_status_column(monkey
     assert "delivery_status" not in calls[1]
     assert "updated_at" in calls[1]
 
+
+
+
+def test_negative_client_supply_and_labour_only_contradictions_block_materials():
+    failed, *_rest, warnings = main.process_extracted_doors([
+        {"door_id":"D-NEG-01","status":"fail","findings":"Closer not client supplied",
+         "required_works":"Replace closer; no parts available","client_supplied":True,"materials":[]},
+        {"door_id":"D-LAB-02","status":"fail","findings":"Closer defective",
+         "required_works":"Labour only; no parts available; replace closer","client_supplied":False,"materials":[]},
+    ])
+    assert len(failed)==2
+    assert all(d["is_unmapped"] for d in failed)
+    assert all(any(m["part_code"]=="UNMAPPED" and m["unit_cost_gbp"]==0 for m in d["materials"]) for d in failed)
+    assert any("affirmative source wording" in w for w in warnings)
+
+
+def test_affirmative_client_supply_allows_no_contractor_parts():
+    failed, *_rest, _warnings = main.process_extracted_doors([{
+        "door_id":"D-CLIENT-01","status":"fail","findings":"Client-supplied closer confirmed",
+        "required_works":"Adjust existing client-supplied closer; no parts required",
+        "client_supplied":True,"materials":[],
+    }])
+    assert len(failed)==1 and failed[0]["is_unmapped"] is False
+    assert failed[0]["part_code"]=="NO_PARTS_REQ"
+
+
+def test_malformed_mixed_materials_create_blocking_unmapped_rows():
+    failed, *_rest, warnings = main.process_extracted_doors([{
+        "door_id":"D-MIX-01","status":"fail","findings":"Closer defective",
+        "required_works":"Replace door closer","est_time_minutes":45,
+        "materials":[{"part_code":"CLOSER_OH_EN3","qty":1},None,{"qty":1}],
+    }])
+    assert len(failed)==1
+    assert any(m["part_code"]=="CLOSER_OH_EN3" for m in failed[0]["materials"])
+    assert sum(bool(m["is_unmapped"]) for m in failed[0]["materials"])>=2
+    assert any("malformed material entry" in w.lower() for w in warnings)
+
+
+def test_overlap_duplicate_sku_quantity_merges_using_max():
+    old={"materials":[{"part_code":"CLOSER_OH_EN3","part_needed":"Overhead Closer","qty":1,
+        "unit_cost_gbp":55.0,"line_total_gbp":55.0,"is_unmapped":False}],
+        "has_est_time":True,"labour_mins":40}
+    new={"materials":[{"part_code":"CLOSER_OH_EN3","part_needed":"Overhead Closer","qty":2,
+        "unit_cost_gbp":55.0,"line_total_gbp":110.0,"is_unmapped":False}],
+        "has_est_time":True,"labour_mins":35}
+    assert main.merge_same_page_failed_door(old,new,main.estimate_standard_labour_mins) is True
+    assert old["materials"][0]["qty"]==2 and old["materials"][0]["line_total_gbp"]==110.0
+    assert old["total_parts_gbp"]==110.0
+
+
+def test_group_range_over_30_is_not_collapsed_and_requires_review():
+    failed, *_rest, warnings = main.process_extracted_doors([{
+        "door_id":"D-001 to D-040","status":"fail","findings":"Closer damaged",
+        "required_works":"Replace closer","materials":[{"part_code":"CLOSER_OH_EN3","qty":1}],
+    }])
+    assert len(failed)==1 and failed[0]["door_id"].startswith("UNEXPANDED RANGE:")
+    assert any("exceeds 30 doors" in w for w in warnings)
+    assert main.shared_review_decision(warnings,failed,[],None,1)[0] is True
+
+
+def test_blank_divider_page_not_scanned_and_keeps_text_density():
+    import io
+    from reportlab.pdfgen import canvas
+    from engine_guard import count_scanned_pages,smart_extract_text_and_density
+    buffer=io.BytesIO()
+    pdf=canvas.Canvas(buffer)
+    pdf.drawString(40,800,"Fire door survey record with selectable text and several fields.")
+    pdf.showPage()
+    pdf.showPage()
+    pdf.save()
+    raw=buffer.getvalue()
+    assert count_scanned_pages(raw)==0
+    extracted,sufficient=smart_extract_text_and_density(raw,1)
+    assert "Fire door survey record" in extracted and sufficient is True
+
+
+def test_hourly_and_bm_trada_certification_fee_parse_separately():
+    defaults={"hourly_rate":50.0,"material_markup":0.15,"setup_fee_gbp":0.0,
+              "site_fee_gbp":0.0,"certification_fee_gbp":0.0,"vat_rate":0.20}
+    result,skip_llm=main.parse_email_rates_local(
+        "Joiner rate is £55/hr. BM TRADA certification fee £295.",defaults
+    )
+    assert result["hourly_rate"]==55.0
+    assert result["certification_fee_gbp"]==295.0
+    assert result["setup_fee_gbp"]==295.0 and skip_llm is False
+
+
+def test_vat_over_50_percent_formula_guard_and_separate_validation(tmp_path):
+    info=_sample_info()
+    info["needs_review"]=False
+    path=tmp_path/"vat_guard.xlsx"
+    generators.generate_excel_pack(info,[],str(path))
+    wb=openpyxl.load_workbook(path,data_only=False)
+    quote=wb["1Click_Quote_Calculator"]
+    assert "'1Click_Quote_Calculator'!$C$7>0.5" in str(quote["C16"].value)
+    quote["C7"]=0.75
+    rules=[rule for rule in quote.data_validations.dataValidation if "C7" in str(rule.sqref)]
+    assert rules and rules[0].formula2=="0.5"
+    wb.close()
+
+
+def test_shared_review_gate_requires_pending_workbook_and_xray_review(tmp_path):
+    info=_sample_info()
+    info["needs_review"]=True
+    info["review_reasons"]=["Declared door count mismatch"]
+    doors=[{"door_id":"D-REVIEW-01","floor":"G","rating":"FD30S","defect":"Closer failed",
+        "remedial_action":"Replace closer","labour_mins":30,"has_est_time":False,"is_unmapped":False,
+        "source_page":2,"materials":[{"part_needed":"Door closer","qty":1,"unit_cost_gbp":55.0}]}]
+    xlsx,pdf=tmp_path/"gate.xlsx",tmp_path/"gate.pdf"
+    generators.generate_excel_pack(info,doors,str(xlsx))
+    generators.generate_prework_pdf(info,doors,str(pdf))
+    audit=main.run_predraft_xray_audit(
+        str(xlsx),str(pdf),2,0,1,2,doors,
+        [{"door_id":"D-HOLD-01","reason":"Asbestos hold"}],info["review_reasons"],
+        {"hourly_rate":60.0,"material_markup":0.2,"setup_fee_gbp":0.0,"vat_rate":0.2},[],
+    )
+    wb=openpyxl.load_workbook(xlsx,data_only=False)
+    assert wb["1Click_Quote_Calculator"]["C18"].value=="PENDING"
+    wb.close()
+    assert audit["needs_review"] is True and audit["risk"]=="🟡 CLOSE REVIEW"
+    assert any("safety/scope hold" in reason.lower() for reason in audit["review_reasons"])
+
+
+def test_confirmed_success_db_logging_failure_never_emits_refund_callback(monkeypatch):
+    import asyncio
+    sent=[]
+    async def callback(_client,payload,**_kwargs):
+        sent.append(dict(payload))
+        return True,200,'{"ok":true}'
+    async def db_error(*_args,**_kwargs):
+        raise RuntimeError("DB failed after successful callback")
+    async def run():
+        monkeypatch.setattr(main,"post_callback_with_retry",callback)
+        monkeypatch.setattr(main,"update_job_status",db_error)
+        state={"confirmed":False}
+        async with httpx.AsyncClient() as client:
+            result=await main.deliver_success_callback(client,{"job_id":"fd_callback1"},delivery_state=state)
+        return result,state
+    (ok,status,_preview),state=asyncio.run(run())
+    assert ok and status==200 and state["confirmed"] is True
+    assert len(sent)==1 and sent[0]["event_type"]=="delivery_success"
+    assert not any(x.get("event_type")=="job_failed" or x.get("release_required") for x in sent)
+
+
+def test_request_string_max_lengths_memory_tier_and_tally_pii():
+    with pytest.raises(ValidationError):
+        main.ProcessJobRequest(job_id="fd_len123",sender_email="x"*321)
+    with pytest.raises(ValidationError):
+        main.ProcessJobRequest(job_id="fd_len123",building_name="x"*241)
+    with pytest.raises(ValidationError):
+        main.ProcessJobRequest(job_id="fd_len123",client_name="x"*201)
+    with pytest.raises(ValidationError):
+        main.ProcessJobRequest(job_id="fd_len123",email_text="x"*12001)
+    from engine_guard import CHUNK_CONCURRENCY
+    assert CHUNK_CONCURRENCY==1
+    url=generators.build_tally_link("Private Site","D-001","private defect")
+    assert url==generators.TALLY_BASE_URL and "D-001" not in url and "Private Site" not in url
+
+
+def test_telegram_xray_redaction_removes_site_door_defect_text():
+    safe=main.sanitize_telegram_xray_details([
+        "QUOTE BLOCKED: Door D-001 | closer broken | qty 1 | applied cost £0",
+        "SAFETY / SCOPE HOLD: Door D-002 | p.3 | Suspect ACM panel",
+        "SILENT LABOUR FALLBACKS: 1/1 failed doors used standard UK minutes: Door D-003",
+    ])
+    text=" ".join(safe)
+    assert all(x not in text for x in ("D-001","D-002","D-003","closer broken","Suspect ACM panel"))
+
+
+def test_callback_redirect_is_not_followed(monkeypatch):
+    import asyncio
+    seen=[]
+    def handler(request):
+        seen.append(request.url)
+        return httpx.Response(302,headers={"Location":"https://external.example/callback"},text="redirect")
+    async def run():
+        monkeypatch.setattr(main,"N8N_CALLBACK_URL","https://callback.example/endpoint")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler),follow_redirects=True) as client:
+            return await main.post_callback_with_retry(client,{"job_id":"fd_redirect1"},attempts=1)
+    ok,status,_preview=asyncio.run(run())
+    assert ok is False and status==302 and len(seen)==1
+
+
+def test_survey_standard_default_is_not_misrepresented():
+    assert main.resolve_standard_label(None,"BS 8214:2026")=="Not stated in supplied survey — manual confirmation required"

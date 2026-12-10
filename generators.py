@@ -42,12 +42,8 @@ def truncate_word_boundary(text: str, max_len: int) -> str:
 
 
 def build_tally_link(building: str, door_id: str, defect: str) -> str:
-    params = urllib.parse.urlencode({
-        "building": truncate_word_boundary(str(building), 60),
-        "door": str(door_id).strip()[:40],
-        "defect": truncate_word_boundary(str(defect), 80),
-    })
-    return f"{TALLY_BASE_URL}?{params}"
+    """Tally evidence URL without raw site, door or defect query parameters."""
+    return TALLY_BASE_URL
 
 
 def safe_plain_text(val, default: str = "") -> str:
@@ -151,13 +147,23 @@ def get_door_materials(d: dict) -> list[dict]:
         out = []
         for m in mats:
             if not isinstance(m, dict):
+                out.append({
+                    "part_needed": normalize_material_display("UNMAPPED: Malformed material entry", True, door_id),
+                    "unit": "Item", "qty": 1, "unit_cost_gbp": 0.0, "is_unmapped": True,
+                })
                 continue
-            raw_name = safe_plain_text(m.get("part_needed"), UNMAPPED_LABEL)
+            missing_identity = (
+                not safe_plain_text(m.get("part_code"), "")
+                and not safe_plain_text(m.get("part_needed"), "")
+                and not safe_plain_text(m.get("custom_description"), "")
+            )
+            raw_name = safe_plain_text(m.get("part_needed") or m.get("custom_description"), UNMAPPED_LABEL)
             code_low = safe_plain_text(m.get("part_code"), "").lower()
             if raw_name.lower() in _LABOUR_ONLY_SENTINELS or code_low == "no_parts_req":
                 continue
             is_unm = (
-                _parse_bool(m.get("is_unmapped", False))
+                missing_identity
+                or _parse_bool(m.get("is_unmapped", False))
                 or "UNMAPPED" in raw_name.upper()
                 or "MANUAL TRADE QUOTE" in raw_name.upper()
             )
@@ -256,7 +262,11 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     contractor_company = safe_excel_text(clean_contractor_name(building_info.get("contractor_company"), client_company))
     raw_site = safe_plain_text(building_info.get("building_name"), "Commercial Site").lstrip("–-— ").strip()
     building_name = safe_excel_text(raw_site, "Commercial Site")
-    standard_version = safe_excel_text(building_info.get("standard_version"), "BS 8214:2026")
+    survey_standard = safe_excel_text(building_info.get("survey_standard"), "Not stated in supplied survey — manual confirmation required")
+    standard_version = safe_excel_text(
+        building_info.get("estimate_reference_standard") or building_info.get("standard_version"),
+        "BS 8214:2026",
+    )
     survey_date = safe_excel_text(building_info.get("survey_date"), "")
 
     # Pre-build Material_Breakdown rows with unique Row Ref (R001, R002, ...)
@@ -303,10 +313,10 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     )
     needs_review_flag = _parse_bool(building_info.get("needs_review", False))
     rate_bad_expr = (
-        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$5)),'1Click_Quote_Calculator'!$C$5<=0,"
-        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$6)),'1Click_Quote_Calculator'!$C$6<0,"
-        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$7)),'1Click_Quote_Calculator'!$C$7<0,"
-        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$13)),'1Click_Quote_Calculator'!$C$13<0"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$5)),'1Click_Quote_Calculator'!$C$5<=0,'1Click_Quote_Calculator'!$C$5>500,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$6)),'1Click_Quote_Calculator'!$C$6<0,'1Click_Quote_Calculator'!$C$6>1,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$7)),'1Click_Quote_Calculator'!$C$7<0,'1Click_Quote_Calculator'!$C$7>0.5,"
+        "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$13)),'1Click_Quote_Calculator'!$C$13<0,'1Click_Quote_Calculator'!$C$13>50000"
     )
     qa_block_expr = (
         f'OR({unpriced_expr}>0, UPPER(TRIM(\'1Click_Quote_Calculator\'!$C$18))<>"APPROVED", {rate_bad_expr})'
@@ -322,7 +332,10 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["B2"] = "FIRE DOOR REMEDIATION SCHEDULE & STAGE 1 DESKTOP ESTIMATE"
     ws_dash["B2"].font = title_font
     ws_dash["B3"] = f"Prepared by: {contractor_company} | Client: {client_company} | Site: {building_name}"
-    ws_dash["B4"] = f"Reference Standard: {standard_version} | Survey / Report Date: {survey_date} | Trade Catalogue v{CATALOG_VERSION} (Verified {LAST_VERIFIED_DATE})"
+    ws_dash["B4"] = (
+        f"Survey Standard: {survey_standard} | Estimate Reference: {standard_version} | "
+        f"Survey / Report Date: {survey_date} | Trade Catalogue v{CATALOG_VERSION} (Verified {LAST_VERIFIED_DATE})"
+    )
 
     ws_dash.merge_cells("B6:C6")
     ws_dash["B6"] = (
@@ -710,13 +723,15 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_q.column_dimensions["C"].width = 38
     dv_rate = DataValidation(type="decimal", operator="between", formula1="0.01", formula2="500", allow_blank=False)
     dv_pct = DataValidation(type="decimal", operator="between", formula1="0", formula2="1", allow_blank=False)
+    dv_vat = DataValidation(type="decimal", operator="between", formula1="0", formula2="0.5", allow_blank=False)
     dv_fee = DataValidation(type="decimal", operator="between", formula1="0", formula2="50000", allow_blank=False)
     ws_q.add_data_validation(dv_rate)
     ws_q.add_data_validation(dv_pct)
+    ws_q.add_data_validation(dv_vat)
     ws_q.add_data_validation(dv_fee)
     dv_rate.add(ws_q["C5"])
     dv_pct.add(ws_q["C6"])
-    dv_pct.add(ws_q["C7"])
+    dv_vat.add(ws_q["C7"])
     dv_fee.add(ws_q["C13"])
 
     ws_q["B18"] = "Estimator QA Sign-Off (Type APPROVED to clear QA flags)"
@@ -854,7 +869,12 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
     client_esc = escape(client_raw)
     building_esc = escape(clean_site)
     date_esc = escape(safe_plain_text(building_info.get("survey_date"), ""))
-    std_esc = escape(safe_plain_text(building_info.get("standard_version"), "BS 8214:2026"))
+    std_esc = escape(safe_plain_text(
+        building_info.get("estimate_reference_standard") or building_info.get("standard_version"), "BS 8214:2026"
+    ))
+    survey_std_esc = escape(safe_plain_text(
+        building_info.get("survey_standard"), "Not stated in supplied survey — manual confirmation required"
+    ))
 
     # Detect unpriced/unmapped items and review flags for PDF/Excel parity
     unmapped_count = 0
@@ -873,7 +893,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         Paragraph("SURVEY-BASED FIRE DOOR REMEDIATION SCHEDULE & STAGE 1 DESKTOP ESTIMATE", title_style),
         Paragraph(
             f"<b>Prepared by:</b> {contractor_esc} | <b>Client:</b> {client_esc} | <b>Site:</b> {building_esc} | "
-            f"<b>Survey / Report Date:</b> {date_esc} | <b>Reference Standard:</b> {std_esc}",
+            f"<b>Survey / Report Date:</b> {date_esc} | <b>Survey Standard:</b> {survey_std_esc} | <b>Estimate Reference:</b> {std_esc}",
             sub_style,
         ),
         Paragraph(
