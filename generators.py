@@ -13,6 +13,7 @@ from reportlab.lib import colors
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from catalog import CATALOG_VERSION, LAST_VERIFIED_DATE
 
 DEFAULT_TALLY_URL = "https://tally.so/r/BEdLx4"
 
@@ -181,6 +182,12 @@ def get_door_materials(d: dict) -> list[dict]:
             })
         return out
 
+    has_explicit_part = bool(
+        safe_plain_text(d.get("part_needed"), "")
+        or safe_plain_text(d.get("part_code"), "")
+    )
+    if not has_explicit_part:
+        return []
     part_name = safe_plain_text(d.get("part_needed"), UNMAPPED_LABEL)
     if part_name.lower() in _LABOUR_ONLY_SENTINELS or safe_plain_text(d.get("part_code"), "").lower() == "no_parts_req":
         return []
@@ -192,7 +199,10 @@ def get_door_materials(d: dict) -> list[dict]:
     qty, bad_qty = _parse_strict_qty(d.get("qty"))
     unit_cost = _safe_float(d.get("unit_cost_gbp", 0.0), 0.0)
     if bad_qty or qty is None:
-        return []
+        is_unm = True
+        qty = 1
+        unit_cost = 0.0
+        part_name = f"UNMAPPED: {part_name} (Invalid Qty: {d.get('qty')})"
     if is_unm or unit_cost <= 0:
         is_unm = True
         unit_cost = 0.0
@@ -312,7 +322,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["B2"] = "FIRE DOOR REMEDIATION SCHEDULE & STAGE 1 DESKTOP ESTIMATE"
     ws_dash["B2"].font = title_font
     ws_dash["B3"] = f"Prepared by: {contractor_company} | Client: {client_company} | Site: {building_name}"
-    ws_dash["B4"] = f"Reference Standard: {standard_version} | Survey / Report Date: {survey_date}"
+    ws_dash["B4"] = f"Reference Standard: {standard_version} | Survey / Report Date: {survey_date} | Trade Catalogue v{CATALOG_VERSION} (Verified {LAST_VERIFIED_DATE})"
 
     ws_dash.merge_cells("B6:C6")
     ws_dash["B6"] = (
@@ -814,7 +824,7 @@ class _NumberedCanvas(rl_canvas.Canvas):
         self.setFillColor(colors.HexColor("#64748B"))
         width = self._pagesize[0]
         self.drawRightString(width - 20, 12, f"Page {self._pageNumber} of {page_count}")
-        self.drawString(20, 12, "Stage 1 Desktop Estimate — On-site competent-person verification required prior to works")
+        self.drawString(20, 12, f"Stage 1 Desktop Estimate (Catalogue v{CATALOG_VERSION}, verified {LAST_VERIFIED_DATE}) — On-site competent-person verification required")
         self.restoreState()
 
 

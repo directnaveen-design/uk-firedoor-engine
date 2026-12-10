@@ -1,5 +1,9 @@
 # UK Fire Door Remediation Parts Catalog (Standard UK Trade Supply Rates — BS 8214:2026 Ready)
 
+CATALOG_VERSION = "2026.12"
+LAST_VERIFIED_DATE = "2026-12-10"
+RATE_SOURCE_NOTE = "UK Trade Supply Benchmark (verified Dec 2026 — QS confirmation required before tender)"
+
 PARTS_CATALOG = {
     "DAMPER_600X300_60": {
         "code": "DAMPER_600X300_60",

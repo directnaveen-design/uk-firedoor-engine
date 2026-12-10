@@ -352,3 +352,137 @@ def test_gemini_backup_key_trace_uses_backup_index():
     assert main._gemini_provider_trace(
         "Gemini:primary-model(key#1)", "Chunk 1 (page 1)"
     ) == "Chunk 1 (page 1): Gemini:primary-model(key#1)"
+
+
+
+def test_single_material_fallback_never_drops_invalid_qty():
+    mats = generators.get_door_materials({
+        "door_id": "FD-77",
+        "part_needed": "Bespoke Fire Seal",
+        "qty": "TBD",
+        "unit_cost_gbp": 40.0,
+    })
+    assert len(mats) == 1
+    assert mats[0]["is_unmapped"] is True
+    assert mats[0]["qty"] == 1
+    assert mats[0]["unit_cost_gbp"] == 0.0
+    assert generators.get_door_materials({"door_id": "FD-78", "materials": []}) == []
+    assert generators.get_door_materials({
+        "door_id": "FD-79",
+        "part_needed": "Labour only",
+        "qty": "TBD",
+    }) == []
+
+
+def test_catalog_governance_metadata_present():
+    assert catalog.CATALOG_VERSION == "2026.12"
+    assert catalog.LAST_VERIFIED_DATE == "2026-12-10"
+    assert catalog.RATE_SOURCE_NOTE
+
+
+def test_fastapi_auth_and_corrupt_pdf_validation(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
+    monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
+    monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/v1/process-job",
+            json={"job_id": "fd_test123456"},
+            headers={"x-webhook-secret": "wrong_secret"},
+        )
+        assert response.status_code == 401
+        assert client.get("/health").status_code == 200
+
+    with pytest.raises(ValueError, match="PDFValidationError"):
+        main.validate_pdf_bytes(b"NOT_A_PDF_HEADER")
+
+
+def test_predraft_xray_and_telegram_html_split(tmp_path):
+    info = _sample_info()
+    info["needs_review"] = True
+    info["review_reasons"] = [f"Flag #{i}" for i in range(120)]
+    doors = _sample_doors()
+    xlsx = tmp_path / "xray.xlsx"
+    pdf = tmp_path / "xray.pdf"
+    generators.generate_excel_pack(info, doors, str(xlsx))
+    generators.generate_prework_pdf(info, doors, str(pdf))
+
+    audit = main.run_predraft_xray_audit(
+        str(xlsx),
+        str(pdf),
+        total_pages=20,
+        scanned_pages=10,
+        declared_doors=6,
+        total_surveyed=6,
+        failed_doors=doors,
+        excluded_doors=info["excluded_doors"],
+        processing_warnings=info["review_reasons"],
+        commercial={
+            "hourly_rate": 60.0,
+            "material_markup": 0.20,
+            "setup_fee_gbp": 295.0,
+            "vat_rate": 0.20,
+        },
+        provider_trail=["EMERGENCY:DeepSeek#1"],
+    )
+    assert audit["integrity_pass"] is True
+    assert audit["risk"] == "🔴 QUOTE BLOCKED"
+    assert audit["hybrid_multiplier"] == 1.5
+
+    messages = main.format_xray_telegram_messages(
+        "<b>Header</b>",
+        audit["details"] + [f"Long flag {index}: " + ("A&B <tag> " * 30) for index in range(120)],
+        max_len=600,
+    )
+    assert len(messages) >= 2
+    for message in messages:
+        assert len(message) <= 600
+        assert message.count("<blockquote expandable>") == message.count("</blockquote>")
+        assert message.count("<b>") == message.count("</b>")
+
+
+def test_callback_retry_recovers_on_second_attempt(monkeypatch):
+    import asyncio
+
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, text="Temporary unavailable")
+        return httpx.Response(200, json={"ok": True})
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await main.post_callback_with_retry(
+                client,
+                {"job_id": "fd_retry01"},
+                attempts=3,
+                timeout=5.0,
+            )
+
+    ok, code, _preview = asyncio.run(run())
+    assert ok is True
+    assert code == 200
+    assert calls["n"] == 2
+
+
+def test_count_scanned_pages_handles_empty_and_scanned_pdfs():
+    import io
+    from pypdf import PdfWriter
+    from engine_guard import count_scanned_pages
+
+    assert count_scanned_pages(b"") == 0
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    assert count_scanned_pages(buffer.getvalue()) == 1

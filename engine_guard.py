@@ -234,3 +234,12 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
         existing_door["labour_mins"] = standard_labour_fn(existing_mats)
 
     return True
+
+
+
+def count_scanned_pages(pdf_bytes: bytes) -> int:
+    """Count pages with sparse (<30 chars) selectable text for hybrid billing telemetry."""
+    if not pdf_bytes:
+        return 0
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    return sum(1 for page in reader.pages if len((page.extract_text() or "").strip()) < 30)
