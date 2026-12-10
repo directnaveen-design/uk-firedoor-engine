@@ -270,7 +270,7 @@ def test_distribute_qty_conserves_total_and_never_goes_negative(total_qty, count
 @settings(max_examples=50)
 @given(
     raw=st.text(max_size=200),
-    formula_prefix=st.sampled_from(["=", "+", "-", "@", "\\x00=", "\\x01+", "\\t-", "\\n@", "\\r="]),
+    formula_prefix=st.sampled_from(["=", "+", "-", "@", "\x00=", "\x01+", "\t-", "\n@", "\r="]),
 )
 def test_grouped_door_parser_and_excel_text_handle_adversarial_strings(raw, formula_prefix):
     candidate = formula_prefix + raw

@@ -1310,17 +1310,17 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             review_line = f"⚠️ REVIEW NEEDED: {'; '.join(reasons[:4])}" if needs_review else "✅ Clean QA (0 unmapped)"
             await send_tg(
                 client,
-                f"📄 Files Ready ({job.job_id})\\n"
-                f"Site: {site_name}\\n"
-                f"Model: {', '.join(models_used)}\\n"
-                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\\n"
-                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\\n"
-                f"Unmapped / QUOTE BLOCKED: {len(unmapped_door_ids)} door(s)\\n"
-                f"{review_line}\\n"
+                f"📄 Files Ready ({job.job_id})\n"
+                f"Site: {site_name}\n"
+                f"Model: {', '.join(models_used)}\n"
+                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
+                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\n"
+                f"Unmapped / QUOTE BLOCKED: {len(unmapped_door_ids)} door(s)\n"
+                f"{review_line}\n"
                 f"{gmail_draft_status}"
             )
             if not cb_ok:
-                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\\n{redact_sensitive(cb_preview)}")
+                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\n{redact_sensitive(cb_preview)}")
 
         except Exception as exc:
             err_msg = safe_error_summary(exc)
