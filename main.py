@@ -1710,15 +1710,26 @@ async def execute_pipeline(job: ProcessJobRequest):
 
 async def _execute_pipeline_locked(job: ProcessJobRequest):
     stage = "INIT"
+    tracker = TelegramJobTracker(job.job_id)
+    provider_trail: list[str] = []
+    current_location = "Job accepted; no PDF page assigned yet."
+    xray_result = None
     async with httpx.AsyncClient(follow_redirects=True) as client:
         try:
             stage = "CLAIM_JOB"
             claimed = await claim_job_processing(client, job.job_id)
             if not claimed:
-                await send_tg(client, f"ℹ️ Duplicate/already-processing job ignored: {job.job_id}")
+                await tracker.update(client, f"ℹ️ Duplicate/already-processing job ignored: {job.job_id}")
                 return
 
+            await tracker.update(
+                client,
+                f"🚀 <b>Job Started</b>\\nJob: {html.escape(job.job_id)}\\nSite: {html.escape(job.building_name)}\\nStatus: preparing survey download",
+                parse_mode="HTML",
+            )
+            sentry_breadcrumb("Job claimed for processing", category="pipeline", data={"job_id": job.job_id})
             stage = "DOWNLOAD_PDF"
+            current_location = f"Downloading raw-surveys/{job.job_id}/survey.pdf."
             # Server-derived storage path strictly bound to validated job_id (streamed with size cap)
             server_pdf_path = f"{job.job_id}/survey.pdf"
             buf = bytearray()
@@ -1735,21 +1746,31 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                         raise ValueError(f"PDFValidationError: PDF exceeds {MAX_PDF_BYTES} byte limit.")
             pdf_bytes = bytes(buf)
             del buf
+            current_location = "PDF downloaded; preparing trial slice and page-density counts."
+            await tracker.update(client, f"⬇️ <b>PDF Downloaded</b>\\nSize: {len(pdf_bytes)} bytes\\nStatus: parsing email rates", parse_mode="HTML")
 
             stage = "PARSE_EMAIL_RATES"
-            commercial, commercial_warnings = await extract_commercial_from_email(client, job)
+            commercial, commercial_warnings = await extract_commercial_from_email(client, job, provider_trail)
             if job.is_trial:
                 stage = "TRIAL_SLICE"
                 pdf_bytes, trial_orig_pages = await asyncio.to_thread(slice_pdf_for_trial, pdf_bytes)
             else:
                 trial_orig_pages = 0
             total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
+            scanned_pdf_pages = await asyncio.to_thread(count_scanned_pdf_pages, pdf_bytes)
+            audit_total_pages = total_pages
             del pdf_bytes
 
             stage = "AI_EXTRACTION"
+            current_location = f"Chunk 1 of {len(chunks)}; preparing provider extraction."
+            await tracker.update(
+                client,
+                f"🧠 <b>AI Extraction Started</b>\\nChunks: {len(chunks)}\\nOrder: NVIDIA → Gemini → consent-gated DeepSeek (text only)\\nStatus: extracting",
+                parse_mode="HTML",
+            )
             sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
             raw_chunk_outputs = await run_chunks_with_pacing([
-                (lambda sp=start_p, cb=c_bytes, first=(idx == 0): extract_chunk_with_gemini(client, sem, sp, cb, first, job, idx + 1))
+                (lambda sp=start_p, cb=c_bytes, first=(idx == 0): extract_chunk_with_gemini(client, sem, sp, cb, first, job, idx + 1, provider_trail))
                 for idx, (start_p, c_bytes) in enumerate(chunks)
             ])
 
@@ -1758,14 +1779,16 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             chunk_errors = []
             for idx, item in enumerate(raw_chunk_outputs):
                 if isinstance(item, Exception):
-                    chunk_errors.append(f"Chunk {idx + 1}: {safe_error_summary(item)}")
+                    chunk_errors.append(f"Chunk {idx + 1} (starting p.{chunks[idx][0]}): {safe_error_summary(item)}")
                 else:
                     res, mdl = item
                     chunk_results.append(res)
                     models_used_set.add(mdl)
 
             if chunk_errors or not chunk_results:
-                raise RuntimeError(f"Aborted: {len(chunk_errors)}/{len(chunks)} PDF chunk(s) failed — {'; '.join(chunk_errors[:3])}")
+                current_location = "; ".join(chunk_errors) or "No successful extraction chunk was returned."
+                raise RuntimeError(f"Aborted: {len(chunk_errors)}/{len(chunks)} PDF chunk(s) failed — {'; '.join(chunk_errors)}")
+            await tracker.update(client, f"🔎 <b>Extraction Complete</b>\\nChunks: {len(chunks)} | successful: {len(chunk_results)}\\nStatus: consolidating all door records", parse_mode="HTML")
 
             models_used = sorted(models_used_set)
             first_chunk = chunk_results[0] if chunk_results else {}
@@ -1790,7 +1813,8 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                 all_raw_doors.extend(valid_doors)
 
             if chunk_errors:
-                raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors[:3])}")
+                current_location = "; ".join(chunk_errors)
+                raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
             failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
             if job.is_trial:
                 failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = apply_trial_cap(
@@ -1803,18 +1827,18 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
 
             reasons = list(commercial_warnings) + list(proc_warnings)
             if chunk_errors:
-                reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors[:3])}")
+                reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors)}")
 
             unmapped_door_ids = [d["door_id"] for d in failed_doors if d["is_unmapped"]]
             if failed_doors:
                 missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
                 if missing_time_ids:
                     reasons.append(
-                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) had no printed labour time (standard UK joinery mins applied — verify): {', '.join(missing_time_ids[:10])}"
+                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) had no printed labour time (standard UK joinery mins applied — verify): {', '.join(missing_time_ids)}"
                     )
                 if unmapped_door_ids:
                     reasons.append(
-                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {', '.join(unmapped_door_ids[:10])}"
+                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {', '.join(unmapped_door_ids)}"
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
@@ -1849,15 +1873,53 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             }
 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
+            current_location = "Generating Excel workbook and Stage 1 PDF."
+            await tracker.update(client, "🧰 Generating Excel workbook and Stage 1 PDF.", parse_mode=None)
             xlsx_remote = f"{job.job_id}/UK_FireDoor_Compliance_Pack.xlsx"
             pdf_remote = f"{job.job_id}/UK_FireDoor_PreWork_Report.pdf"
 
+            stage = "BUILD_EXCEL_AND_PDF"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
                 xlsx_local = os.path.join(tmpdir, f"{job.job_id}.xlsx")
                 pdf_local = os.path.join(tmpdir, f"{job.job_id}.pdf")
+                current_location = "Building Excel estimate workbook."
+                await tracker.update(client, "🧮 Building the Excel estimate workbook.", parse_mode=None)
                 await asyncio.to_thread(generate_excel_pack, b_info, failed_doors, xlsx_local)
+
+                stage = "BUILD_PDF"
+                current_location = "Building Stage 1 pre-work PDF."
+                await tracker.update(client, "📑 Building the Stage 1 pre-work PDF.", parse_mode=None)
                 await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local)
 
+                stage = "PREDRAFT_XRAY_AUDIT"
+                current_location = "Inspecting generated XLSX formulas/protection and PDF integrity before upload or Gmail callback."
+                await tracker.update(client, "🩻 Running pre-draft X-Ray: every failed door, material, workbook guard and PDF.", parse_mode=None)
+                xray_result = await asyncio.to_thread(
+                    run_predraft_xray_audit,
+                    xlsx_local,
+                    pdf_local,
+                    audit_total_pages,
+                    scanned_pdf_pages,
+                    total_doors_declared,
+                    total_surveyed,
+                    failed_doors,
+                    excluded_doors,
+                    list(proc_warnings) + list(commercial_warnings),
+                    commercial,
+                    provider_trail,
+                )
+                if not xray_result["integrity_pass"]:
+                    await tracker.publish_xray(
+                        client,
+                        f"{xray_result['risk']} — {job.job_id}",
+                        xray_result["details"],
+                        reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
+                    )
+                    raise RuntimeError("Pre-Draft X-Ray failed Excel/PDF integrity; Gmail draft callback blocked.")
+
+                stage = "UPLOAD_STORAGE"
+                current_location = "Uploading X-Ray-passed XLSX and PDF to Supabase deliverables storage."
+                await tracker.update(client, "☁️ X-Ray passed. Uploading the audited Excel and PDF.", parse_mode=None)
                 with open(xlsx_local, "rb") as f:
                     up_x = await client.post(
                         f"{SUPABASE_URL}/storage/v1/object/deliverables/{xlsx_remote}",
@@ -1879,6 +1941,47 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                     )
                     up_p.raise_for_status()
 
+            xlsx_preview_url = None
+            pdf_preview_url = None
+            preview_warnings = []
+            try:
+                xlsx_preview_url = await create_supabase_signed_preview_url(client, "deliverables", xlsx_remote, 3600)
+            except Exception as preview_exc:
+                preview_warnings.append(f"Excel preview URL unavailable: {_format_provider_failure(preview_exc)}")
+                sentry_capture_exception(preview_exc, stage="SUPABASE_SIGNED_URL", tags={"file_type": "xlsx"})
+            try:
+                pdf_preview_url = await create_supabase_signed_preview_url(client, "deliverables", pdf_remote, 3600)
+            except Exception as preview_exc:
+                preview_warnings.append(f"PDF preview URL unavailable: {_format_provider_failure(preview_exc)}")
+                sentry_capture_exception(preview_exc, stage="SUPABASE_SIGNED_URL", tags={"file_type": "pdf"})
+            if xray_result is not None:
+                xray_result["details"].extend(preview_warnings)
+                xray_result["details"].append("Preview URL expiry requested: 1 hour.")
+
+            inline_rows = []
+            preview_buttons = []
+            if xlsx_preview_url:
+                preview_buttons.append({"text": "Preview Excel (1 hr)", "url": xlsx_preview_url})
+            if pdf_preview_url:
+                preview_buttons.append({"text": "Preview PDF (1 hr)", "url": pdf_preview_url})
+            if preview_buttons:
+                inline_rows.append(preview_buttons)
+            if SENTRY_ISSUE_URL:
+                inline_rows.append([{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}])
+            preview_keyboard = {"inline_keyboard": inline_rows} if inline_rows else None
+
+            if xray_result is not None:
+                xray_summary = (
+                    f"{xray_result['risk']} — {job.job_id}\\n"
+                    f"Site: {site_name} | Surveyed: {total_surveyed} | Failed: {len(failed_doors)} | Holds: {len(excluded_doors)}\\n"
+                    f"Unmapped / QUOTE BLOCKED: {xray_result['unmapped_count']}\\n"
+                    f"Integrity: Excel {'PASS' if xray_result['excel_integrity'] else 'FAIL'} | PDF {'PASS' if xray_result['pdf_integrity'] else 'FAIL'}\\n"
+                    f"Rates: £{commercial['hourly_rate']:.2f}/hr | Markup {commercial['material_markup']*100:.1f}% | Fee £{commercial['setup_fee_gbp']:.2f} | VAT {commercial['vat_rate']*100:.1f}%\\n"
+                    f"Pages: {audit_total_pages} ({scanned_pdf_pages} scanned) | WPU {xray_result['wpu']} | Hybrid {xray_result['hybrid_multiplier']:.2f}x | estimated slots {xray_result['planned_slots']}\\n"
+                    f"Providers: {', '.join(models_used)}"
+                )
+                await tracker.publish_xray(client, xray_summary, xray_result["details"], reply_markup=preview_keyboard)
+
             stage = "UPDATE_DB_COMPLETED"
             await update_job_status(client, job.job_id, {
                 "status": "completed",
@@ -1888,6 +1991,8 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             })
 
             stage = "APPS_SCRIPT_CALLBACK"
+            current_location = "Calling Apps Script to create a Gmail draft after X-Ray publication."
+            await tracker.append_status(client, "X-Ray complete — preparing the Gmail draft callback.")
             cb_resp = await client.post(
                 N8N_CALLBACK_URL,
                 json={
@@ -1930,30 +2035,45 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
             else:
                 gmail_draft_status = "Status: Gmail Draft Ready for QA"
 
-            review_line = f"⚠️ REVIEW NEEDED: {'; '.join(reasons[:4])}" if needs_review else "✅ Clean QA (0 unmapped)"
-            await send_tg(
-                client,
-                f"📄 Files Ready ({job.job_id})\n"
-                f"Site: {site_name}\n"
-                f"Model: {', '.join(models_used)}\n"
-                f"Doors: {total_surveyed} leaves | {len(failed_doors)} fail | {len(passed_doors)} pass | {len(no_access_doors)} no-access | {len(excluded_doors)} hold\n"
-                f"Totals: {total_labour_hrs} hrs | Base Materials £{total_base_mat:.2f}\n"
-                f"Unmapped / QUOTE BLOCKED: {len(unmapped_door_ids)} door(s)\n"
-                f"{review_line}\n"
-                f"{gmail_draft_status}"
-            )
+            await tracker.append_status(client, gmail_draft_status)
             if not cb_ok:
-                await send_tg(client, f"⚠️ Apps Script Callback Failed ({cb_resp.status_code}) for {job.job_id} — job stays COMPLETED:\n{redact_sensitive(cb_preview)}")
+                await tracker.append_status(
+                    client,
+                    f"Apps Script callback failed: HTTP {cb_resp.status_code}. Supabase job stays COMPLETED; check Gmail before any retry.",
+                )
+            else:
+                sentry_breadcrumb(
+                    "Apps Script callback confirmed Gmail draft readiness",
+                    category="pipeline",
+                    data={"job_id": job.job_id},
+                )
 
         except Exception as exc:
             err_msg = safe_error_summary(exc)
-            await send_tg(
-                client,
-                f"🚨 Railway Failed [{stage}]\n"
-                f"Job: {job.job_id}\n"
-                f"Site: {job.building_name}\n"
-                f"Error: {err_msg[:400]}"
+            sentry_capture_exception(exc, stage=stage, tags={"job_id": job.job_id, "site": job.building_name})
+            sentry_breadcrumb(
+                f"Job failed at stage {stage}",
+                category="pipeline.failure",
+                level="error",
+                data={"job_id": job.job_id, "stage": stage, "location": current_location, "error_type": type(exc).__name__},
             )
+            forensic_details = [
+                f"1. EXACT STAGE: {stage}",
+                f"2. EXACT LOCATION: {current_location}",
+                f"3. PROVIDER TRAIL: {'; '.join(provider_trail) if provider_trail else 'No successful provider call recorded.'}",
+                f"4. ROOT CAUSE: {_plain_failure_cause(exc, stage)}",
+                "5. CREDIT / NEXT ACTION: This engine cannot confirm automatic credit release because the external credit ledger is not queried here. Check the job/credit ledger before retrying; do not retry Apps Script until Gmail has been checked for an existing draft.",
+                f"SAFE ERROR SUMMARY: {err_msg}",
+            ]
+            try:
+                await tracker.publish_xray(
+                    client,
+                    f"🚨 JOB FAILED — {job.job_id}",
+                    forensic_details,
+                    reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
+                )
+            except Exception as telegram_exc:
+                sentry_capture_exception(telegram_exc, stage="TELEGRAM_FAILURE_CARD", tags={"job_id": job.job_id})
             try:
                 await update_job_status(client, job.job_id, {
                     "status": "failed",
