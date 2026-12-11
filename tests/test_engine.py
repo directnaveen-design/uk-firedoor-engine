@@ -806,6 +806,10 @@ def test_validate_door_extraction_schema_and_nullable_review_flags():
 def test_process_job_requires_matching_idempotency_key(monkeypatch):
     from fastapi.testclient import TestClient
     monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
+    monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
+    monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
     with TestClient(main.app) as client:
         auth = {"x-webhook-secret": "A" * 40}
         missing = client.post("/api/v1/process-job", json={"job_id": "fd_idem123"}, headers=auth)
