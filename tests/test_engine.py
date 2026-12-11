@@ -860,3 +860,18 @@ def test_sentry_redacts_uk_postcodes():
     assert "M1 1AE" not in scrubbed["message"]
     assert scrubbed["message"].count("[REDACTED_POSTCODE]") == 2
 
+
+
+def test_sentry_v3_data_collection_disables_sensitive_capture():
+    data = main.SENTRY_DATA_COLLECTION
+    assert data["user_info"] is False
+    assert data["http_bodies"] == []
+    assert data["http_headers"]["request"]["mode"] == "off"
+    assert data["cookies"]["mode"] == "off"
+    assert data["url_query_params"]["mode"] == "off"
+    assert data["graphql"] == {"document": False, "variables": False}
+    assert data["gen_ai"] == {"inputs": False, "outputs": False}
+    assert data["mcp"] == {"inputs": False, "outputs": False}
+    assert data["database_query_data"] is False
+    assert data["queues"] is False
+    assert data["frame_context_lines"] == 0
