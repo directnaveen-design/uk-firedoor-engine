@@ -16,6 +16,11 @@ MAX_NVIDIA_MODELS = 4 if API_TIER == "paid" else 2
 TRIAL_MAX_PAGES = 20
 TRIAL_MAX_DOORS = 15
 
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_PDF_IMAGE_PIXELS = 150_000_000
+MAX_PAGE_DIMENSION_POINTS = 14_400
+MAX_PAGE_AREA_POINTS_SQ = 100_000_000
+
 
 def compute_pdf_sha256(pdf_bytes: bytes) -> str:
     """Returns hex SHA-256 digest of the raw PDF bytes for duplicate detection."""
@@ -37,24 +42,94 @@ def slice_pdf_for_trial(pdf_bytes: bytes, max_pages: int = TRIAL_MAX_PAGES) -> t
     return buf.getvalue(), orig_pages
 
 
-def _resources_contain_image(resources, depth: int = 0) -> bool:
-    """Inspect image XObject metadata without decoding image bytes."""
-    if depth > 4 or resources is None:
-        return False
+def _resolved_object(value):
+    """Resolve a PDF indirect object without decoding stream/image bytes."""
+    if value is None:
+        return None
+    getter = getattr(value, "get_object", None)
+    return getter() if callable(getter) else value
+
+
+def _inspect_resources_for_images(resources, depth: int = 0, seen=None) -> tuple[bool, int]:
+    """Return (contains_image, pixel_total) using XObject metadata only."""
+    if depth > 8 or resources is None:
+        return False, 0
+    if seen is None:
+        seen = set()
     try:
-        xobjects = resources.get("/XObject")
+        resources = _resolved_object(resources)
+        xobjects = _resolved_object(resources.get("/XObject")) if hasattr(resources, "get") else None
         if not xobjects:
-            return False
+            return False, 0
+        found = False
+        pixels = 0
         for reference in xobjects.values():
-            obj = reference.get_object()
+            obj = _resolved_object(reference)
+            if obj is None:
+                continue
             subtype = str(obj.get("/Subtype") or "")
+            identity = getattr(reference, "idnum", None) or id(obj)
+            if identity in seen:
+                continue
+            seen.add(identity)
             if subtype == "/Image":
-                return True
-            if subtype == "/Form" and _resources_contain_image(obj.get("/Resources"), depth + 1):
-                return True
+                found = True
+                try:
+                    width = int(obj.get("/Width"))
+                    height = int(obj.get("/Height"))
+                except (TypeError, ValueError):
+                    raise ValueError("PDFValidationError: Image XObject has invalid dimensions.")
+                if width <= 0 or height <= 0:
+                    raise ValueError("PDFValidationError: Image XObject has invalid dimensions.")
+                image_pixels = width * height
+                if image_pixels > MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"PDFValidationError: Single image exceeds {MAX_IMAGE_PIXELS} pixel limit."
+                    )
+                pixels += image_pixels
+            elif subtype == "/Form":
+                nested_found, nested_pixels = _inspect_resources_for_images(
+                    obj.get("/Resources"), depth + 1, seen
+                )
+                found = found or nested_found
+                pixels += nested_pixels
+        return found, pixels
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"PDFValidationError: Unable to inspect PDF image metadata ({type(exc).__name__}).") from exc
+
+
+def _resources_contain_image(resources, depth: int = 0) -> bool:
+    """Compatibility wrapper used by scanned-page detection."""
+    try:
+        found, _pixels = _inspect_resources_for_images(resources, depth=depth)
+        return found
     except Exception:
         return False
-    return False
+
+
+def validate_pdf_image_budgets(reader) -> None:
+    """Reject pathological page geometry and image pixel budgets without decoding images."""
+    total_pixels = 0
+    for page_number, page in enumerate(reader.pages, 1):
+        try:
+            width = float(page.mediabox.width)
+            height = float(page.mediabox.height)
+        except Exception as exc:
+            raise ValueError(f"PDFValidationError: Page {page_number} has invalid dimensions.") from exc
+        if (
+            not (0 < width <= MAX_PAGE_DIMENSION_POINTS)
+            or not (0 < height <= MAX_PAGE_DIMENSION_POINTS)
+            or width * height > MAX_PAGE_AREA_POINTS_SQ
+        ):
+            raise ValueError(f"PDFValidationError: Page {page_number} dimensions exceed allowed limits.")
+        _found, page_pixels = _inspect_resources_for_images(page.get("/Resources"))
+        total_pixels += page_pixels
+        if total_pixels > MAX_PDF_IMAGE_PIXELS:
+            raise ValueError(
+                f"PDFValidationError: Cumulative PDF images exceed {MAX_PDF_IMAGE_PIXELS} pixel limit."
+            )
 
 
 def _page_has_image_content(page) -> bool:
