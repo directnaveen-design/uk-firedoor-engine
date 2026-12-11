@@ -66,6 +66,23 @@ DEEPSEEK_API_KEYS = list(dict.fromkeys(k.strip() for k in (os.getenv("DEEPSEEK_K
 DEEPSEEK_MODEL = (os.getenv("DEEPSEEK_MODEL") or "deepseek-flash").strip()
 ALLOW_EMERGENCY_DEEPSEEK = (os.getenv("ALLOW_EMERGENCY_DEEPSEEK") or "false").strip().lower() == "true"
 SENTRY_DSN = (os.getenv("SENTRY_DSN") or "").strip()
+SENTRY_DATA_COLLECTION = {
+    "user_info": False,
+    "http_bodies": [],
+    "http_headers": {"request": {"mode": "off"}},
+    "cookies": {"mode": "off"},
+    "url_query_params": {"mode": "off"},
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "frame_context_lines": 0,
+    "stack_frame_variables": {
+        "mode": "denylist",
+        "terms": ["password", "token", "secret", "api_key", "email_text", "pdf", "prompt", "authorization"],
+    },
+}
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 _default_nvidia_models = [
     "mistralai/mistral-large-4-1t-a52b",
@@ -423,21 +440,8 @@ if SENTRY_DSN:
         dsn=SENTRY_DSN,
         environment=(os.getenv("ENV") or "production").strip(),
         traces_sample_rate=0.0,
-        send_default_pii=False,
         release=(os.getenv("SENTRY_RELEASE") or os.getenv("RENDER_GIT_COMMIT") or None),
-        data_collection={
-            "user_info": False,
-            "http_bodies": [],
-            "gen_ai": {"inputs": False, "outputs": False},
-            "mcp": {"inputs": False, "outputs": False},
-            "database_query_data": False,
-            "queues": False,
-            "frame_context_lines": 0,
-            "stack_frame_variables": {
-                "mode": "denylist",
-                "terms": ["password", "token", "secret", "api_key", "email_text", "pdf", "prompt", "authorization"],
-            },
-        },
+        data_collection=SENTRY_DATA_COLLECTION,
         before_send=_sentry_before_send,
     )
 
