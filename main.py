@@ -551,6 +551,7 @@ async def _job_heartbeat_loop(client: httpx.AsyncClient, job_id: str):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            _schedule_ops_alert("STALLED_JOB", job_id=job_id, stage="JOB_HEARTBEAT", severity="WARN", summary=f"Heartbeat update failed: {type(exc).__name__}")
             sentry_capture_exception(exc, stage="JOB_HEARTBEAT")
 
 
@@ -2396,6 +2397,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
                 needs_review = xray_result["needs_review"]
                 reasons = list(xray_result["review_reasons"])
+                if needs_review or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"):
+                    _schedule_ops_alert(
+                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="PREDRAFT_XRAY_AUDIT", severity="WARN",
+                        summary="; ".join(reasons[:12]) or "Review, rate mismatch or commercial overrun hold is active.",
+                    )
                 if not xray_result["integrity_pass"]:
                     await tracker.publish_xray(
                         client,
@@ -2517,12 +2523,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 callback_confirmed = True
 
             if not cb_ok:
+                _schedule_ops_alert("DRAFT_CREATION_FAILED", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="CRITICAL", summary=f"Apps Script callback failed with HTTP {cb_code}.")
                 await update_job_status(client, job.job_id, {
                     "delivery_status": "callback_failed",
                     "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
                 })
                 gmail_draft_status = f"Status: Gmail Draft Not Confirmed — callback failed after 3 attempts (HTTP {cb_code})"
             else:
+                _schedule_ops_alert("DRAFT_READY", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="INFO", summary="Gmail draft creation callback confirmed.")
                 gmail_draft_status = "Status: Gmail Draft Ready for QA"
 
             await tracker.append_status(client, gmail_draft_status)
@@ -2553,6 +2561,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     sentry_capture_exception(telegram_exc, stage="POST_CALLBACK_TELEGRAM")
                 return
             err_msg = safe_error_summary(exc)
+            _schedule_ops_alert(
+                "ENGINE_PIPELINE_CRASH", job_id=job.job_id, stage=stage, severity="CRITICAL",
+                summary=f"{type(exc).__name__}: {err_msg}; location={current_location}; provider_trail={' ; '.join(provider_trail[-8:])}",
+            )
             sentry_capture_exception(exc, stage=stage)
             sentry_breadcrumb(
                 f"Job failed at stage {stage}",
@@ -2712,3 +2724,482 @@ async def start_job(
     bg.add_task(execute_pipeline, job)
     return {"status": "accepted", "job_id": job.job_id}
 
+
+
+# ---------------------------------------------------------------------------
+# v3 Proactive Ops & Two-Way Telegram Control
+# ---------------------------------------------------------------------------
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+OPENROUTER_OPS_MODEL = (os.getenv("OPENROUTER_OPS_MODEL") or "openrouter/free").strip()
+GEMINI_OPS_FREE_API_KEY = (os.getenv("GEMINI_OPS_FREE_API_KEY") or "").strip()
+TELEGRAM_WEBHOOK_SECRET = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+OPS_DEDUPE_TTL_SECONDS = _positive_int_env("OPS_DEDUPE_TTL_SECONDS", 1800, 86400)
+_OPS_DEDUPE_CACHE: dict[str, float] = {}
+_OPS_DEDUPE_CACHE_MAX = 500
+_OPS_PRIMARY_FAILURES: dict[str, int] = {}
+_OPS_HOLDING_NOTE = (
+    "Thank you for your email. We are reviewing the survey information and checking "
+    "the estimate before issuing the draft quotation. We will update you as soon as "
+    "those checks are complete. No action is required from you at this stage."
+)
+_OPS_TIER1 = {
+    "INTAKE_BLOCKED_OR_ERROR": (
+        "The intake request was rejected or could not be read safely.",
+        "Check the sender allowlist, job ID, PDF object path, file size and page count. "
+        "Correct the source issue and resubmit; do not bypass validation.",
+    ),
+    "CREDIT_HOLD": (
+        "The job is held by the credit or entitlement gate.",
+        "Check the customer, active credit lots, reservation and ledger idempotency "
+        "for this job. Resolve the ledger state before retrying.",
+    ),
+    "PROACTIVE_QA_HOLD": (
+        "The estimate has one or more QA or scope conditions requiring review.",
+        "Open the secured workbook and X-Ray evidence, resolve each review reason, "
+        "and obtain contractor approval before releasing a quote.",
+    ),
+    "DRAFT_CREATION_FAILED": (
+        "The Apps Script bridge did not confirm Gmail draft creation.",
+        "Check the callback response, Apps Script execution log and Gmail thread. "
+        "Confirm whether a draft already exists before retrying to avoid duplicates.",
+    ),
+    "DRAFT_MISSING_SLA": (
+        "A completed job has not received a Gmail draft within the expected window.",
+        "Check Apps Script queue/execution health and the compliance_jobs draft fields. "
+        "Do not send a second draft until the Gmail thread has been checked.",
+    ),
+    "STALLED_JOB": (
+        "A job heartbeat or processing-state update has stopped progressing.",
+        "Inspect the last pipeline stage and Render logs. Confirm whether the worker "
+        "is still active before reclaiming or retrying the job.",
+    ),
+}
+
+
+def _redact_ops_text(value: object) -> str:
+    """Remove contractor/customer PII and credentials before any ops-provider egress."""
+    text_value = str(value or "")
+    # URLs: strip all query strings, especially Supabase signed URL tokens.
+    text_value = re.sub(r"(?i)(https?://[^\s<>\"']+)\?[^\s<>\"']+", r"\1?[REDACTED_QUERY]", text_value)
+    text_value = re.sub(r"(?i)([?&](?:token|signature|sig|x-amz-[^=&#\s]+|x-goog-[^=&#\s]+|apikey|api_key|key)=)[^&#\s]+", r"\1[REDACTED]", text_value)
+    # Bearer credentials, common API key prefixes and compact JWTs.
+    text_value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text_value)
+    text_value = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED_SECRET]", text_value)
+    text_value = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED_JWT]", text_value)
+    text_value = re.sub(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", text_value)
+    text_value = re.sub(r"(?i)\b(?:GIR\s?0AA|(?:[A-PR-UWYZ][0-9][0-9A-HJKSTUW]?|[A-PR-UWYZ]{2}[0-9][0-9A-HJKSTUW]?)[ ]?[0-9][ABDEFGHJLNPQRSTUWXYZ]{2})\b", "[REDACTED_POSTCODE]", text_value)
+    text_value = re.sub(r"(?<!\w)(?:\+44\s?(?:\(0\)\s?)?|0)(?:7\d{3}|1\d{2}|2\d{2})[\s().-]*\d{3,4}[\s.-]*\d{3,4}(?!\w)", "[REDACTED_PHONE]", text_value)
+    return text_value[:12000]
+
+
+def _ops_dedupe_key(stage: str, severity: str, event_code: str, job_id: str | None) -> str:
+    raw = "|".join((stage.strip().upper(), severity.strip().upper(), event_code.strip().upper(), str(job_id or "")))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _claim_ops_alert_memory_fallback(dedupe_key: str) -> bool:
+    now = time.monotonic()
+    for key, expiry in list(_OPS_DEDUPE_CACHE.items()):
+        if expiry <= now:
+            _OPS_DEDUPE_CACHE.pop(key, None)
+    if dedupe_key in _OPS_DEDUPE_CACHE:
+        return False
+    if len(_OPS_DEDUPE_CACHE) >= _OPS_DEDUPE_CACHE_MAX:
+        oldest = min(_OPS_DEDUPE_CACHE, key=_OPS_DEDUPE_CACHE.get)
+        _OPS_DEDUPE_CACHE.pop(oldest, None)
+    _OPS_DEDUPE_CACHE[dedupe_key] = now + OPS_DEDUPE_TTL_SECONDS
+    return True
+
+
+async def claim_ops_alert(
+    client: httpx.AsyncClient,
+    *,
+    dedupe_key: str,
+    stage: str,
+    severity: str,
+    event_code: str,
+    job_id: str | None,
+    summary_redacted: str,
+) -> bool:
+    """Use durable Supabase RPC; use bounded process cache only when Supabase is unreachable."""
+    payload = {
+        "p_dedupe_key": dedupe_key,
+        "p_ttl_seconds": OPS_DEDUPE_TTL_SECONDS,
+        "p_stage": stage[:80],
+        "p_severity": severity.upper(),
+        "p_event_code": event_code[:80],
+        "p_job_id": str(job_id or "")[:100] or None,
+        "p_summary": _redact_ops_text(summary_redacted)[:1000],
+    }
+    try:
+        response = await client.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/claim_ops_alert",
+            headers=sb_headers(),
+            json=payload,
+            timeout=4.0,
+        )
+        response.raise_for_status()
+        return response.json() is True
+    except (httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError, httpx.RemoteProtocolError):
+        return True if severity.upper() == "INFO" else _claim_ops_alert_memory_fallback(dedupe_key)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code < 500:
+            raise
+        return True if severity.upper() == "INFO" else _claim_ops_alert_memory_fallback(dedupe_key)
+
+
+def _ops_tier1(event_code: str) -> dict | None:
+    item = _OPS_TIER1.get(str(event_code or "").strip().upper())
+    if not item:
+        return None
+    cause, action = item
+    return {"cause": cause, "owner_action": action, "client_holding_note": _OPS_HOLDING_NOTE, "tier": 1}
+
+
+async def _ops_openrouter_triage(client: httpx.AsyncClient, redacted_text: str) -> dict:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OpenRouter ops key is not configured")
+    response = await client.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
+        json={
+            "model": OPENROUTER_OPS_MODEL,
+            "temperature": 0.1,
+            "max_tokens": 450,
+            "messages": [
+                {"role": "system", "content": "You are a UK B2B fire-door estimating operations triage assistant. Use only the redacted operational summary. Return concise JSON with cause, owner_action, client_holding_note. Do not infer customer identity or disclose secrets."},
+                {"role": "user", "content": redacted_text},
+            ],
+        },
+        timeout=12.0,
+    )
+    response.raise_for_status()
+    content = response.json()["choices"][0]["message"]["content"]
+    parsed = json.loads(content) if isinstance(content, str) else content
+    if not isinstance(parsed, dict):
+        raise ValueError("OpenRouter ops response was not a JSON object")
+    return {k: _redact_ops_text(parsed.get(k, ""))[:1200] for k in ("cause", "owner_action", "client_holding_note")} | {"tier": 2}
+
+
+async def _ops_gemini_triage(client: httpx.AsyncClient, redacted_text: str) -> dict:
+    # This key is deliberately isolated from all PDF extraction/provider code.
+    if not GEMINI_OPS_FREE_API_KEY:
+        raise RuntimeError("Gemini ops-only fallback key is not configured")
+    response = await client.post(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        params={"key": GEMINI_OPS_FREE_API_KEY},
+        json={
+            "contents": [{"parts": [{"text": (
+                "Return JSON only with cause, owner_action, client_holding_note. "
+                "Triage this redacted UK B2B operations alert; do not infer identities.\\n"
+                + redacted_text
+            )}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 450, "responseMimeType": "application/json"},
+        },
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    raw = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini ops response was not a JSON object")
+    return {k: _redact_ops_text(parsed.get(k, ""))[:1200] for k in ("cause", "owner_action", "client_holding_note")} | {"tier": 3}
+
+
+async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dict):
+    job_id = str(event.get("job_id") or "")[:64]
+    event_code = str(event.get("event_code") or "OPS_ALERT")[:32]
+    severity = str(event.get("severity") or "WARN").upper()
+    lines = [
+        f"<b>{html.escape(severity)} · {html.escape(event_code)}</b>",
+        f"<b>Job:</b> <code>{html.escape(job_id or 'not supplied')}</code>",
+        f"<b>Cause:</b> {html.escape(_redact_ops_text(triage.get('cause', 'Operational alert')))[:900]}",
+        f"<b>Owner action:</b> {html.escape(_redact_ops_text(triage.get('owner_action', 'Review operational logs.')))[:1200]}",
+        f"<b>Client holding note:</b> {html.escape(_redact_ops_text(triage.get('client_holding_note', _OPS_HOLDING_NOTE)))[:1000]}",
+        f"<i>Triage tier {int(triage.get('tier', 1))} · redacted summary only</i>",
+    ]
+    buttons = [[
+        {"text": "Ack", "callback_data": f"ack:{job_id or 'none'}"[:64]},
+        {"text": "Client Note", "callback_data": f"note:{event_code}:{job_id or 'none'}"[:64]},
+    ]]
+    if severity in {"WARN", "CRITICAL"} and job_id:
+        buttons.append([{"text": "Retry", "callback_data": f"retry:{job_id}"[:64]}])
+    await telegram_api_request(
+        client,
+        "sendMessage",
+        {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": "\\n".join(lines),
+            "parse_mode": "HTML",
+            "reply_markup": {"inline_keyboard": buttons},
+            "disable_web_page_preview": True,
+        },
+    )
+
+
+async def emit_proactive_ops_alert(
+    event_code: str,
+    *,
+    job_id: str | None = None,
+    stage: str = "OPS",
+    severity: str = "WARN",
+    summary: str = "",
+):
+    """Never propagates an ops/Telegram failure into the live estimating pipeline."""
+    try:
+        safe_summary = _redact_ops_text(summary or event_code)
+        event = {
+            "event_code": str(event_code or "OPS_ALERT")[:80],
+            "job_id": str(job_id or "")[:100] or None,
+            "stage": str(stage or "OPS")[:80],
+            "severity": str(severity or "WARN").upper(),
+            "summary_redacted": safe_summary,
+        }
+        dedupe_key = _ops_dedupe_key(event["stage"], event["severity"], event["event_code"], event["job_id"])
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            claimed = await claim_ops_alert(
+                client,
+                dedupe_key=dedupe_key,
+                stage=event["stage"],
+                severity=event["severity"],
+                event_code=event["event_code"],
+                job_id=event["job_id"],
+                summary_redacted=safe_summary,
+            )
+            if not claimed:
+                return
+            triage = _ops_tier1(event["event_code"])
+            if triage is None:
+                redacted_prompt = _redact_ops_text(
+                    f"Event: {event['event_code']}\\nStage: {event['stage']}\\n"
+                    f"Severity: {event['severity']}\\nJob: {event['job_id'] or 'unknown'}\\n"
+                    f"Operational summary: {safe_summary}"
+                )
+                try:
+                    triage = await _ops_openrouter_triage(client, redacted_prompt)
+                except Exception:
+                    try:
+                        triage = await _ops_gemini_triage(client, redacted_prompt)
+                    except Exception:
+                        triage = {
+                            "cause": safe_summary or "Unclassified pipeline failure.",
+                            "owner_action": "Inspect the secured job record and application logs. Verify delivery state before retrying.",
+                            "client_holding_note": _OPS_HOLDING_NOTE,
+                            "tier": 3,
+                        }
+            # Sanitize all generated text again immediately before Telegram egress.
+            triage = {k: _redact_ops_text(v) for k, v in triage.items() if k != "tier"} | {"tier": triage.get("tier", 1)}
+            await _send_ops_telegram(client, event, triage)
+    except Exception as exc:
+        sentry_capture_exception(exc, stage="PROACTIVE_OPS_ALERT", tags={"event_code": event_code})
+        return
+
+
+def _schedule_ops_alert(event_code: str, **kwargs):
+    """Fire-and-forget wrapper; callback consumes task errors to avoid unhandled-task warnings."""
+    try:
+        task = asyncio.create_task(emit_proactive_ops_alert(event_code, **kwargs))
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+    except Exception:
+        return
+
+
+def _ops_service_role_configured() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_SECRET_KEY)
+
+
+@app.post("/api/v1/ops-alert", status_code=202)
+async def ops_alert_endpoint(
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    x_webhook_secret: str = Header(None),
+):
+    if not WEBHOOK_SECRET or len(WEBHOOK_SECRET) < 32:
+        raise HTTPException(status_code=500, detail="Server webhook secret misconfigured")
+    if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret.strip(), WEBHOOK_SECRET):
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    event_code = str(payload.get("event_code") or "OPS_ALERT")[:80]
+    job_id = str(payload.get("job_id") or "")[:100] or None
+    stage = str(payload.get("stage") or "OPS")[:80]
+    severity = str(payload.get("severity") or "WARN").upper()
+    if severity not in {"INFO", "WARN", "CRITICAL"}:
+        raise HTTPException(status_code=422, detail="Invalid severity")
+    summary = _redact_ops_text(payload.get("summary") or payload.get("message") or event_code)
+    background_tasks.add_task(
+        emit_proactive_ops_alert,
+        event_code,
+        job_id=job_id,
+        stage=stage,
+        severity=severity,
+        summary=summary,
+    )
+    return {"status": "queued", "event_code": event_code, "job_id": job_id}
+
+
+async def _telegram_supabase_get(client: httpx.AsyncClient, path: str, params: dict):
+    response = await client.get(f"{SUPABASE_URL}/rest/v1/{path}", headers=sb_headers(), params=params, timeout=8.0)
+    response.raise_for_status()
+    data = response.json()
+    return data if isinstance(data, list) else []
+
+
+async def _telegram_supabase_patch(client: httpx.AsyncClient, path: str, params: dict, body: dict):
+    response = await client.patch(
+        f"{SUPABASE_URL}/rest/v1/{path}",
+        headers=sb_headers(extra={"Prefer": "return=representation"}),
+        params=params,
+        json=body,
+        timeout=8.0,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return data if isinstance(data, list) else []
+
+
+async def _telegram_send_command(client: httpx.AsyncClient, chat_id: str, message: str):
+    await telegram_api_request(
+        client,
+        "sendMessage",
+        {"chat_id": chat_id, "text": _redact_ops_text(message)[:3900], "disable_web_page_preview": True},
+    )
+
+
+@app.post("/api/v1/telegram-webhook")
+async def telegram_webhook(
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    x_telegram_bot_api_secret_token: str = Header(None, alias="X-Telegram-Bot-Api-Secret-Token"),
+):
+    if not TELEGRAM_WEBHOOK_SECRET or not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+        x_telegram_bot_api_secret_token.strip(), TELEGRAM_WEBHOOK_SECRET
+    ):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    message = payload.get("message") or payload.get("edited_message")
+    callback = payload.get("callback_query")
+    sender_chat_id = None
+    if isinstance(message, dict):
+        sender_chat_id = str((message.get("chat") or {}).get("id", ""))
+    elif isinstance(callback, dict):
+        sender_chat_id = str(((callback.get("message") or {}).get("chat") or {}).get("id", ""))
+    if not TELEGRAM_CHAT_ID or not sender_chat_id or not hmac.compare_digest(sender_chat_id, TELEGRAM_CHAT_ID):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+        if isinstance(callback, dict):
+            callback_id = str(callback.get("id") or "")
+            data = str(callback.get("data") or "")
+            parts = data.split(":")
+            action = parts[0] if parts else ""
+            job_id = parts[-1] if len(parts) > 1 else ""
+            await telegram_api_request(client, "answerCallbackQuery", {"callback_query_id": callback_id})
+            if action == "ack" and job_id and job_id != "none":
+                await _telegram_supabase_patch(
+                    client, "ops_alert_events", {"job_id": f"eq.{job_id}", "acknowledged_at": "is.null"},
+                    {"acknowledged_at": datetime.now(timezone.utc).isoformat()},
+                )
+                await _telegram_send_command(client, sender_chat_id, f"✅ Acknowledged operational alerts for {job_id}.")
+            elif action == "note" and len(parts) == 3:
+                await _telegram_send_command(client, sender_chat_id, _OPS_HOLDING_NOTE)
+            elif action == "retry" and job_id:
+                rows = await _telegram_supabase_get(
+                    client, "compliance_jobs",
+                    {"select": "job_id,status,gmail_thread_id,sender_email,client_name,building_name,hourly_rate,material_markup,site_fee,vat_rate,standard_version,is_test,rates_source", "job_id": f"eq.{job_id}", "status": "eq.failed", "limit": "1"},
+                )
+                if not rows:
+                    await _telegram_send_command(client, sender_chat_id, "Retry refused: job is not in failed state.")
+                else:
+                    row = rows[0]
+                    changed = await _telegram_supabase_patch(
+                        client, "compliance_jobs", {"job_id": f"eq.{job_id}", "status": "eq.failed"},
+                        {"status": "pending", "updated_at": datetime.now(timezone.utc).isoformat()},
+                    )
+                    if not changed:
+                        await _telegram_send_command(client, sender_chat_id, "Retry refused: job state changed; inspect the job before retrying.")
+                    else:
+                        req = ProcessJobRequest(
+                            job_id=row["job_id"],
+                            gmail_thread_id=row.get("gmail_thread_id") or "",
+                            sender_email=row.get("sender_email") or "",
+                            client_name=row.get("client_name") or "UK Fire Contractor",
+                            building_name=row.get("building_name") or "Commercial Site",
+                            hourly_rate=row.get("hourly_rate") or 55,
+                            material_markup=row.get("material_markup") or 0.15,
+                            site_fee=row.get("site_fee") or 0,
+                            vat_rate=row.get("vat_rate") or 0.20,
+                            standard_version=row.get("standard_version") or "BS 8214:2026",
+                            is_trial=bool(row.get("is_test", False)),
+                            rates_source=row.get("rates_source"),
+                        )
+                        background_tasks.add_task(execute_pipeline, req)
+                        await _telegram_send_command(client, sender_chat_id, f"Retry queued for failed job {job_id}.")
+            return {"ok": True}
+
+        text_in = str((message or {}).get("text") or "").strip()
+        command = text_in.split()[0].split("@")[0].lower() if text_in else ""
+        if command == "/health":
+            await _telegram_send_command(client, sender_chat_id, "Engine API health: reachable. Use Render health check for deployment/runtime status.")
+        elif command == "/drift":
+            response = await client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/rpc_reconciliation_snapshot",
+                headers=sb_headers(),
+                json={},
+                timeout=8.0,
+            )
+            response.raise_for_status()
+            await _telegram_send_command(client, sender_chat_id, "Reconciliation snapshot:\\n" + json.dumps(response.json(), default=str)[:2500])
+        elif command == "/stuck":
+            stale_before = (datetime.now(timezone.utc) - timedelta(minutes=STALE_PROCESSING_MINUTES)).isoformat()
+            draft_before = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
+            rows = await _telegram_supabase_get(
+                client, "compliance_jobs",
+                {
+                    "select": "job_id,status,updated_at,draft_status,draft_created_at",
+                    "or": f"(and(status.eq.processing,updated_at.lt.{stale_before}),and(status.eq.completed,draft_created_at.is.null,updated_at.lt.{draft_before}))",
+                    "order": "updated_at.asc",
+                    "limit": "25",
+                },
+            )
+            if rows:
+                summary = "\\n".join(f"{r.get('job_id')} · {r.get('status')} · {r.get('updated_at')}" for r in rows)
+                await _telegram_send_command(client, sender_chat_id, "Stuck/missing-draft jobs:\\n" + summary)
+            else:
+                await _telegram_send_command(client, sender_chat_id, "No stalled processing or overdue missing-draft jobs found.")
+        else:
+            await _telegram_send_command(client, sender_chat_id, "Available commands: /health, /drift, /stuck")
+    return {"ok": True}
+
+
+# Keep ops-only Gemini credentials completely outside PDF extraction: the PDF
+# providers above continue to use GEMINI_API_KEYS only.
+
+
+# Consecutive-failure counters wrap only the two primary PDF providers. The
+# dedicated GEMINI_OPS_FREE_API_KEY is never referenced by PDF extraction.
+_ORIGINAL_CALL_NVIDIA_JSON = call_nvidia_json
+_ORIGINAL_CALL_GEMINI_JSON = call_gemini_json
+
+
+async def _ops_counted_primary_call(provider_name: str, original, *args, **kwargs):
+    try:
+        result = await original(*args, **kwargs)
+        _OPS_PRIMARY_FAILURES[provider_name] = 0
+        return result
+    except Exception as exc:
+        _OPS_PRIMARY_FAILURES[provider_name] = _OPS_PRIMARY_FAILURES.get(provider_name, 0) + 1
+        if _OPS_PRIMARY_FAILURES[provider_name] >= 3:
+            _OPS_PRIMARY_FAILURES[provider_name] = 0
+            _schedule_ops_alert(
+                "PRIMARY_PDF_PROVIDER_FAILURES",
+                stage="PDF_EXTRACTION",
+                severity="CRITICAL",
+                summary=f"{provider_name} failed three consecutive PDF extraction calls: {type(exc).__name__}",
+            )
+        raise
+
+
+async def call_nvidia_json(client: httpx.AsyncClient, prompt_text: str, timeout: float = 180.0):
+    return await _ops_counted_primary_call("NVIDIA", _ORIGINAL_CALL_NVIDIA_JSON, client, prompt_text, timeout)
+
+
+async def call_gemini_json(client: httpx.AsyncClient, parts: list, timeout: float = 180.0):
+    return await _ops_counted_primary_call("GEMINI_PRIMARY", _ORIGINAL_CALL_GEMINI_JSON, client, parts, timeout)

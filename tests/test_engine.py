@@ -875,3 +875,151 @@ def test_sentry_v3_data_collection_disables_sensitive_capture():
     assert data["database_query_data"] is False
     assert data["queues"] is False
     assert data["frame_context_lines"] == 0
+
+
+
+def _configure_ops_test_lifespan(monkeypatch):
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-service-role")
+    monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+
+# v3 proactive ops and Telegram control tests
+def test_redact_ops_text_removes_deep_pii_and_credentials():
+    raw = (
+        "email jane.contractor@example.co.uk postcode SW1A 1AA phone +44 7700 900123 "
+        "mobile 07123 456789 auth Bearer abcdefghijklmnop sk-abcdefghijklmnop "
+        "jwt " + ("eyJ" + "a" * 12) + "." + ("b" * 12) + "." + ("c" * 12) + " "
+        "url https://storage.example.test/file?token=abc123&X-Amz-Signature=secret"
+    )
+    safe = main._redact_ops_text(raw)
+    for secret in ("jane.contractor@example.co.uk", "SW1A 1AA", "+44 7700 900123", "07123 456789", "abcdefghijklmnop", "abc123", "secret"):
+        assert secret not in safe
+    assert "[REDACTED_EMAIL]" in safe
+    assert "[REDACTED_POSTCODE]" in safe
+    assert "[REDACTED_PHONE]" in safe
+
+
+def test_ops_tier1_bypasses_all_ai_providers(monkeypatch):
+    assert main._ops_tier1("DRAFT_CREATION_FAILED")["tier"] == 1
+    assert main._ops_tier1("CREDIT_HOLD")["client_holding_note"]
+    assert main._ops_tier1("UNKNOWN_CRASH") is None
+
+
+def test_ops_alert_endpoint_auth_and_background_queue(monkeypatch):
+    from fastapi.testclient import TestClient
+    _configure_ops_test_lifespan(monkeypatch)
+    queued = []
+    monkeypatch.setattr(main.BackgroundTasks, "add_task", lambda self, fn, *args, **kwargs: queued.append((fn, args, kwargs)))
+    with TestClient(main.app) as client:
+        bad = client.post("/api/v1/ops-alert", json={"event_code": "CREDIT_HOLD"}, headers={"x-webhook-secret": "bad"})
+        assert bad.status_code == 401
+        good = client.post(
+            "/api/v1/ops-alert",
+            json={"event_code": "CREDIT_HOLD", "job_id": "fd_test123456", "severity": "WARN", "summary": "held"},
+            headers={"x-webhook-secret": "S" * 40},
+        )
+        assert good.status_code == 202
+        assert good.json()["status"] == "queued"
+        assert queued and queued[0][0] is main.emit_proactive_ops_alert
+
+
+def test_ops_dedupe_uses_supabase_then_bounded_fallback(monkeypatch):
+    class BrokenClient:
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("offline")
+    main._OPS_DEDUPE_CACHE.clear()
+    monkeypatch.setattr(main, "_OPS_DEDUPE_CACHE_MAX", 500)
+    args = dict(dedupe_key="dedupe-test", stage="TEST", severity="WARN", event_code="TEST", job_id="fd_test123456", summary_redacted="safe")
+    import asyncio
+    assert asyncio.run(main.claim_ops_alert(BrokenClient(), **args)) is True
+    assert asyncio.run(main.claim_ops_alert(BrokenClient(), **args)) is False
+    info = dict(args, dedupe_key="info-test", severity="INFO")
+    assert asyncio.run(main.claim_ops_alert(BrokenClient(), **info)) is True
+
+
+def test_ops_openrouter_429_falls_back_to_gemini(monkeypatch):
+    calls = []
+    class Response:
+        def __init__(self, status, payload=None):
+            self.status_code = status
+            self._payload = payload or {}
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("429", request=httpx.Request("POST", "https://test"), response=httpx.Response(self.status_code))
+        def json(self):
+            return self._payload
+    class Client:
+        async def post(self, url, **kwargs):
+            calls.append(url)
+            if "openrouter" in url:
+                return Response(429)
+            return Response(200, {"candidates":[{"content":{"parts":[{"text":'{"cause":"safe","owner_action":"check","client_holding_note":"holding"}'}]}}]})
+    monkeypatch.setattr(main, "OPENROUTER_API_KEY", "or-test")
+    monkeypatch.setattr(main, "GEMINI_OPS_FREE_API_KEY", "gem-test")
+    import asyncio
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(main._ops_openrouter_triage(Client(), "redacted summary"))
+    triage = asyncio.run(main._ops_gemini_triage(Client(), "redacted summary"))
+    assert triage["tier"] == 3
+    assert calls[0].startswith("https://openrouter")
+    assert calls[1].startswith("https://generativelanguage")
+
+
+def test_telegram_webhook_rejects_bad_secret_and_foreign_chat(monkeypatch):
+    from fastapi.testclient import TestClient
+    _configure_ops_test_lifespan(monkeypatch)
+    monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    with TestClient(main.app) as client:
+        bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
+        assert bad_secret.status_code == 403
+        foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
+        assert foreign.status_code == 403
+
+
+def test_telegram_commands_health_drift_and_stuck(monkeypatch):
+    class FakeResponse:
+        def __init__(self, data): self.data=data
+        def raise_for_status(self): return None
+        def json(self): return self.data
+    class FakeClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            return FakeResponse([{"last_sync_utc":"2026-12-12T00:00:00Z","sync_mismatch_count":0,"wallet_conservation_drift":0}])
+        async def get(self, url, **kwargs):
+            return FakeResponse([])
+    monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    sent = []
+    async def fake_send(client, chat_id, text): sent.append(text)
+    monkeypatch.setattr(main, "_telegram_send_command", fake_send)
+    _configure_ops_test_lifespan(monkeypatch)
+    monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T"*40)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    from fastapi.testclient import TestClient
+    with TestClient(main.app) as client:
+        for command in ("/health", "/drift", "/stuck"):
+            response = client.post(
+                "/api/v1/telegram-webhook",
+                json={"message":{"chat":{"id":123456},"text":command}},
+                headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40},
+            )
+            assert response.status_code == 200
+    assert len(sent) == 3
+
+
+def test_ops_telegram_html_is_escaped(monkeypatch):
+    import asyncio
+    sent = []
+    async def fake_request(client, method, payload):
+        sent.append(payload)
+        return {}
+    monkeypatch.setattr(main, "telegram_api_request", fake_request)
+    event = {"event_code":"ENGINE_PIPELINE_CRASH","job_id":"fd_test123456","severity":"CRITICAL"}
+    triage = {"cause":"<script>alert(1)</script> & data","owner_action":"A < B","client_holding_note":"safe","tier":1}
+    asyncio.run(main._send_ops_telegram(object(), event, triage))
+    assert "&lt;script&gt;" in sent[0]["text"]
+    assert "<script>" not in sent[0]["text"]
