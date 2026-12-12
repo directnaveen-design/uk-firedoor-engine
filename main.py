@@ -2788,7 +2788,7 @@ def _redact_ops_text(value: object) -> str:
     text_value = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED_JWT]", text_value)
     text_value = re.sub(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", text_value)
     text_value = re.sub(r"(?i)\b(?:GIR\s?0AA|(?:[A-PR-UWYZ][0-9][0-9A-HJKSTUW]?|[A-PR-UWYZ]{2}[0-9][0-9A-HJKSTUW]?)[ ]?[0-9][ABDEFGHJLNPQRSTUWXYZ]{2})\b", "[REDACTED_POSTCODE]", text_value)
-    text_value = re.sub(r"(?<!\w)(?:\+44\s?(?:\(0\)\s?)?|0)(?:7\d{3}|1\d{2}|2\d{2})[\s().-]*\d{3,4}[\s.-]*\d{3,4}(?!\w)", "[REDACTED_PHONE]", text_value)
+    text_value = re.sub(r"(?<!\w)(?:\+44\s?(?:\(0\)\s?)?|0)(?:7\d{3}|1\d{2,4}|2\d{1,2})[\s().-]*\d{3,4}[\s.-]*\d{3,4}(?!\w)", "[REDACTED_PHONE]", text_value)
     return text_value[:12000]
 
 
