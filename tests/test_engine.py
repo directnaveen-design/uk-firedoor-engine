@@ -890,12 +890,12 @@ def _configure_ops_test_lifespan(monkeypatch):
 def test_redact_ops_text_removes_deep_pii_and_credentials():
     raw = (
         "email jane.contractor@example.co.uk postcode SW1A 1AA phone +44 7700 900123 "
-        "mobile 07123 456789 auth Bearer abcdefghijklmnop sk-abcdefghijklmnop "
+        "mobile 07123 456789 landline 020 7946 0958 +44 20 7946 0958 0161 496 0123 auth Bearer abcdefghijklmnop sk-abcdefghijklmnop "
         "jwt " + ("eyJ" + "a" * 12) + "." + ("b" * 12) + "." + ("c" * 12) + " "
         "url https://storage.example.test/file?token=abc123&X-Amz-Signature=secret"
     )
     safe = main._redact_ops_text(raw)
-    for secret in ("jane.contractor@example.co.uk", "SW1A 1AA", "+44 7700 900123", "07123 456789", "abcdefghijklmnop", "abc123", "secret"):
+    for secret in ("jane.contractor@example.co.uk", "SW1A 1AA", "+44 7700 900123", "07123 456789", "020 7946 0958", "+44 20 7946 0958", "0161 496 0123", "abcdefghijklmnop", "abc123", "secret"):
         assert secret not in safe
     assert "[REDACTED_EMAIL]" in safe
     assert "[REDACTED_POSTCODE]" in safe
