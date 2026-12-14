@@ -3062,7 +3062,7 @@ async def telegram_webhook(
             # Acknowledgement mutates ops_alert_events, so it is a write action.
             # Keep every callback read-only unless the explicit write flag is enabled.
             if action == "ack" and not writes_enabled():
-                return {"ok": True, "write_disabled": True}
+                return {"ok": True}
             if action == "ack" and job_id and job_id != "none":
                 await _telegram_supabase_patch(
                     client, "ops_alert_events", {"job_id": f"eq.{job_id}", "acknowledged_at": "is.null"},
