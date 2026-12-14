@@ -73,3 +73,10 @@ def test_ai_advisor_reports_missing_metrics_instead_of_guessing():
     assert "active_jobs: 4" in answer
     assert "credit_drift_count" in answer
     assert "UNAVAILABLE" not in answer
+
+@pytest.mark.parametrize("model", ["openrouter/free", "openrouter/auto", "deepseek/deepseek-chat"])
+def test_openrouter_ops_cannot_bypass_deepseek_provider_lock(monkeypatch, model):
+    monkeypatch.setattr(main, "OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(main, "OPENROUTER_OPS_MODEL", model)
+    with pytest.raises(RuntimeError, match="not provider-pinned"):
+        asyncio.run(main._ops_openrouter_triage(object(), "redacted operations summary"))
