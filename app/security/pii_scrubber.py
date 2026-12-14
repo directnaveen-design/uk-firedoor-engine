@@ -9,6 +9,10 @@ POSTCODE_RE = re.compile(r"(?i)\b(?:GIR\s?0AA|(?:[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{
 PHONE_RE = re.compile(r"(?<!\w)(?:\+44\s?\(?0?\)?|0)(?:[\s().-]?\d){9,10}(?!\w)")
 SECRET_PATTERNS = (
     re.compile(r"\bsb_secret_[A-Za-z0-9_-]+\b"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{8,}\b", re.IGNORECASE),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]+\b", re.IGNORECASE),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\bAIza[A-Za-z0-9_-]{1,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{1,}\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
