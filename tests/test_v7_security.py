@@ -37,7 +37,7 @@ def test_sentry_callbacks_scrub_recursively_and_fail_closed():
     assert "a@example.com" not in repr(safe)
     assert "SW1A 1AA" not in repr(safe)
     assert "secret" not in repr(safe)
-    assert before_breadcrumb({"message": "a@example.com"}, {})["message"] == "[REDACTED_EMAIL]"
+    assert before_breadcrumb({"message": "a@example.com"}, {}) is None
 
 
 def test_deepseek_startup_fail_fast_and_runtime_call_hard_disabled(monkeypatch):
