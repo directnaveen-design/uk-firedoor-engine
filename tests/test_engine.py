@@ -1046,6 +1046,8 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
             return self.rows
 
     class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.options = kwargs
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -1102,6 +1104,8 @@ def _assert_phase1_unknown_callback_is_read_only(monkeypatch, callback_data: str
             return [{"update_id": update_id}]
 
     class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.options = kwargs
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
