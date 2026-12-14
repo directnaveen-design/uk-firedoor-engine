@@ -49,7 +49,7 @@ revoke all on table public.incidents, public.telegram_updates_seen,
     public.telegram_audit_log, public.telegram_alert_outbox from public, anon, authenticated;
 grant all on table public.incidents, public.telegram_updates_seen,
     public.telegram_audit_log, public.telegram_alert_outbox to service_role;
-grant usage, select on all sequences in schema public to service_role;
+grant usage, select on sequence public.telegram_audit_log_id_seq, public.telegram_alert_outbox_id_seq to service_role;
 
 do $$
 declare t text;
