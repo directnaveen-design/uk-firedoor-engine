@@ -2798,6 +2798,11 @@ def _ops_tier1(event_code: str) -> dict | None:
 async def _ops_openrouter_triage(client: httpx.AsyncClient, redacted_text: str) -> dict:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OpenRouter ops key is not configured")
+    # Never allow a provider-ambiguous alias or a DeepSeek model through OpenRouter.
+    # Use the dedicated Gemini ops fallback unless an explicitly pinned safe model is configured.
+    model_id = OPENROUTER_OPS_MODEL.strip().lower()
+    if "deepseek" in model_id or model_id in {"openrouter/free", "openrouter/auto"}:
+        raise RuntimeError("OpenRouter ops model is not provider-pinned or is forbidden by the DeepSeek lock")
     response = await client.post(
         "https://openrouter.ai/api/v1/chat/completions",
         headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
