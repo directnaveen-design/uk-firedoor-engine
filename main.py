@@ -98,7 +98,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 SENTRY_ISSUE_URL = (os.getenv("SENTRY_ISSUE_URL") or "").strip()
 
-NVIDIA_MODELS = [m.strip() for m in os.getenv("NVIDIA_MODELS", "").split(",") if m.strip()] or _default_nvidia_models
+NVIDIA_MODELS = [m.strip() for m in os.getenv("NVIDIA_MODELS", "").split(",") if m.strip() and "deepseek" not in m.lower()] or _default_nvidia_models
 
 _raw_callback_url = (os.getenv("N8N_CALLBACK_URL") or "").strip()
 N8N_CALLBACK_URL = _raw_callback_url.split("?")[0] if _raw_callback_url else ""
@@ -3065,6 +3065,18 @@ async def telegram_webhook(
             elif action == "note" and len(parts) == 3:
                 await _telegram_send_command(client, sender_chat_id, _OPS_HOLDING_NOTE)
             elif action == "retry" and job_id:
+                if not writes_enabled():
+                    await _telegram_send_command(client, sender_chat_id, "Retry is disabled: TELEGRAM_WRITE_ACTIONS_ENABLED=false.")
+                    return {"ok": True}
+                await telegram_api_request(client, "sendMessage", {
+                    "chat_id": sender_chat_id,
+                    "text": "Confirm retry? This changes the job state and queues processing.",
+                    "reply_markup": {"inline_keyboard": [[{"text": "Confirm retry", "callback_data": f"confirm_retry:{job_id}"}]]}
+                })
+            elif action == "confirm_retry" and job_id:
+                if not writes_enabled():
+                    await _telegram_send_command(client, sender_chat_id, "Retry is disabled: TELEGRAM_WRITE_ACTIONS_ENABLED=false.")
+                    return {"ok": True}
                 rows = await _telegram_supabase_get(
                     client, "compliance_jobs",
                     {"select": "job_id,status,gmail_thread_id,sender_email,client_name,building_name,hourly_rate,material_markup,site_fee,vat_rate,standard_version,is_test,rates_source", "job_id": f"eq.{job_id}", "status": "eq.failed", "limit": "1"},
