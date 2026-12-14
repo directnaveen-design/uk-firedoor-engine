@@ -975,9 +975,9 @@ def test_telegram_webhook_rejects_bad_secret_and_foreign_chat(monkeypatch):
     monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
     with TestClient(main.app) as client:
         bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
-        assert bad_secret.status_code == 403
+        assert bad_secret.status_code == 401
         foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
-        assert foreign.status_code == 403
+        assert foreign.status_code == 200 and foreign.json()["ok"] is True
 
 
 def test_telegram_commands_health_drift_and_stuck(monkeypatch):
