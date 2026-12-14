@@ -27,3 +27,23 @@ def rate_limit_allowed(chat_id: str, *, limit: int = 20, window_seconds: int = 6
 
 def writes_enabled() -> bool:
     return os.getenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
+
+
+async def claim_telegram_update(client, supabase_url: str, headers: dict, update_id) -> bool:
+    """Atomically claim a Telegram update ID; false means PostgREST ignored a duplicate."""
+    if isinstance(update_id, bool):
+        raise ValueError("Telegram update_id must be an integer")
+    update_id = int(update_id)
+    if update_id < 0:
+        raise ValueError("Telegram update_id cannot be negative")
+    response = await client.post(
+        f"{supabase_url.rstrip('/')}/rest/v1/telegram_updates_seen",
+        headers=headers,
+        json={"update_id": update_id},
+        timeout=5.0,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    # PostgREST returns the inserted row(s) with return=representation; an empty
+    # list means ON CONFLICT DO NOTHING ignored this duplicate. Unknown shapes fail closed.
+    return isinstance(rows, list) and bool(rows)

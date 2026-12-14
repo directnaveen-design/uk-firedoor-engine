@@ -29,7 +29,7 @@ from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
-from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled
+from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
     CHUNK_CONCURRENCY,
     MAX_NVIDIA_MODELS,
@@ -3036,13 +3036,13 @@ async def telegram_webhook(
     if update_id is not None:
         try:
             async with httpx.AsyncClient(follow_redirects=False) as dedupe_client:
-                dedupe_response = await dedupe_client.post(
-                    f"{SUPABASE_URL}/rest/v1/telegram_updates_seen",
-                    headers=sb_headers(extra={"Prefer": "resolution=ignore-duplicates,return=representation"}),
-                    json={"update_id": int(update_id)}, timeout=5.0
+                claimed = await claim_telegram_update(
+                    dedupe_client,
+                    SUPABASE_URL,
+                    sb_headers(extra={"Prefer": "resolution=ignore-duplicates,return=representation"}),
+                    update_id,
                 )
-                dedupe_response.raise_for_status()
-                if not dedupe_response.json():
+                if not claimed:
                     return {"ok": True, "duplicate": True}
         except Exception as exc:
             sentry_capture_exception(exc, stage="TELEGRAM_DEDUPE")

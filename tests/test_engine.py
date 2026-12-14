@@ -310,20 +310,21 @@ def test_grouped_door_parser_and_excel_text_handle_adversarial_strings(raw, form
 
 
 
-def test_deepseek_emergency_gate_requires_switch_and_per_job_consent(monkeypatch):
+def test_deepseek_is_unconditionally_disabled_even_with_legacy_switch_and_job_consent(monkeypatch):
     job = main.ProcessJobRequest(job_id="fd_gate12345")
+    monkeypatch.setattr(main, "DEEPSEEK_ENABLED", False)
     monkeypatch.setattr(main, "ALLOW_EMERGENCY_DEEPSEEK", False)
-    monkeypatch.setattr(main, "DEEPSEEK_API_KEYS", ["test-key"])
+    monkeypatch.setattr(main, "DEEPSEEK_API_KEYS", ["legacy-test-key"])
     assert main._deepseek_is_allowed(job) is False
 
+    # Legacy emergency switch + an affirmative per-job consent must not reopen
+    # the disabled provider path.
     monkeypatch.setattr(main, "ALLOW_EMERGENCY_DEEPSEEK", True)
-    assert main._deepseek_is_allowed(job) is False
-
     consented_job = main.ProcessJobRequest(
         job_id="fd_gate12345",
         deepseek_data_consent=True,
     )
-    assert main._deepseek_is_allowed(consented_job) is True
+    assert main._deepseek_is_allowed(consented_job) is False
 
 
 def test_deepseek_failover_only_accepts_transient_provider_errors():
@@ -1023,3 +1024,176 @@ def test_ops_telegram_html_is_escaped(monkeypatch):
     asyncio.run(main._send_ops_telegram(object(), event, triage))
     assert "&lt;script&gt;" in sent[0]["text"]
     assert "<script>" not in sent[0]["text"]
+
+
+
+def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    _configure_ops_test_lifespan(monkeypatch)
+    monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "87654321")
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda chat_id: True)
+
+    seen_update_ids = set()
+    audit_rows = []
+    class FakeResponse:
+        def __init__(self, rows):
+            self.rows = rows
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.rows
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, **kwargs):
+            if url.endswith("/telegram_updates_seen"):
+                update_id = kwargs["json"]["update_id"]
+                if update_id in seen_update_ids:
+                    return FakeResponse([])
+                seen_update_ids.add(update_id)
+                return FakeResponse([{"update_id": update_id}])
+            if url.endswith("/telegram_audit_log"):
+                audit_rows.append(kwargs["json"])
+                return FakeResponse([])
+            raise AssertionError(f"Unexpected Telegram test HTTP POST: {url}")
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
+    sent_messages = []
+    async def fake_send(client, chat_id, message):
+        sent_messages.append(message)
+    monkeypatch.setattr(main, "_telegram_send_command", fake_send)
+
+    payload = {
+        "update_id": 987654321,
+        "message": {"chat": {"id": 87654321}, "text": "/health"},
+    }
+    headers = {"X-Telegram-Bot-Api-Secret-Token": "T" * 40}
+    with TestClient(main.app) as client:
+        first = client.post("/api/v1/telegram/webhook", json=payload, headers=headers)
+        second = client.post("/api/v1/telegram/webhook", json=payload, headers=headers)
+
+    assert first.status_code == 200 and first.json() == {"ok": True}
+    assert second.status_code == 200 and second.json() == {"ok": True, "duplicate": True}
+    assert len(seen_update_ids) == 1
+    assert len(audit_rows) == 1
+    assert sent_messages == [
+        "Engine API health: reachable. Use Render health check for deployment/runtime status."
+    ]
+
+
+def _assert_phase1_unknown_callback_is_read_only(monkeypatch, callback_data: str, update_id: int):
+    from fastapi.testclient import TestClient
+
+    _configure_ops_test_lifespan(monkeypatch)
+    monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "87654321")
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda chat_id: True)
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "true")
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return [{"update_id": update_id}]
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def post(self, url, **kwargs):
+            assert url.endswith("/telegram_updates_seen")
+            return FakeResponse()
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
+    telegram_methods = []
+    mutations = []
+    queued = []
+    async def fake_telegram_api(client, method, payload):
+        telegram_methods.append(method)
+        return {"ok": True}
+    async def fake_patch(client, path, params, body):
+        mutations.append((path, params, body))
+        return [{"updated": True}]
+    monkeypatch.setattr(main, "telegram_api_request", fake_telegram_api)
+    monkeypatch.setattr(main, "_telegram_supabase_patch", fake_patch)
+    monkeypatch.setattr(main, "_telegram_supabase_get", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        main.BackgroundTasks,
+        "add_task",
+        lambda self, fn, *args, **kwargs: queued.append((fn, args, kwargs)),
+    )
+
+    payload = {
+        "update_id": update_id,
+        "callback_query": {
+            "id": f"callback-{update_id}",
+            "data": callback_data,
+            "message": {"chat": {"id": 87654321}},
+        },
+    }
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/v1/telegram/webhook",
+            json=payload,
+            headers={"X-Telegram-Bot-Api-Secret-Token": "T" * 40},
+        )
+
+    assert response.status_code == 200 and response.json() == {"ok": True}
+    assert telegram_methods == ["answerCallbackQuery"]
+    assert mutations == []
+    assert queued == []
+
+
+def test_8a_overrun_approval_ref_cannot_be_written_by_phase1_telegram_callback(monkeypatch):
+    _assert_phase1_unknown_callback_is_read_only(
+        monkeypatch,
+        "overrun_approval_ref:fd_test_8a:APPROVED-REF",
+        987654322,
+    )
+
+
+def test_13_qs_proof_and_output_pdf_sha256_cannot_be_written_by_phase1_telegram_callback(monkeypatch):
+    _assert_phase1_unknown_callback_is_read_only(
+        monkeypatch,
+        "qs_proof:fd_test_13",
+        987654323,
+    )
+
+
+def test_13_predraft_xray_rejects_corrupt_pdf_before_output_release(tmp_path):
+    info = _sample_info()
+    doors = _sample_doors()
+    xlsx = tmp_path / "test13-output.xlsx"
+    pdf = tmp_path / "test13-output.pdf"
+    generators.generate_excel_pack(info, doors, str(xlsx))
+    generators.generate_prework_pdf(info, doors, str(pdf))
+    pdf.write_bytes(b"this is not a valid PDF proof artifact")
+
+    audit = main.run_predraft_xray_audit(
+        str(xlsx),
+        str(pdf),
+        total_pages=6,
+        scanned_pages=1,
+        declared_doors=6,
+        total_surveyed=6,
+        failed_doors=doors,
+        excluded_doors=info["excluded_doors"],
+        processing_warnings=[],
+        commercial={
+            "hourly_rate": 60.0,
+            "material_markup": 0.20,
+            "setup_fee_gbp": 295.0,
+            "vat_rate": 0.20,
+        },
+        provider_trail=[],
+    )
+
+    assert audit["pdf_integrity"] is False
+    assert audit["integrity_pass"] is False
+    assert audit["risk"] == "🔴 QUOTE BLOCKED — OUTPUT INTEGRITY FAILURE"
