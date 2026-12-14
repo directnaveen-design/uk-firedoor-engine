@@ -23,4 +23,4 @@ def deterministic_answer(question: str, metrics: dict) -> str:
     if unavailable:
         lines.append("Unavailable metrics: " + ", ".join(unavailable))
     lines.append("Safe next step: inspect the relevant tenant-scoped job/ledger records; no write action was performed.")
-    return "\\n".join(lines)
+    return "\n".join(lines)
