@@ -4,16 +4,16 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-EMAIL_RE = re.compile(r"(?i)\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b")
-POSTCODE_RE = re.compile(r"(?i)\\b(?:GIR\\s?0AA|(?:[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}))\\b")
-PHONE_RE = re.compile(r"(?<!\\w)(?:\\+44\\s?\\(?0?\\)?|0)(?:[\\s().-]?\\d){9,10}(?!\\w)")
+EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+POSTCODE_RE = re.compile(r"(?i)\b(?:GIR\s?0AA|(?:[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}))\b")
+PHONE_RE = re.compile(r"(?<!\w)(?:\+44\s?\(?0?\)?|0)(?:[\s().-]?\d){9,10}(?!\w)")
 SECRET_PATTERNS = (
-    re.compile(r"\\bsb_secret_[A-Za-z0-9_-]+\\b"),
-    re.compile(r"\\bAIza[A-Za-z0-9_-]{20,}\\b"),
-    re.compile(r"\\bsk-[A-Za-z0-9_-]{12,}\\b"),
-    re.compile(r"(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"\\beyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\b"),
-    re.compile(r"\\bbot\\d+:[A-Za-z0-9_-]+\\b"),
+    re.compile(r"\bsb_secret_[A-Za-z0-9_-]+\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+    re.compile(r"\bbot\d+:[A-Za-z0-9_-]+\b"),
 )
 
 def scrub_text(value: str) -> str:
@@ -26,7 +26,7 @@ def scrub_text(value: str) -> str:
             return urlunsplit((parts.scheme, parts.netloc, parts.path, "[REDACTED_QUERY]" if parts.query else "", ""))
         except ValueError:
             return "[REDACTED_URL]"
-    text = re.sub(r"https?://[^\\s<>\\\"]+", clean_url, text, flags=re.IGNORECASE)
+    text = re.sub(r"https?://[^\s<>\\"]+", clean_url, text, flags=re.IGNORECASE)
     text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     text = POSTCODE_RE.sub("[REDACTED_POSTCODE]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)
