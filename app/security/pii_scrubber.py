@@ -26,7 +26,7 @@ def scrub_text(value: str) -> str:
             return urlunsplit((parts.scheme, parts.netloc, parts.path, "[REDACTED_QUERY]" if parts.query else "", ""))
         except ValueError:
             return "[REDACTED_URL]"
-    text = re.sub(r"https?://[^\s<>\\"]+", clean_url, text, flags=re.IGNORECASE)
+    text = re.sub(r"https?://[^\s]+", clean_url, text, flags=re.IGNORECASE)
     text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     text = POSTCODE_RE.sub("[REDACTED_POSTCODE]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)
