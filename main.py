@@ -208,9 +208,12 @@ class ProcessJobRequest(BaseModel):
 
 
 async def telegram_api_request(client: httpx.AsyncClient, method: str, payload: dict):
-    """Telegram Bot API wrapper: three attempts, with 2-second backoff and Sentry capture."""
+    """Telegram Bot API wrapper: scrub every outgoing text before network egress."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return None
+    payload = dict(payload or {})
+    if isinstance(payload.get("text"), str):
+        payload["text"] = scrub_pii_text(payload["text"])
     last_exc = None
     for attempt in range(3):
         try:
