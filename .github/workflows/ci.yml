@@ -22,6 +22,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Enforce production endpoint and provider locks
+        shell: bash
+        run: |
+          railway_pattern='RAILWAY''_URL'
+          deepseek_var='DEEPSEEK''_ENABLED'
+          true_value='tr''ue'
+          if git grep -n -I -E "$railway_pattern" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
+            echo "Forbidden Railway endpoint reference detected."
+            exit 1
+          fi
+          if git grep -n -I -E "($deepseek_var)[[:space:]]*[:=][[:space:]]*[\"']?($true_value|1|yes)" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
+            echo "DeepSeek enablement is forbidden."
+            exit 1
+          fi
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
@@ -35,13 +50,13 @@ jobs:
           pip install pytest ruff bandit hypothesis
 
       - name: Syntax check (py_compile)
-        run: python -m py_compile catalog.py main.py generators.py engine_guard.py
+        run: python -m py_compile catalog.py main.py generators.py engine_guard.py app/security/pii_scrubber.py app/ops/telegram_bot.py app/ops/ai_advisor.py
 
       - name: Fatal lint check (ruff)
-        run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py engine_guard.py
+        run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py engine_guard.py app/
 
       - name: Security scan (bandit medium/high)
-        run: bandit -r catalog.py main.py generators.py engine_guard.py -ll
+        run: bandit -r catalog.py main.py generators.py engine_guard.py app/ -ll
 
       - name: Dependency and configuration scan (Trivy)
         uses: aquasecurity/trivy-action@v0.36.0
