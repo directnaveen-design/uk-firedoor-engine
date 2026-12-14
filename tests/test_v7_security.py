@@ -13,14 +13,14 @@ def test_recursive_pii_scrubber_redacts_uk_pii_and_secrets():
         "message": "jane@example.co.uk SW1A 1AA +44 7700 900123 07123 456789",
         "nested": [
             "https://storage.example.test/file?token=secret-value&sig=private",
-            "sb_secret_abcdefghijklmnop AIza12345678901234567890 sk-abcdefghijklmnop",
+            "sb_secret_abcdefghijklmnop nvapi-abcdefghijklmnop AIza12345678901234567890 sk-abcdefghijklmnop",
             "Bearer abcdefghijklmnop eyJabcdefgh.eyJabcdefgh.signature bot123456:ABC_def-123",
         ],
     }
     safe = scrub(raw)
     rendered = repr(safe)
     for value in ("jane@example.co.uk", "SW1A 1AA", "+44 7700 900123", "07123 456789",
-                  "secret-value", "private", "sb_secret_", "AIza123", "sk-abcdefghijklmnop",
+                  "secret-value", "private", "sb_secret_", "nvapi-abcdefghijklmnop", "AIza123", "sk-abcdefghijklmnop",
                   "abcdefghijklmnop", "eyJabcdefgh", "bot123456:"):
         assert value not in rendered
     assert "[REDACTED_EMAIL]" in rendered
