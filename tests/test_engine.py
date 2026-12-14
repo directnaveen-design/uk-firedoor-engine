@@ -1088,14 +1088,16 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
     ]
 
 
-def _assert_phase1_unknown_callback_is_read_only(monkeypatch, callback_data: str, update_id: int):
+def _assert_phase1_unknown_callback_is_read_only(
+    monkeypatch, callback_data: str, update_id: int, *, write_actions_enabled: bool = True
+):
     from fastapi.testclient import TestClient
 
     _configure_ops_test_lifespan(monkeypatch)
     monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
     monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "87654321")
     monkeypatch.setattr(main, "rate_limit_allowed", lambda chat_id: True)
-    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", str(write_actions_enabled).lower())
 
     class FakeResponse:
         def raise_for_status(self):
@@ -1152,6 +1154,15 @@ def _assert_phase1_unknown_callback_is_read_only(monkeypatch, callback_data: str
     assert telegram_methods == ["answerCallbackQuery"]
     assert mutations == []
     assert queued == []
+
+
+def test_telegram_ack_callback_is_read_only_when_write_actions_disabled(monkeypatch):
+    _assert_phase1_unknown_callback_is_read_only(
+        monkeypatch,
+        "ack:fd_alert_12345",
+        987654324,
+        write_actions_enabled=False,
+    )
 
 
 def test_8a_overrun_approval_ref_cannot_be_written_by_phase1_telegram_callback(monkeypatch):
