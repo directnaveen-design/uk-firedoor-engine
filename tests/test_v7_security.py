@@ -1,0 +1,75 @@
+import asyncio
+
+import pytest
+
+import main
+from app.security.pii_scrubber import scrub, scrub_text, before_send, before_breadcrumb
+from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled
+from app.ops.ai_advisor import build_advisor_context, deterministic_answer
+
+
+def test_recursive_pii_scrubber_redacts_uk_pii_and_secrets():
+    raw = {
+        "message": "jane@example.co.uk SW1A 1AA +44 7700 900123 07123 456789",
+        "nested": [
+            "https://storage.example.test/file?token=secret-value&sig=private",
+            "sb_secret_abcdefghijklmnop AIza12345678901234567890 sk-abcdefghijklmnop",
+            "Bearer abcdefghijklmnop eyJabcdefgh.eyJabcdefgh.signature bot123456:ABC_def-123",
+        ],
+    }
+    safe = scrub(raw)
+    rendered = repr(safe)
+    for value in ("jane@example.co.uk", "SW1A 1AA", "+44 7700 900123", "07123 456789",
+                  "secret-value", "private", "sb_secret_", "AIza123", "sk-abcdefghijklmnop",
+                  "abcdefghijklmnop", "eyJabcdefgh", "bot123456:"):
+        assert value not in rendered
+    assert "[REDACTED_EMAIL]" in rendered
+    assert "[REDACTED_POSTCODE]" in rendered
+    assert "[REDACTED_PHONE]" in rendered
+    assert "[REDACTED_QUERY]" in rendered
+    assert "[REDACTED_SECRET]" in rendered
+
+
+def test_sentry_callbacks_scrub_recursively_and_fail_closed():
+    event = {"message": "Contact a@example.com at SW1A 1AA",
+             "extra": {"url": "https://example.test/?key=secret"}}
+    safe = before_send(event, {})
+    assert "a@example.com" not in repr(safe)
+    assert "SW1A 1AA" not in repr(safe)
+    assert "secret" not in repr(safe)
+    assert before_breadcrumb({"message": "a@example.com"}, {})["message"] == "[REDACTED_EMAIL]"
+
+
+def test_deepseek_startup_fail_fast_and_runtime_call_hard_disabled(monkeypatch):
+    monkeypatch.setattr(main, "DEEPSEEK_ENABLED", True)
+    with pytest.raises(RuntimeError, match="DEEPSEEK_ENABLED must be false in production"):
+        main.validate_runtime_config()
+    monkeypatch.setattr(main, "DEEPSEEK_ENABLED", False)
+    monkeypatch.setattr(main, "DEEPSEEK_API_KEYS", ["should-never-load"])
+    assert main._deepseek_is_allowed(None) is False
+    with pytest.raises(RuntimeError, match="DeepSeek is disabled"):
+        asyncio.run(main.call_deepseek_json(object(), "sanitised text"))
+
+
+def test_telegram_auth_allowlist_rate_limit_and_write_lock(monkeypatch):
+    assert valid_webhook_secret("s" * 40, "s" * 40)
+    assert not valid_webhook_secret("wrong", "s" * 40)
+    assert owner_chat_allowed("12345", "12345")
+    assert not owner_chat_allowed("99999", "12345")
+    assert rate_limit_allowed("test-chat", limit=2, now=100.0)
+    assert rate_limit_allowed("test-chat", limit=2, now=101.0)
+    assert not rate_limit_allowed("test-chat", limit=2, now=102.0)
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "false")
+    assert writes_enabled() is False
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "true")
+    assert writes_enabled() is True
+
+
+def test_ai_advisor_reports_missing_metrics_instead_of_guessing():
+    context = build_advisor_context({"active_jobs": 4})
+    assert context["active_jobs"] == 4
+    assert context["credit_drift_count"] == "UNAVAILABLE"
+    answer = deterministic_answer("What is the current drift?", {"active_jobs": 4})
+    assert "active_jobs: 4" in answer
+    assert "credit_drift_count" in answer
+    assert "UNAVAILABLE" not in answer
