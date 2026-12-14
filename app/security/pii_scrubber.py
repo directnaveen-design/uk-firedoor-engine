@@ -48,13 +48,37 @@ def scrub(value):
 
 def before_send(event, hint=None):
     try:
-        return scrub(event)
+        safe = scrub(event)
+        if not isinstance(safe, dict):
+            return None
+        # Arbitrary request/context/extra payloads can contain resident names,
+        # survey text, raw email bodies, or PDF-derived content that regexes cannot identify.
+        for key in ("request", "user", "contexts", "extra", "breadcrumbs"):
+            safe.pop(key, None)
+        if safe.get("message"):
+            safe["message"] = "[REDACTED_EVENT_MESSAGE]"
+        logentry = safe.get("logentry")
+        if isinstance(logentry, dict) and logentry.get("message"):
+            logentry["message"] = "[REDACTED_LOG_MESSAGE]"
+            logentry.pop("params", None)
+        exception = safe.get("exception")
+        if isinstance(exception, dict):
+            for item in exception.get("values", []):
+                if isinstance(item, dict):
+                    item["value"] = "[REDACTED_EXCEPTION_MESSAGE]"
+                    stack = item.get("stacktrace")
+                    if isinstance(stack, dict):
+                        for frame in stack.get("frames", []):
+                            if isinstance(frame, dict):
+                                frame.pop("vars", None)
+                                frame.pop("pre_context", None)
+                                frame.pop("post_context", None)
+        return safe
     except Exception:
         # Fail closed: never send an event if sanitisation itself fails.
         return None
 
 def before_breadcrumb(crumb, hint=None):
-    try:
-        return scrub(crumb)
-    except Exception:
-        return None
+    # Breadcrumbs are free-form and may contain resident names or survey-derived data.
+    # Drop them rather than claim that regex-only scrubbing can identify every name.
+    return None
