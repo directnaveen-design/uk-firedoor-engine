@@ -2801,7 +2801,15 @@ async def _ops_openrouter_triage(client: httpx.AsyncClient, redacted_text: str) 
     # Never allow a provider-ambiguous alias or a DeepSeek model through OpenRouter.
     # Use the dedicated Gemini ops fallback unless an explicitly pinned safe model is configured.
     model_id = OPENROUTER_OPS_MODEL.strip().lower()
-    if "deepseek" in model_id or model_id in {"openrouter/free", "openrouter/auto"}:
+    # Require an explicit vendor/model identifier. OpenRouter routing aliases and
+    # provider-ambiguous names are rejected; DeepSeek is forbidden regardless of casing.
+    provider_pinned = bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*", model_id))
+    provider = model_id.split("/", 1)[0] if "/" in model_id else ""
+    if (
+        not provider_pinned
+        or provider == "openrouter"
+        or "deepseek" in model_id
+    ):
         raise RuntimeError("OpenRouter ops model is not provider-pinned or is forbidden by the DeepSeek lock")
     response = await client.post(
         "https://openrouter.ai/api/v1/chat/completions",
