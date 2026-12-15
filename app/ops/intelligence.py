@@ -78,7 +78,7 @@ def menu_keyboard() -> dict:
 def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> dict:
     rows = []
     choices = {
-        "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],
+        "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],\n        "job": ["trace", "diagnose", "chunks", "qa", "delivery", "credits", "history"],
         "queue": ["active", "waiting", "processing", "stuck", "failed", "held", "overruns", "quota", "deadletter"],
         "customers": ["all", "active", "at_risk", "low_credits", "on_hold", "repeat_issues"],
         "credits": ["summary", "available", "reserved", "captured", "expiring", "drift", "overruns", "payments", "ledger"],
@@ -214,6 +214,29 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             if not rows:
                 return _screen("Job", ["No matching job was found in the inspected job keys."], "job")
             row = rows[0]
+            actual_id = str(row.get("job_id") or "")
+            if sub in {"chunks", "trace"}:
+                if sub == "chunks":
+                    return _pending("Job · Chunks", "job")
+                history = await fetch_rows(client, "job_events", "from_status,to_status,from_delivery_status,to_delivery_status,attempt_count,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
+                lines = [f"• {_fmt(e.get('from_status'))} → {_fmt(e.get('to_status'))} · {_fmt(e.get('created_at'))}" for e in history[:PAGE_SIZE]]
+                return _screen("Job · Trace", lines or ["No job event history recorded."], "job")
+            if sub == "history":
+                history = await fetch_rows(client, "job_events", "from_status,to_status,from_delivery_status,to_delivery_status,attempt_count,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
+                lines = [f"• {_fmt(e.get('from_status'))} → {_fmt(e.get('to_status'))} · attempts {_fmt(e.get('attempt_count'))} · {_fmt(e.get('created_at'))}" for e in history[:PAGE_SIZE]]
+                return _screen("Job · History", lines or ["No job event history recorded."], "job")
+            if sub == "qa":
+                qa = await fetch_rows(client, "qa_exceptions", "external_exception_id,door_id,exception_type,resolution_status", {"job_id": f"eq.{actual_id}", "limit": "20"})
+                lines = [f"• {_fmt(e.get('exception_type'))} · {_fmt(e.get('resolution_status'))}" for e in qa[:PAGE_SIZE]]
+                return _screen("Job · QA", lines or ["No QA exception rows found."], "job")
+            if sub == "credits":
+                ledger = await fetch_rows(client, "credit_ledger", "entry_type,ledger_state,credits_delta,balance_after,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
+                lines = [f"• {_fmt(e.get('entry_type'))}/{_fmt(e.get('ledger_state'))} · delta {_fmt(e.get('credits_delta'))} · {_fmt(e.get('created_at'))}" for e in ledger[:PAGE_SIZE]]
+                return _screen("Job · Credits", lines or ["No job-linked credit ledger entries."], "job")
+            if sub == "delivery":
+                return _screen("Job · Delivery", [f"Mode: {_fmt(row.get('delivery_mode'))}", f"Delivered at: {_fmt(row.get('delivered_at'))}", "Storage object paths are intentionally withheld."], "job")
+            if sub == "diagnose":
+                return _screen("Job · Diagnose", [f"State: {_fmt(row.get('status'))}", f"Attempts: {_fmt(row.get('attempt_count'))}", "Detailed error text is withheld to prevent accidental PII disclosure.", "Recommended: inspect secured server logs and the QA evidence pack."], "job")
             lines = [
                 f"Job: <code>{_fmt(row.get('external_job_key') or row.get('job_id'))}</code>",
                 f"State: {_fmt(row.get('status'))} · Attempts: {_fmt(row.get('attempt_count'))}",
