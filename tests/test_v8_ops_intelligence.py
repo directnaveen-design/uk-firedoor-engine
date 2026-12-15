@@ -278,7 +278,7 @@ def test_duplicate_update_ids_are_dropped_for_messages_and_callbacks(monkeypatch
                                      "message": {"message_id": 1, "chat": {"id": 123456}}}
     result = run(main.telegram_webhook(payload, None, "secret"))
     assert result["duplicate"] is True
-    assert events == []
+    assert events == (["telegram"] if update_kind == "callback_query" else [])
 
 
 def test_write_callbacks_are_blocked_even_if_env_is_enabled(monkeypatch):
@@ -435,3 +435,55 @@ def test_job_chunk_and_ai_usage_views_remain_schema_pending():
     for screen, sub in [("job", "chunks"), ("report", "ai_usage"), ("health", "workers")]:
         text, _ = run(ops.resolve_screen(FakeReadClient([]), screen, sub=sub))
         assert ops.UNAVAILABLE in text
+
+
+def test_legacy_compliance_job_fallback_uses_only_live_legacy_columns():
+    class LegacyOnlyClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/survey_jobs"):
+                return FakeResponse([], status_code=200)
+            if url.endswith("/compliance_jobs"):
+                return FakeResponse([{"job_id": "fd_ABC123", "status": "processing", "attempt_count": 2}])
+            return FakeResponse([])
+    client = LegacyOnlyClient()
+    rows = run(ops._query_jobs(client, "job", "fd_ABC123"))
+    assert rows[0]["job_id"] == "fd_ABC123"
+    legacy_call = [call for call in client.calls if call[1].endswith("/compliance_jobs")][0]
+    assert legacy_call[2]["job_id"] == "eq.fd_ABC123"
+    assert "sender_email" not in legacy_call[2]["select"]
+    assert "gmail_thread_id" not in legacy_call[2]["select"]
+
+
+def test_customer_detail_related_reads_all_retain_exact_tenant_filter():
+    customer_id = "11111111-2222-4333-8444-555555555555"
+    client = FakeReadClient([{"customer_id": customer_id, "company_name": "Tenant A"}])
+    run(ops.resolve_screen(client, "customers", sub="all", argument=customer_id))
+    customer_reads = [call for call in client.calls if call[1].endswith(("/customers", "/survey_jobs", "/credit_lots"))]
+    assert customer_reads
+    for call in customer_reads:
+        assert call[2]["customer_id"] == f"eq.{customer_id}"
+
+
+def test_ops_alert_card_has_no_dynamic_job_callback_or_retry_button(monkeypatch):
+    captured = {}
+    async def telegram(client, method, payload):
+        captured.update({"method": method, "payload": payload})
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    run(main._send_ops_telegram(
+        object(),
+        {"job_id": "fd_SECRET999", "event_code": "STUCK_JOB", "severity": "CRITICAL"},
+        {"cause": "safe cause", "owner_action": "safe action", "client_holding_note": "safe note", "tier": 1},
+    ))
+    buttons = [button for row in captured["payload"]["reply_markup"]["inline_keyboard"] for button in row]
+    assert all(len(button["callback_data"].encode("utf-8")) <= 64 for button in buttons)
+    assert all("fd_SECRET999" not in button["callback_data"] for button in buttons)
+    assert not any(button["text"].lower() == "retry" for button in buttons)
+    assert any(button["text"].startswith("Ack") for button in buttons)
+
+
+def test_dashboard_includes_deterministic_next_best_action_section():
+    client = FakeReadClient([])
+    text, _ = run(ops.resolve_screen(client, "dashboard", sub="today"))
+    assert "Next Best Action:" in text
+    assert "No priority items found" in text
