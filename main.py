@@ -25,6 +25,7 @@ except ImportError:
     from pydantic import validator as _field_validator
 import httpx
 import sentry_sdk
+from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
@@ -442,18 +443,37 @@ def sentry_capture_exception(exc: Exception, stage: str = "", tags: dict | None 
         return
 
 
+def init_sentry_sdk(dsn: str | None = None, *, transport=None):
+    """Initialize Sentry using only options supported by the pinned SDK version."""
+    configured_dsn = (SENTRY_DSN if dsn is None else dsn).strip()
+    if not configured_dsn:
+        return None
+
+    options = {
+        "dsn": configured_dsn,
+        "environment": (os.getenv("ENV") or "production").strip(),
+        "traces_sample_rate": 0.0,
+        "release": (os.getenv("SENTRY_RELEASE") or os.getenv("RENDER_GIT_COMMIT") or None),
+        "data_collection": SENTRY_DATA_COLLECTION,
+        "server_name": "",  # SDK 3.0.2 maps None to socket.gethostname(); empty suppresses host identity.
+        "before_send": pii_before_send,
+        "before_breadcrumb": pii_before_breadcrumb,
+    }
+    if transport is not None:
+        options["transport"] = transport
+
+    supported_options = SENTRY_DEFAULT_OPTIONS
+    unsupported_options = set(options) - set(supported_options)
+    if unsupported_options:
+        raise RuntimeError(
+            "Unsupported sentry-sdk initialization options: "
+            + ", ".join(sorted(unsupported_options))
+        )
+    return sentry_sdk.init(**options)
+
+
 if SENTRY_DSN:
-    sentry_sdk.init(
-        dsn=SENTRY_DSN,
-        environment=(os.getenv("ENV") or "production").strip(),
-        traces_sample_rate=0.0,
-        release=(os.getenv("SENTRY_RELEASE") or os.getenv("RENDER_GIT_COMMIT") or None),
-        data_collection=SENTRY_DATA_COLLECTION,
-        send_default_pii=False,
-        server_name=None,
-        before_send=pii_before_send,
-        before_breadcrumb=pii_before_breadcrumb,
-    )
+    init_sentry_sdk()
 
 async def _iter_file_chunks(file_obj, chunk_size: int = 65536):
     """Yield file content in bounded blocks for storage upload."""
