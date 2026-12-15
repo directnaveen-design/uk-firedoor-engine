@@ -77,6 +77,17 @@ def menu_keyboard() -> dict:
 
 def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> dict:
     rows = []
+    choices = {
+        "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],
+        "queue": ["active", "waiting", "processing", "stuck", "failed", "held", "overruns", "quota", "deadletter"],
+        "customers": ["all", "active", "at_risk", "low_credits", "on_hold", "repeat_issues"],
+        "credits": ["summary", "available", "reserved", "captured", "expiring", "drift", "overruns", "payments", "ledger"],
+        "health": ["all", "services", "quota", "incidents", "webhooks", "storage", "workers", "controls"],
+        "report": ["daily", "weekly", "contractors", "revenue", "credits", "sla", "failures", "ai_usage", "capacity"],
+    }
+    options = choices.get(screen, [])
+    for i in range(0, len(options), 3):
+        rows.append([_button(item.replace("_", " ").title(), f"v7:sub:{screen}:{item}") for item in options[i:i + 3]])
     if pages > 1:
         pager = []
         if page > 0:
@@ -189,7 +200,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
     sub = (sub or "").lower()
     page = max(0, int(page))
     if screen == "menu":
-        return _screen("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu"), menu_keyboard()
+        text, _ = _screen("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu")
+        return text, menu_keyboard()
     if screen == "find":
         return _screen("Find a Job", ["Send a job ID, incident ID, masked customer ID, or a keyword such as <code>stuck jobs</code> as a normal message."], "find")
     if screen == "settings":
@@ -341,12 +353,14 @@ async def resolve_search(client, query: str) -> tuple[str, dict]:
     if low in {"waiting jobs", "pending jobs"}:
         return await resolve_screen(client, "queue", "waiting")
     if re.fullmatch(r"[0-9a-fA-F-]{36}", q) or re.fullmatch(r"fd_[A-Za-z0-9_-]{6,64}", q):
-        return await resolve_screen(client, "job", argument=q)
-    if re.fullmatch(r"[0-9a-fA-F-]{36}", q):
-        rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"id": f"eq.{q}", "limit": "1"})
-        if rows:
-            row = rows[0]
-            return _screen("Incident", [f"Severity: {_fmt(row.get('severity'))}", f"Layer: {_fmt(row.get('layer'))}", f"Status: {_fmt(row.get('status'))}", f"Occurred: {_fmt(row.get('occurred_at'))}"], "health")
+        result = await resolve_screen(client, "job", argument=q)
+        if "No matching job" not in result[0]:
+            return result
+        if re.fullmatch(r"[0-9a-fA-F-]{36}", q):
+            rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"id": f"eq.{q}", "limit": "1"})
+            if rows:
+                row = rows[0]
+                return _screen("Incident", [f"Severity: {_fmt(row.get('severity'))}", f"Layer: {_fmt(row.get('layer'))}", f"Status: {_fmt(row.get('status'))}", f"Occurred: {_fmt(row.get('occurred_at'))}"], "health")
     return _screen("Search", ["No verified match. Search supports exact job keys and known operational keywords; no broad PII search is performed."], "find")
 
 def advisor_answer(question: str, facts: dict) -> str:
@@ -384,6 +398,8 @@ async def callback_screen(client, callback: str) -> tuple[str, dict]:
     if len(parts) != 4 or parts[0] != "v7":
         return await resolve_screen(client, "menu")
     action, screen, page = parts[1], parts[2], parts[3]
+    if action == "sub":
+        return await resolve_screen(client, screen, sub=page)
     if screen not in {"menu", "find", "settings", "ask", "attention", "dashboard", "queue", "customers", "credits", "health", "report"}:
         return await resolve_screen(client, "menu")
     try:
