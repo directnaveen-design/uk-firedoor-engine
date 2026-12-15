@@ -3057,6 +3057,14 @@ async def _telegram_edit_command(client: httpx.AsyncClient, chat_id: str, messag
     )
 
 
+async def _telegram_answer_callback(callback_id: str):
+    """Always stop Telegram's callback spinner, including duplicate/rate-limited updates."""
+    if not callback_id:
+        return
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+        await telegram_api_request(client, "answerCallbackQuery", {"callback_query_id": callback_id, "text": ""})
+
+
 async def _telegram_resolve_message(client: httpx.AsyncClient, text_in: str):
     command, argument = ops_parse_command(text_in)
     if not command:
@@ -3146,12 +3154,16 @@ async def telegram_webhook(
                     update_id,
                 )
                 if not claimed:
+                    if isinstance(callback, dict):
+                        await _telegram_answer_callback(str(callback.get("id") or ""))
                     return {"ok": True, "duplicate": True}
         except Exception as exc:
             sentry_capture_exception(exc, stage="TELEGRAM_DEDUPE")
             raise HTTPException(status_code=503, detail="Webhook temporarily unavailable")
 
     if not rate_limit_allowed(sender_chat_id):
+        if isinstance(callback, dict):
+            await _telegram_answer_callback(str(callback.get("id") or ""))
         return {"ok": True, "rate_limited": True}
 
     async with httpx.AsyncClient(follow_redirects=False) as client:
