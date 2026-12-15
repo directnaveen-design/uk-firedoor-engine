@@ -33,7 +33,7 @@ jobs:
           DUMP_FILE="supabase_$TS.sql"
           trap 'rm -f "$DUMP_FILE"' EXIT
 
-          pg_dump "$SUPABASE_DB_URL" --no-owner --no-acl --format=plain --file="$DUMP_FILE"
+          pg_dump "$SUPABASE_DB_URL" --no-owner --no-acl --exclude-table-data='public.job_redaction_map' --exclude-table-data='public.job_chunks' --format=plain --file="$DUMP_FILE"
 
           # Passphrase is sent over stdin, not as a visible process argument.
           printf '%s' "$BACKUP_GPG_PASSPHRASE" | gpg \
