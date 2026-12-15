@@ -1062,6 +1062,8 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
             return self
         async def __aexit__(self, *args):
             return False
+        async def get(self, url, **kwargs):
+            return FakeResponse([])
         async def post(self, url, **kwargs):
             if url.endswith("/telegram_updates_seen"):
                 update_id = kwargs["json"]["update_id"]
@@ -1123,6 +1125,8 @@ def _assert_phase1_unknown_callback_is_read_only(
             return self
         async def __aexit__(self, *args):
             return False
+        async def get(self, url, **kwargs):
+            return FakeResponse([])
         async def post(self, url, **kwargs):
             assert url.endswith("/telegram_updates_seen")
             return FakeResponse()
