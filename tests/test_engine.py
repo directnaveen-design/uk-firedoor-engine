@@ -959,6 +959,7 @@ def test_ops_openrouter_429_falls_back_to_gemini(monkeypatch):
                 return Response(429)
             return Response(200, {"candidates":[{"content":{"parts":[{"text":'{"cause":"safe","owner_action":"check","client_holding_note":"holding"}'}]}}]})
     monkeypatch.setattr(main, "OPENROUTER_API_KEY", "or-test")
+    monkeypatch.setattr(main, "OPENROUTER_OPS_MODEL", "anthropic/claude-3.5-haiku")
     monkeypatch.setattr(main, "GEMINI_OPS_FREE_API_KEY", "gem-test")
     import asyncio
     with pytest.raises(httpx.HTTPStatusError):
@@ -968,6 +969,15 @@ def test_ops_openrouter_429_falls_back_to_gemini(monkeypatch):
     assert calls[0].startswith("https://openrouter")
     assert calls[1].startswith("https://generativelanguage")
 
+
+
+def test_ops_openrouter_rejects_provider_ambiguous_and_deepseek_models(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(main, "OPENROUTER_API_KEY", "or-test")
+    for model in ("openrouter/free", "openrouter/auto", "deepseek/deepseek-chat", "DeepSeek/V4", "unqualified-model"):
+        monkeypatch.setattr(main, "OPENROUTER_OPS_MODEL", model)
+        with pytest.raises(RuntimeError, match="provider-pinned|DeepSeek lock"):
+            asyncio.run(main._ops_openrouter_triage(object(), "redacted"))
 
 def test_telegram_webhook_rejects_bad_secret_and_foreign_chat(monkeypatch):
     from fastapi.testclient import TestClient
