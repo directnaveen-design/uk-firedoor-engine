@@ -232,6 +232,27 @@ async def _query_credits(client, sub: str, customer_id: str = "") -> list[dict]:
         params["customer_id"] = f"eq.{customer_id}"
     return await fetch_rows(client, "credit_lots", CREDIT_LOT_SELECT, params)
 
+async def next_best_actions(client) -> list[str]:
+    """Rank a small, deterministic set of owner actions from verified operational rows."""
+    actions: list[tuple[int, str, str]] = []
+    jobs = await _query_jobs(client, "stuck")
+    for row in jobs[:5]:
+        label = scrub_text(str(row.get("external_job_key") or row.get("job_id") or "job"))
+        actions.append((1, str(row.get("updated_at") or ""), f"Investigate stalled job {html.escape(label[:48])}"))
+    incidents = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"status": "eq.open", "order": "occurred_at.desc", "limit": "10"})
+    severity_rank = {"CRITICAL": 0, "HIGH": 1, "WARN": 2, "WARNING": 2, "MEDIUM": 3, "LOW": 4}
+    for row in incidents:
+        severity = str(row.get("severity") or "UNKNOWN").upper()
+        layer = scrub_text(str(row.get("layer") or "operations"))
+        actions.append((severity_rank.get(severity, 5), str(row.get("occurred_at") or ""), f"Review {severity} incident in {html.escape(layer[:36])}"))
+    alerts = await fetch_rows(client, "exceptions_and_alerts", "alert_id,severity,source_type,resolution_status,created_at", {"resolution_status": "eq.open", "order": "created_at.desc", "limit": "10"})
+    for row in alerts:
+        severity = str(row.get("severity") or "UNKNOWN").upper()
+        source = scrub_text(str(row.get("source_type") or "exception"))
+        actions.append((severity_rank.get(severity, 5) + 1, str(row.get("created_at") or ""), f"Review open {severity} {html.escape(source[:32])} item"))
+    actions.sort(key=lambda item: (item[0], item[1]))
+    return [f"{i}. {line}" for i, (_rank, _stamp, line) in enumerate(actions[:5], 1)] or ["No priority items found in the inspected records."]
+
 async def resolve_screen(client, screen: str, sub: str = "", argument: str = "", page: int = 0) -> tuple[str, dict]:
     """Resolve an owner screen using only fixed, schema-backed projections."""
     global LAST_JOB_ID
@@ -310,34 +331,31 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             selected = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
             return _screen(f"Job Queue · {sub or 'active'}", lines[:0] + [_job_line(r) for r in selected] if sub != "quota" else lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE], "queue", page, pages)
         if screen == "attention":
-            jobs = await _query_jobs(client, "stuck")
-            incidents = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"status": "eq.open", "order": "occurred_at.desc"})
-            lines = [f"• STUCK {_fmt(r.get('external_job_key') or r.get('job_id'))} · {_fmt(r.get('updated_at'))}" for r in jobs[:3]]
-            lines += [f"• INCIDENT {_fmt(r.get('severity'))} · {_fmt(r.get('layer'))} · {_fmt(r.get('status'))}" for r in incidents[:3]]
-            if not lines:
-                lines = ["No priority records found in the current capped queries."]
+            lines = await next_best_actions(client)
             return _screen("Needs Attention · Next Best Actions", lines[:5], "attention")
         if screen == "dashboard":
+            priorities = await next_best_actions(client)
             if sub == "contractors":
                 rows = await _query_customers(client, "all")
-                return _screen("Dashboard · Contractors", [f"Contractor records returned: {len(rows)} (cap 50)."], "dashboard")
+                return _screen("Dashboard · Contractors", [f"Contractor records returned: {len(rows)} (capped sample).", "Next Best Action:", *priorities], "dashboard")
             if sub == "revenue":
                 rows = await _query_credits(client, "payments")
                 lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · amount £{_fmt(r.get('amount_net_gbp'))}" for r in rows[:PAGE_SIZE]]
-                return _screen("Dashboard · Revenue (recent invoice sample)", lines or ["No invoice/payment rows returned."], "dashboard")
+                return _screen("Dashboard · Revenue (recent invoice sample)", [*lines, "Next Best Action:", *priorities], "dashboard")
             if sub == "forecast":
-                return _pending("Dashboard · Forecast", "dashboard")
+                text, markup = _pending("Dashboard · Forecast", "dashboard")
+                return _screen("Dashboard · Forecast", [UNAVAILABLE, "Next Best Action:", *priorities], "dashboard")
             if sub == "workload":
                 rows = await _query_jobs(client, "active")
                 counts: dict[str, int] = {}
                 for r in rows:
                     status = str(r.get("status") or "unknown")
                     counts[status] = counts.get(status, 0) + 1
-                return _screen("Dashboard · Workload", [f"• {k}: {v}" for k, v in sorted(counts.items())] or ["No job rows returned."], "dashboard")
+                return _screen("Dashboard · Workload", [*[f"• {k}: {v}" for k, v in sorted(counts.items())] or ["No job rows returned."], "Next Best Action:", *priorities], "dashboard")
             if sub == "attention":
-                return await resolve_screen(client, "attention")
+                return _screen("Dashboard · Attention", ["Next Best Action:", *priorities], "dashboard")
             rows = await _query_jobs(client, "today")
-            return _screen("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column."], "dashboard")
+            return _screen("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column.", "Next Best Action:", *priorities], "dashboard")
     if screen == "customers":
         if sub in {"at_risk", "repeat_issues"}:
             alerts = await fetch_rows(client, "exceptions_and_alerts", "alert_id,customer_id,severity,source_type,resolution_status,created_at", {"resolution_status": "eq.open", "order": "created_at.desc"})
