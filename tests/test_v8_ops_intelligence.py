@@ -90,7 +90,7 @@ def test_menu_has_ten_phone_first_destinations_and_freshness():
     text, markup = run(ops.resolve_screen(FakeReadClient(), "menu"))
     assert "Owner Control Centre" in text
     assert "Checked:" in text
-    assert len(all_buttons(markup)) == 10
+    assert len(all_buttons(markup)) == 13
 
 
 def test_every_navigation_callback_is_64_bytes_or_less():
@@ -313,3 +313,80 @@ def test_scrubber_still_masks_sensitive_values_in_display_strings():
     assert "person@example.com" not in value
     assert "SW1A 1AA" not in value
     assert "07123 456789" not in value
+
+
+@pytest.mark.parametrize("command,sub", [
+    ("/dashboard", "forecast"), ("/queue", "deadletter"),
+    ("/credits", "ledger"), ("/health", "workers"), ("/report", "ai_usage"),
+    ("/customers", "on_hold"),
+])
+def test_typed_parent_subcommands_dispatch_to_expected_screen(monkeypatch, command, sub):
+    captured = {}
+    async def fake_screen(client, screen, sub="", argument="", page=0):
+        captured.update({"screen": screen, "sub": sub, "argument": argument})
+        return "screen", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "ops_resolve_screen", fake_screen)
+    client = FakeReadClient()
+    run(main._telegram_resolve_message(client, f"{command} {sub}"))
+    assert captured["screen"] == command[1:]
+    assert captured["sub"] == sub
+
+
+def test_job_command_typed_subcommand_keeps_exact_job_id(monkeypatch):
+    captured = {}
+    async def fake_screen(client, screen, sub="", argument="", page=0):
+        captured.update({"screen": screen, "sub": sub, "argument": argument})
+        return "screen", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "ops_resolve_screen", fake_screen)
+    run(main._telegram_resolve_message(FakeReadClient(), "/job fd_ABC123 trace"))
+    assert captured == {"screen": "job", "sub": "trace", "argument": "fd_ABC123"}
+
+
+def test_plain_text_customer_mask_search_rereads_exact_tenant():
+    suffix = "abcdef"
+    full_id = "11111111-2222-4333-8444-555555abcdef"
+    class CustomerSearchClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/customers") and params.get("customer_id") is None:
+                return FakeResponse([{"customer_id": full_id, "company_name": "Example Contractor"}])
+            if url.endswith("/customers") and params.get("customer_id") == f"eq.{full_id}":
+                return FakeResponse([{"customer_id": full_id, "company_name": "Example Contractor"}])
+            return FakeResponse([])
+    client = CustomerSearchClient()
+    text, _ = run(ops.resolve_search(client, "…abcdef"))
+    customer_calls = [x[2] for x in client.calls if x[1].endswith("/customers")]
+    assert len(customer_calls) == 2
+    assert customer_calls[1]["customer_id"] == f"eq.{full_id}"
+    assert "Example Contractor" in text
+
+
+def test_rendered_screen_stays_within_telegram_character_limit():
+    text, _ = ops._screen("Large screen", ["x" * 10000], "menu")
+    assert len(text) <= 4096
+
+
+def test_every_screen_contains_checked_timestamp_and_navigation():
+    client = FakeReadClient([])
+    for screen in ["menu", "find", "settings", "ask", "queue", "attention", "dashboard",
+                   "customers", "credits", "health", "report"]:
+        text, markup = run(ops.resolve_screen(client, screen))
+        assert "Checked:" in text, screen
+        labels = [b["text"] for b in all_buttons(markup)]
+        assert "⬅️ Back" in labels and "🏠 Home" in labels and "🔄 Refresh" in labels, screen
+
+
+def test_callback_navigation_preserves_typed_subcommand_across_pages():
+    client = FakeReadClient([{"job_id": str(i), "external_job_key": f"fd_{i:06d}",
+                              "status": "failed", "qa_flag": False, "updated_at": "2026-12-15"}
+                             for i in range(12)])
+    run(ops.resolve_screen(client, "queue", sub="failed"))
+    text, _ = run(ops.callback_screen(client, "v7:page:queue:1"))
+    assert "Queue · failed" in text
+
+
+def test_callback_data_contains_no_dynamic_job_or_tenant_identifier():
+    token = ops.callback_data("queue", 0, "screen")
+    assert "fd_" not in token
+    assert "customer_id" not in token
+    assert len(token.encode("utf-8")) <= 64
