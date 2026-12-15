@@ -12,6 +12,8 @@ from typing import Any
 from app.security.pii_scrubber import scrub_text
 
 PAGE_SIZE = 5
+LAST_SCREEN_SUB: dict[str, str] = {}
+LAST_JOB_ID = ""
 MAX_TELEGRAM_TEXT = 4096
 QUERY_TIMEOUT = 8.0
 UNAVAILABLE = "Unavailable (schema pending)"
@@ -196,8 +198,12 @@ async def _query_credits(client, sub: str, customer_id: str = "") -> list[dict]:
 
 async def resolve_screen(client, screen: str, sub: str = "", argument: str = "", page: int = 0) -> tuple[str, dict]:
     """Resolve an owner screen using only fixed, schema-backed projections."""
+    global LAST_JOB_ID
     screen = (screen or "menu").lower()
     sub = (sub or "").lower()
+    LAST_SCREEN_SUB[screen] = sub
+    if screen == "job" and argument:
+        LAST_JOB_ID = argument
     page = max(0, int(page))
     if screen == "menu":
         text, _ = _screen("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu")
@@ -362,7 +368,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             rows = await _query_credits(client, "summary")
             lines = [f"• {_fmt(r.get('plan_code'))} · remaining {_fmt(r.get('remaining_doors'))}" for r in rows[:PAGE_SIZE]]
         return _screen(f"Report · {sub}", lines or ["No records returned."], "report")
-    return _screen("Owner Control Centre", ["Unknown screen. Return Home."], "menu"), menu_keyboard()
+    text, _ = _screen("Owner Control Centre", ["Unknown screen. Return Home."], "menu")
+    return text, menu_keyboard()
 
 async def resolve_search(client, query: str) -> tuple[str, dict]:
     q = (query or "").strip()
@@ -422,11 +429,13 @@ async def callback_screen(client, callback: str) -> tuple[str, dict]:
         return await resolve_screen(client, "menu")
     action, screen, page = parts[1], parts[2], parts[3]
     if action == "sub":
-        return await resolve_screen(client, screen, sub=page)
+        return await resolve_screen(client, screen, sub=page, argument=LAST_JOB_ID if screen == "job" else "")
+    if action in {"page", "refresh", "screen"}:
+        return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=int(page) if page.isdigit() else 0)
     if screen not in {"menu", "find", "settings", "ask", "attention", "dashboard", "queue", "customers", "credits", "health", "report"}:
         return await resolve_screen(client, "menu")
     try:
         page_number = int(page)
     except ValueError:
         page_number = 0
-    return await resolve_screen(client, screen, page=page_number)
+    return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=page_number)
