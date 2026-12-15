@@ -76,6 +76,7 @@ def menu_keyboard() -> dict:
     rows = []
     for i in range(0, len(SCREEN_BUTTONS), 2):
         rows.append([_button(label, callback_data(screen)) for label, screen in SCREEN_BUTTONS[i:i + 2]])
+    rows.append([_button("⬅️ Back", callback_data("menu")), _button("🏠 Home", callback_data("menu")), _button("🔄 Refresh", callback_data("menu", 0, "refresh"))])
     return {"inline_keyboard": rows}
 
 def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> dict:
@@ -285,8 +286,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 return _screen("Dashboard · Contractors", [f"Contractor records returned: {len(rows)} (cap 50)."], "dashboard")
             if sub == "revenue":
                 rows = await _query_credits(client, "payments")
-                total = sum(float(r.get("amount_net_gbp") or 0) for r in rows if str(r.get("status", "")).lower() == "paid")
-                return _screen("Dashboard · Revenue", [f"Paid invoice rows in capped sample: {sum(1 for r in rows if str(r.get('status','')).lower() == 'paid')}", f"Net GBP total in capped sample: £{total:.2f}", "This is a maximum-50-row sample, not a lifetime total."], "dashboard")
+                lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · amount £{_fmt(r.get('amount_net_gbp'))}" for r in rows[:PAGE_SIZE]]
+                return _screen("Dashboard · Revenue (recent invoice sample)", lines or ["No invoice/payment rows returned."], "dashboard")
             if sub == "forecast":
                 return _pending("Dashboard · Forecast", "dashboard")
             if sub == "workload":
@@ -298,10 +299,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 return _screen("Dashboard · Workload", [f"• {k}: {v}" for k, v in sorted(counts.items())] or ["No job rows returned."], "dashboard")
             if sub == "attention":
                 return await resolve_screen(client, "attention")
-            rows = await _query_jobs(client, "active")
-            today = datetime.now(timezone.utc).date().isoformat()
-            todays = [r for r in rows if str(r.get("created_at") or "").startswith(today)]
-            return _screen("Dashboard · Today", [f"Jobs created today in capped sample: {len(todays)}", f"Recent job rows sampled: {len(rows)}"], "dashboard")
+            rows = await _query_jobs(client, "today")
+            return _screen("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column."], "dashboard")
     if screen == "customers":
         if sub in {"at_risk", "low_credits", "repeat_issues"}:
             return _pending(f"Contractors · {sub}", "customers")
@@ -355,7 +354,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
         if sub in {"ai_usage", "capacity"}:
             return _pending(f"Reports · {sub}", "report")
         if sub in {"daily", "weekly", "sla", "failures"}:
-            rows = await _query_jobs(client, "failed" if sub == "failures" else "active")
+            rows = await _query_jobs(client, "failed" if sub == "failures" else ("today" if sub == "daily" else ("weekly" if sub == "weekly" else "active")))
             if sub == "sla":
                 rows = [r for r in rows if r.get("sla_deadline_uk")]
             lines = [_job_line(r) for r in rows[:PAGE_SIZE]]
@@ -392,6 +391,16 @@ async def resolve_search(client, query: str) -> tuple[str, dict]:
             if rows:
                 row = rows[0]
                 return _screen("Incident", [f"Severity: {_fmt(row.get('severity'))}", f"Layer: {_fmt(row.get('layer'))}", f"Status: {_fmt(row.get('status'))}", f"Occurred: {_fmt(row.get('occurred_at'))}"], "health")
+    suffix = q.lstrip("…").lstrip(".")
+    if re.fullmatch(r"[0-9a-fA-F]{6,12}", suffix):
+        customers = await _query_customers(client, "all")
+        matches = [r for r in customers if str(r.get("customer_id", "")).lower().endswith(suffix.lower())]
+        if len(matches) == 1:
+            cid = str(matches[0].get("customer_id"))
+            # Re-read the selected tenant by exact UUID equality before rendering details.
+            return await resolve_screen(client, "customers", sub="all", argument=cid)
+        if len(matches) > 1:
+            return _screen("Search", ["Masked customer ID is ambiguous in the capped customer sample. Supply the full customer_id to avoid cross-tenant ambiguity."], "find")
     return _screen("Search", ["No verified match. Search supports exact job keys and known operational keywords; no broad PII search is performed."], "find")
 
 def advisor_answer(question: str, facts: dict) -> str:
