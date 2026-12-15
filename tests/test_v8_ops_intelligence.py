@@ -76,7 +76,7 @@ def test_typed_subcommands_are_registered(command, subs):
 @pytest.mark.parametrize("screen,sub", [
     ("dashboard", "today"), ("dashboard", "forecast"),
     ("queue", "deadletter"), ("job", "chunks"),
-    ("customers", "repeat_issues"), ("credits", "drift"),
+    ("credits", "drift"),
     ("health", "workers"), ("report", "ai_usage"),
 ])
 def test_schema_pending_subcommands_degrade_without_query(screen, sub):
@@ -98,7 +98,10 @@ def test_every_navigation_callback_is_64_bytes_or_less():
         markup = ops.navigation_keyboard(screen, page=2, pages=4)
         for button in all_buttons(markup):
             assert len(button["callback_data"].encode("utf-8")) <= 64
-    assert len(all_buttons(ops.menu_keyboard())) == 10
+    labels = [b["text"] for b in all_buttons(ops.menu_keyboard())]
+    assert len(labels) == 13
+    assert {"Needs Attention", "Dashboard", "Job Queue", "Find a Job", "Contractors",
+            "Credits & Payments", "System Health", "Reports", "Ask Ops AI", "Settings"}.issubset(set(labels))
 
 
 def test_navigation_has_back_home_refresh_and_pagination():
@@ -129,7 +132,8 @@ def test_postgrest_projection_is_narrow_and_timeout_capped():
     method, url, params, timeout = client.calls[0]
     assert method == "GET"
     assert url.endswith("/survey_jobs")
-    assert "select" in params and "last_error" in params["select"]
+    assert "select" in params and "attempt_count" in params["select"]
+    assert "last_error" not in params["select"] and "sender_email" not in params["select"]
     assert params["limit"] == "50"
     assert timeout <= 8.0
 
@@ -390,3 +394,44 @@ def test_callback_data_contains_no_dynamic_job_or_tenant_identifier():
     assert "fd_" not in token
     assert "customer_id" not in token
     assert len(token.encode("utf-8")) <= 64
+
+
+
+def test_customers_at_risk_and_repeat_issues_use_redacted_exception_projection():
+    client = FakeReadClient([])
+    run(ops.resolve_screen(client, "customers", sub="at_risk"))
+    call = client.calls[0]
+    assert call[1].endswith("/exceptions_and_alerts")
+    assert call[2]["select"] == "alert_id,customer_id,severity,source_type,resolution_status,created_at"
+    assert "error_summary" not in call[2]["select"]
+
+
+def test_customer_on_hold_and_low_credit_filters_are_schema_backed():
+    for sub, key, value in [("on_hold", "account_status", "eq.on_hold"),
+                            ("low_credits", "credit_balance", "lte.0")]:
+        client = FakeReadClient([])
+        run(ops.resolve_screen(client, "customers", sub=sub))
+        assert client.calls[0][2][key] == value
+
+
+def test_job_and_credit_overrun_views_use_verified_goodwill_field():
+    client = FakeReadClient([])
+    run(ops.resolve_screen(client, "queue", sub="overruns"))
+    assert client.calls[0][2]["goodwill_absorbed_credits"] == "gt.0"
+    client = FakeReadClient([])
+    run(ops.resolve_screen(client, "credits", sub="overruns"))
+    assert any(call[2].get("goodwill_absorbed_credits") == "gt.0" for call in client.calls)
+
+
+def test_opaque_callback_data_is_short_and_does_not_encode_screen_identifiers():
+    token = ops.callback_data("queue", 1, "page", sub="failed")
+    assert token.startswith("o:")
+    assert len(token.encode("utf-8")) <= 64
+    assert "failed" not in token and "queue" not in token
+    assert ops.callback_action(token) == "page"
+
+
+def test_job_chunk_and_ai_usage_views_remain_schema_pending():
+    for screen, sub in [("job", "chunks"), ("report", "ai_usage"), ("health", "workers")]:
+        text, _ = run(ops.resolve_screen(FakeReadClient([]), screen, sub=sub))
+        assert ops.UNAVAILABLE in text
