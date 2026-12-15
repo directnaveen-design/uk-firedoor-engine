@@ -1097,8 +1097,6 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
     assert "System Health" in sent_messages[0]
     assert "Checked:" in sent_messages[0]
     assert "Supabase query" in sent_messages[0]
-    assert "Engine API health: reachable. Use Render health check for deployment/runtime status."
-    ]
 
 
 def _assert_phase1_unknown_callback_is_read_only(
