@@ -375,7 +375,10 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 for r in rows:
                     status = str(r.get("status") or "unknown")
                     counts[status] = counts.get(status, 0) + 1
-                return _screen("Dashboard · Workload", [*[f"• {k}: {v}" for k, v in sorted(counts.items())] or ["No job rows returned."], "Next Best Action:", *priorities], "dashboard")
+                workload_lines = [f"• {k}: {v}" for k, v in sorted(counts.items())]
+                if not workload_lines:
+                    workload_lines = ["No job rows returned."]
+                return _screen("Dashboard · Workload", [*workload_lines, "Next Best Action:", *priorities], "dashboard")
             if sub == "attention":
                 return _screen("Dashboard · Attention", ["Next Best Action:", *priorities], "dashboard")
             rows = await _query_jobs(client, "today")
