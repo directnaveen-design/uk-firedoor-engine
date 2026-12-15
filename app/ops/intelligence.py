@@ -443,7 +443,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"order": "occurred_at.desc"})
             lines = [
                 "FastAPI process: responding (this webhook)",
-                "Supabase read probe: reachable" if isinstance(probe, list) else UNAVAILABLE,
+                "Supabase query: reachable (read-only probe)" if isinstance(probe, list) else UNAVAILABLE,
                 "Render worker telemetry: " + UNAVAILABLE,
             ]
             lines.extend(f"• {_fmt(r.get('severity'))} · {_fmt(r.get('layer'))} · {_fmt(r.get('status'))} · {_fmt(r.get('occurred_at'))}" for r in rows[:PAGE_SIZE])
