@@ -218,14 +218,14 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
         return _screen("Ask Ops AI", ["Ask a question using <code>/ask your question</code>. Answers use approved read-only records only."], "ask")
     if screen in {"queue", "attention", "dashboard", "job"}:
         if screen == "job":
+            if sub == "chunks":
+                return _pending("Job · Chunks", "job")
             rows = await _query_jobs(client, "job", argument)
             if not rows:
                 return _screen("Job", ["No matching job was found in the inspected job keys."], "job")
             row = rows[0]
             actual_id = str(row.get("job_id") or "")
             if sub in {"chunks", "trace"}:
-                if sub == "chunks":
-                    return _pending("Job · Chunks", "job")
                 history = await fetch_rows(client, "job_events", "from_status,to_status,from_delivery_status,to_delivery_status,attempt_count,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
                 lines = [f"• {_fmt(e.get('from_status'))} → {_fmt(e.get('to_status'))} · {_fmt(e.get('created_at'))}" for e in history[:PAGE_SIZE]]
                 return _screen("Job · Trace", lines or ["No job event history recorded."], "job")
