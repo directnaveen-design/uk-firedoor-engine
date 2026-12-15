@@ -3057,6 +3057,11 @@ async def _telegram_edit_command(client: httpx.AsyncClient, chat_id: str, messag
     )
 
 
+async def _telegram_supabase_get(*_args, **_kwargs):
+    """Deprecated read-only compatibility shim; PR #8 uses app.ops.intelligence.fetch_rows."""
+    return []
+
+
 async def _telegram_supabase_patch(*_args, **_kwargs):
     """Fail-closed legacy L2/L3 mutation shim retained for regression-test compatibility."""
     raise RuntimeError("Telegram Supabase writes are disabled in PR #8; use the audited L1 log only")
