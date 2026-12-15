@@ -414,7 +414,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
     if screen == "credits":
         if sub == "drift":
             rows = await fetch_rows(client, "v_wallet_reconciliation", "wallet_conservation_drift", {"limit": "1"})
-            return _screen("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else UNAVAILABLE], "credits")
+            return _screen("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else "No reconciliation row returned."], "credits")
         rows = await _query_credits(client, sub or "summary")
         if sub == "overruns":
             rows = await _query_jobs(client, "overruns")
