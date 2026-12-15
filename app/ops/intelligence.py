@@ -42,6 +42,7 @@ SCREEN_BUTTONS = [
     ("Ask Ops AI", "ask"), ("Settings", "settings"),
 ]
 JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count"
+LEGACY_JOB_SELECT = "job_id,customer_id,status,delivery_status,delivery_mode,attempt_count,delivery_started_at,delivered_at,draft_status,draft_created_at,draft_error_code,created_at,updated_at"
 CUSTOMER_SELECT = "customer_id,company_name,customer_code,status,account_status,credit_balance,cycle_start_date,cycle_end_date,created_at,updated_at"
 CREDIT_LOT_SELECT = "id,customer_id,plan_code,granted_doors,reserved_doors,used_doors,revoked_doors,remaining_doors,effective_expiry_at,lot_status,single_use_lock"
 LEDGER_SELECT = "ledger_id,customer_id,entry_type,ledger_state,credits_delta,balance_after,job_id,expiry_date,created_at"
@@ -197,7 +198,30 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
             params["job_id"] = f"eq.{argument}"
         else:
             params["external_job_key"] = f"eq.{argument}"
-    return await fetch_rows(client, "survey_jobs", JOB_SELECT, params)
+    try:
+        # Normalized survey rows provide door/page/QA metrics when available.
+        rows = await fetch_rows(client, "survey_jobs", JOB_SELECT, params)
+    except Exception:
+        rows = []
+    if rows or sub == "overruns":
+        return rows
+
+    # The live FastAPI pipeline also writes compliance_jobs. Its separate,
+    # narrower projection avoids assuming survey-only columns exist there.
+    legacy_params = {"order": "updated_at.desc"}
+    for key in ("status", "created_at"):
+        if key in params:
+            legacy_params[key] = params[key]
+    if "and" in params:
+        legacy_params["and"] = params["and"]
+    if sub == "stuck":
+        legacy_params["updated_at"] = f"lt.{(now - timedelta(minutes=15)).isoformat()}"
+    if sub == "job" and argument:
+        legacy_params["job_id"] = f"eq.{argument}"
+    try:
+        return await fetch_rows(client, "compliance_jobs", LEGACY_JOB_SELECT, legacy_params)
+    except Exception:
+        return []
 
 async def _query_customers(client, sub: str, customer_id: str = "") -> list[dict]:
     params: dict[str, str] = {"order": "updated_at.desc"}
