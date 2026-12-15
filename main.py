@@ -455,7 +455,7 @@ def init_sentry_sdk(dsn: str | None = None, *, transport=None):
         "traces_sample_rate": 0.0,
         "release": (os.getenv("SENTRY_RELEASE") or os.getenv("RENDER_GIT_COMMIT") or None),
         "data_collection": SENTRY_DATA_COLLECTION,
-        "server_name": None,
+        "server_name": "",  # SDK 3.0.2 maps None to socket.gethostname(); empty suppresses host identity.
         "before_send": pii_before_send,
         "before_breadcrumb": pii_before_breadcrumb,
     }
