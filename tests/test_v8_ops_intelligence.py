@@ -74,16 +74,38 @@ def test_typed_subcommands_are_registered(command, subs):
 
 
 @pytest.mark.parametrize("screen,sub", [
-    ("dashboard", "today"), ("dashboard", "forecast"),
     ("queue", "deadletter"), ("job", "chunks"),
-    ("credits", "drift"),
-    ("health", "workers"), ("report", "ai_usage"),
+    ("health", "workers"), ("health", "webhooks"),
+    ("report", "ai_usage"), ("report", "capacity"),
 ])
 def test_schema_pending_subcommands_degrade_without_query(screen, sub):
     client = FakeReadClient()
     text, _ = run(ops.resolve_screen(client, screen, sub=sub))
     assert ops.UNAVAILABLE in text
     assert client.calls == []
+
+
+def test_dashboard_forecast_degrades_its_metric_but_keeps_next_best_actions():
+    client = FakeReadClient([])
+    text, _ = run(ops.resolve_screen(client, "dashboard", sub="forecast"))
+    assert ops.UNAVAILABLE in text
+    assert "Next Best Action:" in text
+    assert len(client.calls) >= 3
+
+
+def test_dashboard_today_filters_to_current_utc_day():
+    client = FakeReadClient([])
+    run(ops.resolve_screen(client, "dashboard", sub="today"))
+    job_call = next(call for call in client.calls if call[1].endswith("/survey_jobs"))
+    assert job_call[2]["created_at"].startswith("gte.")
+    assert "and" in job_call[2]
+
+
+def test_wallet_reconciliation_screen_uses_live_view_even_when_empty():
+    client = FakeReadClient([])
+    text, _ = run(ops.resolve_screen(client, "credits", sub="drift"))
+    assert "No reconciliation row returned." in text
+    assert client.calls[0][1].endswith("/v_wallet_reconciliation")
 
 
 def test_menu_has_ten_phone_first_destinations_and_freshness():
