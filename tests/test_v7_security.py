@@ -80,3 +80,35 @@ def test_openrouter_ops_cannot_bypass_deepseek_provider_lock(monkeypatch, model)
     monkeypatch.setattr(main, "OPENROUTER_OPS_MODEL", model)
     with pytest.raises(RuntimeError, match="not provider-pinned"):
         asyncio.run(main._ops_openrouter_triage(object(), "redacted operations summary"))
+
+
+def test_real_sentry_init_is_compatible_with_pinned_sdk_and_privacy(monkeypatch):
+    import sentry_sdk
+    from sentry_sdk.consts import DEFAULT_OPTIONS
+    from sentry_sdk.transport import Transport
+
+    class NoopTransport(Transport):
+        def capture_envelope(self, envelope):
+            return None
+
+    # The pinned SDK 3.0.2 option registry is the compatibility contract.
+    assert "send_default_pii" not in DEFAULT_OPTIONS
+    assert "server_name" in DEFAULT_OPTIONS
+    assert "data_collection" in DEFAULT_OPTIONS
+    assert "before_send" in DEFAULT_OPTIONS
+    assert "before_breadcrumb" in DEFAULT_OPTIONS
+
+    with main.init_sentry_sdk(
+        dsn="https://public@example.ingest.sentry.io/1",
+        transport=NoopTransport,
+    ):
+        client = sentry_sdk.get_client()
+        options = client.options
+
+        assert options["server_name"] is None
+        assert options["data_collection"]["user_info"] is False
+        assert options["data_collection"]["http_bodies"] == []
+        assert options["before_send"] is main.pii_before_send
+        assert options["before_breadcrumb"] is main.pii_before_breadcrumb
+        assert isinstance(client.transport, NoopTransport)
+        assert set(options).issubset(DEFAULT_OPTIONS)
