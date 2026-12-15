@@ -6,6 +6,7 @@ inspected for PR #8. Missing telemetry is reported as schema pending.
 from __future__ import annotations
 
 import re
+import html
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -110,7 +111,7 @@ def _fmt(value: Any) -> str:
         return "—"
     if isinstance(value, (dict, list)):
         return "[structured data omitted]"
-    return scrub_text(str(value))[:160]
+    return html.escape(scrub_text(str(value))[:160])
 
 def _screen(title: str, lines: list[str], screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> tuple[str, dict]:
     body = [f"🏠 <b>{scrub_text(title)[:100]}</b>", *lines, "", f"<i>Checked: {utc_stamp()}</i>"]
