@@ -1,0 +1,315 @@
+import asyncio
+import re
+from datetime import datetime, timezone
+
+import pytest
+
+import main
+from app.ops import intelligence as ops
+from app.security.pii_scrubber import scrub_text
+
+
+class FakeResponse:
+    def __init__(self, data=None, status_code=200, text=""):
+        self._data = data if data is not None else []
+        self.status_code = status_code
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import httpx
+            request = httpx.Request("POST", "https://fake.test")
+            response = httpx.Response(self.status_code, request=request, text=self.text)
+            raise httpx.HTTPStatusError("HTTP error", request=request, response=response)
+
+    def json(self):
+        return self._data
+
+
+class FakeReadClient:
+    def __init__(self, rows=None):
+        self.rows = rows or []
+        self.calls = []
+        self.ops_supabase_url = "https://project.supabase.co"
+        self.ops_supabase_headers = {"apikey": "test", "Authorization": "Bearer test"}
+
+    async def get(self, url, headers=None, params=None, timeout=None):
+        self.calls.append(("GET", url, params, timeout))
+        return FakeResponse(self.rows)
+
+    async def post(self, url, headers=None, json=None, timeout=None):
+        self.calls.append(("POST", url, json, timeout))
+        return FakeResponse([])
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def all_buttons(markup):
+    return [button for row in markup["inline_keyboard"] for button in row]
+
+
+@pytest.mark.parametrize("command", [
+    "/menu", "/start", "/dashboard", "/queue", "/job", "/customers",
+    "/credits", "/health", "/report", "/ask",
+])
+def test_all_registered_parent_commands_parse(command):
+    parsed, _ = ops.parse_command(command + " test")
+    assert parsed == command
+
+
+@pytest.mark.parametrize("command,subs", [
+    ("/dashboard", ["today", "attention", "contractors", "workload", "revenue", "forecast"]),
+    ("/queue", ["active", "waiting", "processing", "stuck", "failed", "held", "overruns", "quota", "deadletter"]),
+    ("/job", ["trace", "diagnose", "chunks", "qa", "delivery", "credits", "history"]),
+    ("/customers", ["all", "active", "at_risk", "low_credits", "on_hold", "repeat_issues"]),
+    ("/credits", ["summary", "available", "reserved", "captured", "expiring", "drift", "overruns", "payments", "ledger"]),
+    ("/health", ["all", "services", "quota", "incidents", "webhooks", "storage", "workers", "controls"]),
+    ("/report", ["daily", "weekly", "contractors", "revenue", "credits", "sla", "failures", "ai_usage", "capacity"]),
+])
+def test_typed_subcommands_are_registered(command, subs):
+    screen = command[1:]
+    assert ops.SUBCOMMANDS[screen] == set(subs)
+
+
+@pytest.mark.parametrize("screen,sub", [
+    ("dashboard", "today"), ("dashboard", "forecast"),
+    ("queue", "deadletter"), ("job", "chunks"),
+    ("customers", "repeat_issues"), ("credits", "drift"),
+    ("health", "workers"), ("report", "ai_usage"),
+])
+def test_schema_pending_subcommands_degrade_without_query(screen, sub):
+    client = FakeReadClient()
+    text, _ = run(ops.resolve_screen(client, screen, sub=sub))
+    assert ops.UNAVAILABLE in text
+    assert client.calls == []
+
+
+def test_menu_has_ten_phone_first_destinations_and_freshness():
+    text, markup = run(ops.resolve_screen(FakeReadClient(), "menu"))
+    assert "Owner Control Centre" in text
+    assert "Checked:" in text
+    assert len(all_buttons(markup)) == 10
+
+
+def test_every_navigation_callback_is_64_bytes_or_less():
+    for screen in ["dashboard", "job", "queue", "customers", "credits", "health", "report"]:
+        markup = ops.navigation_keyboard(screen, page=2, pages=4)
+        for button in all_buttons(markup):
+            assert len(button["callback_data"].encode("utf-8")) <= 64
+    assert len(all_buttons(ops.menu_keyboard())) == 10
+
+
+def test_navigation_has_back_home_refresh_and_pagination():
+    markup = ops.navigation_keyboard("queue", page=1, pages=3)
+    labels = [b["text"] for b in all_buttons(markup)]
+    assert "⬅️ Back" in labels
+    assert "🏠 Home" in labels
+    assert "🔄 Refresh" in labels
+    assert "◀️ Prev" in labels
+    assert "Next ▶️" in labels
+
+
+def test_pagination_renders_five_items_and_freshness():
+    rows = [{"job_id": f"job-{i}", "external_job_key": f"fd_{i:06d}",
+             "status": "pending", "qa_flag": False, "updated_at": "2026-12-15T00:00:00Z"}
+            for i in range(12)]
+    client = FakeReadClient(rows)
+    text, markup = run(ops.resolve_screen(client, "queue", sub="active", page=1))
+    assert text.count("•") == 5
+    assert "Checked:" in text
+    assert any(b["text"] == "◀️ Prev" for b in all_buttons(markup))
+    assert any(b["text"] == "Next ▶️" for b in all_buttons(markup))
+
+
+def test_postgrest_projection_is_narrow_and_timeout_capped():
+    client = FakeReadClient([])
+    run(ops.fetch_rows(client, "survey_jobs", ops.JOB_SELECT, {"status": "eq.failed"}))
+    method, url, params, timeout = client.calls[0]
+    assert method == "GET"
+    assert url.endswith("/survey_jobs")
+    assert "select" in params and "last_error" in params["select"]
+    assert params["limit"] == "50"
+    assert timeout <= 8.0
+
+
+def test_customer_detail_query_always_filters_exact_tenant_id():
+    customer_id = "11111111-2222-4333-8444-555555555555"
+    client = FakeReadClient([{"customer_id": customer_id, "company_name": "Tenant A"}])
+    run(ops.resolve_screen(client, "customers", sub="all", argument=customer_id))
+    params = client.calls[0][2]
+    assert params["customer_id"] == f"eq.{customer_id}"
+    assert "primary_email" not in params["select"]
+    assert "contact_name" not in params["select"]
+
+
+def test_customer_lookup_never_uses_unscoped_id_filter():
+    customer_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    client = FakeReadClient([{"customer_id": customer_id, "company_name": "A"}])
+    run(ops._query_customers(client, "all", customer_id))
+    assert client.calls[0][2]["customer_id"] == f"eq.{customer_id}"
+
+
+def test_universal_search_routes_stuck_jobs_and_exact_job_ids():
+    client = FakeReadClient([])
+    text, _ = run(ops.resolve_search(client, "stuck jobs"))
+    assert "Queue" in text
+    client = FakeReadClient([{"job_id": "11111111-2222-4333-8444-555555555555",
+                              "external_job_key": "fd_123456", "status": "failed"}])
+    text, _ = run(ops.resolve_search(client, "fd_123456"))
+    assert "Job Detail" in text
+
+
+def test_incident_id_search_uses_only_exact_incident_projection():
+    incident_id = "11111111-2222-4333-8444-555555555555"
+    client = FakeReadClient([])
+    run(ops.resolve_search(client, incident_id))
+    assert any(call[1].endswith("/incidents") for call in client.calls)
+
+
+def test_advisor_returns_required_sections_and_never_guesses():
+    answer = ops.advisor_answer("what is happening?", {"active_jobs": 3, "quota": None})
+    for heading in ["Finding:", "Evidence:", "Impact:", "Recommended Fix:", "Action:", "Freshness:"]:
+        assert heading in answer
+    assert "quota" in answer
+    assert "Unavailable" in answer
+
+
+def test_ask_ops_ai_is_deterministic_and_schema_grounded():
+    client = FakeReadClient([{"job_id": "1", "status": "processing"}])
+    text, _ = run(ops.answer_ops_question(client, "How many jobs are active?"))
+    assert "Finding:" in text
+    assert "active_job_sample_count" in text
+    assert "Checked:" in text
+
+
+@pytest.mark.parametrize("outgoing_method", ["sendMessage", "editMessageText", "answerCallbackQuery"])
+def test_all_telegram_outgoing_methods_recursively_scrub_pii(monkeypatch, outgoing_method):
+    monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "bot-token")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    captured = {}
+
+    class OutboundClient:
+        async def post(self, url, json, timeout):
+            captured["payload"] = json
+            return FakeResponse({"ok": True, "result": {"message_id": 9}})
+
+    payload = {"chat_id": "123456", "text": "a.person@example.co.uk SW1A 1AA +44 7700 900123 sb_secret_abcdefghijklmnop"}
+    run(main.telegram_api_request(OutboundClient(), outgoing_method, payload))
+    rendered = repr(captured["payload"])
+    for secret in ["a.person@example.co.uk", "SW1A 1AA", "+44 7700 900123", "sb_secret_"]:
+        assert secret not in rendered
+
+
+def test_message_not_modified_400_is_a_silent_noop(monkeypatch):
+    monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "bot-token")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+
+    class NoChangeClient:
+        async def post(self, url, json, timeout):
+            return FakeResponse(status_code=400, text="Bad Request: message is not modified")
+
+    assert run(main.telegram_api_request(NoChangeClient(), "editMessageText", {"text": "same"})) is None
+
+
+def test_webhook_answers_callback_before_edit_and_uses_dedupe(monkeypatch):
+    events = []
+    class FakeHttpClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, headers=None, json=None, timeout=None):
+            events.append(("db_post", url))
+            return FakeResponse([])
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    async def telegram(client, method, payload):
+        events.append((method, payload))
+        return {"message_id": 10}
+    async def edit(client, chat_id, message_id, body, markup):
+        events.append(("edit", message_id))
+    async def audit(*args, **kwargs):
+        events.append(("audit", kwargs.get("outcome")))
+    async def screen(*args, **kwargs):
+        return "Checked: 00:00:00 UTC", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    monkeypatch.setattr(main, "_telegram_audit_action", audit)
+    monkeypatch.setattr(main, "ops_callback_screen", screen)
+    payload = {"update_id": 77, "callback_query": {"id": "cb1", "data": "v7:screen:menu:0",
+               "message": {"message_id": 9, "chat": {"id": 123456}}}}
+    run(main.telegram_webhook(payload, None, "secret"))
+    methods = [e[0] for e in events if isinstance(e, tuple)]
+    assert methods.index("answerCallbackQuery") < methods.index("edit")
+
+
+@pytest.mark.parametrize("update_kind", ["message", "callback_query"])
+def test_duplicate_update_ids_are_dropped_for_messages_and_callbacks(monkeypatch, update_kind):
+    events = []
+    class FakeHttpClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, headers=None, json=None, timeout=None):
+            return FakeResponse([])
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    async def duplicate(*args): return False
+    monkeypatch.setattr(main, "claim_telegram_update", duplicate)
+    async def telegram(*args): events.append("telegram")
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    payload = {"update_id": 88}
+    if update_kind == "message":
+        payload["message"] = {"text": "/menu", "chat": {"id": 123456}}
+    else:
+        payload["callback_query"] = {"id": "cb2", "data": "v7:screen:menu:0",
+                                     "message": {"message_id": 1, "chat": {"id": 123456}}}
+    result = run(main.telegram_webhook(payload, None, "secret"))
+    assert result["duplicate"] is True
+    assert events == []
+
+
+def test_write_callbacks_are_blocked_even_if_env_is_enabled(monkeypatch):
+    events = []
+    class FakeHttpClient:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, headers=None, json=None, timeout=None):
+            events.append(url)
+            return FakeResponse([])
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "true")
+    async def telegram(*args): return None
+    async def edit(*args): events.append("edited")
+    async def audit(*args, **kwargs): events.append("audit")
+    async def settings(*args, **kwargs): return "L2/L3 disabled", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    monkeypatch.setattr(main, "_telegram_audit_action", audit)
+    monkeypatch.setattr(main, "ops_resolve_screen", settings)
+    payload = {"update_id": 89, "callback_query": {"id": "cb3", "data": "retry:fd_123456",
+               "message": {"message_id": 2, "chat": {"id": 123456}}}}
+    run(main.telegram_webhook(payload, None, "secret"))
+    assert "edited" in events
+    assert not any("survey_jobs" in str(event) or "process" in str(event) for event in events)
+
+
+def test_scrubber_still_masks_sensitive_values_in_display_strings():
+    value = scrub_text("person@example.com SW1A 1AA 07123 456789")
+    assert "person@example.com" not in value
+    assert "SW1A 1AA" not in value
+    assert "07123 456789" not in value
