@@ -25,6 +25,7 @@ except ImportError:
     from pydantic import validator as _field_validator
 import httpx
 import sentry_sdk
+from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
@@ -461,7 +462,7 @@ def init_sentry_sdk(dsn: str | None = None, *, transport=None):
     if transport is not None:
         options["transport"] = transport
 
-    supported_options = sentry_sdk.consts.DEFAULT_OPTIONS
+    supported_options = SENTRY_DEFAULT_OPTIONS
     unsupported_options = set(options) - set(supported_options)
     if unsupported_options:
         raise RuntimeError(
