@@ -1005,7 +1005,7 @@ def test_telegram_commands_health_drift_and_stuck(monkeypatch):
             return FakeResponse([])
     monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: FakeClient())
     sent = []
-    async def fake_send(client, chat_id, text): sent.append(text)
+    async def fake_send(client, chat_id, text, reply_markup=None): sent.append(text)
     monkeypatch.setattr(main, "_telegram_send_command", fake_send)
     _configure_ops_test_lifespan(monkeypatch)
     monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T"*40)
@@ -1076,7 +1076,7 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
 
     monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
     sent_messages = []
-    async def fake_send(client, chat_id, message):
+    async def fake_send(client, chat_id, message, reply_markup=None):
         sent_messages.append(message)
     monkeypatch.setattr(main, "_telegram_send_command", fake_send)
 
@@ -1093,8 +1093,11 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
     assert second.status_code == 200 and second.json() == {"ok": True, "duplicate": True}
     assert len(seen_update_ids) == 1
     assert len(audit_rows) == 1
-    assert sent_messages == [
-        "Engine API health: reachable. Use Render health check for deployment/runtime status."
+    assert len(sent_messages) == 1
+    assert "System Health" in sent_messages[0]
+    assert "Checked:" in sent_messages[0]
+    assert "Supabase query" in sent_messages[0]
+    assert "Engine API health: reachable. Use Render health check for deployment/runtime status."
     ]
 
 
