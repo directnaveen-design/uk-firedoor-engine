@@ -96,7 +96,7 @@ def test_dashboard_forecast_degrades_its_metric_but_keeps_next_best_actions():
 def test_dashboard_today_filters_to_current_utc_day():
     client = FakeReadClient([])
     run(ops.resolve_screen(client, "dashboard", sub="today"))
-    job_call = next(call for call in client.calls if call[1].endswith("/survey_jobs"))
+    job_call = next(call for call in client.calls if call[1].endswith("/survey_jobs") and "created_at" in call[2])
     assert job_call[2]["created_at"].startswith("gte.")
     assert "and" in job_call[2]
 
@@ -242,6 +242,7 @@ def test_message_not_modified_400_is_a_silent_noop(monkeypatch):
 def test_webhook_answers_callback_before_edit_and_uses_dedupe(monkeypatch):
     events = []
     class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): return False
         async def post(self, url, headers=None, json=None, timeout=None):
@@ -278,6 +279,7 @@ def test_webhook_answers_callback_before_edit_and_uses_dedupe(monkeypatch):
 def test_duplicate_update_ids_are_dropped_for_messages_and_callbacks(monkeypatch, update_kind):
     events = []
     class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): return False
         async def post(self, url, headers=None, json=None, timeout=None):
@@ -306,6 +308,7 @@ def test_duplicate_update_ids_are_dropped_for_messages_and_callbacks(monkeypatch
 def test_write_callbacks_are_blocked_even_if_env_is_enabled(monkeypatch):
     events = []
     class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *args): return False
         async def post(self, url, headers=None, json=None, timeout=None):
