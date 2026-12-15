@@ -106,7 +106,7 @@ def test_real_sentry_init_is_compatible_with_pinned_sdk_and_privacy():
     client = sentry_sdk.get_client()
     options = client.options
 
-    assert options["server_name"] is None
+    assert options["server_name"] == ""
     assert options["data_collection"]["user_info"] is False
     assert options["data_collection"]["http_bodies"] == []
     assert options["before_send"] is main.pii_before_send
