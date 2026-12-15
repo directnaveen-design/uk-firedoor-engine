@@ -30,6 +30,8 @@ from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
+from app.security.pii_scrubber import scrub as scrub_pii
+from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen)
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
     CHUNK_CONCURRENCY,
@@ -212,17 +214,18 @@ async def telegram_api_request(client: httpx.AsyncClient, method: str, payload: 
     """Telegram Bot API wrapper: scrub every outgoing text before network egress."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return None
-    payload = dict(payload or {})
-    if isinstance(payload.get("text"), str):
-        payload["text"] = scrub_pii_text(payload["text"])
+    # One egress choke-point: recursively scrub every Telegram payload, not only text.
+    payload = scrub_pii(dict(payload or {}))
     last_exc = None
     for attempt in range(3):
         try:
             response = await client.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
                 json=payload,
-                timeout=15.0,
+                timeout=8.0,
             )
+            if response.status_code == 400 and "message is not modified" in response.text.lower():
+                return None
             response.raise_for_status()
             result = response.json()
             if not isinstance(result, dict) or result.get("ok") is not True:
@@ -3008,32 +3011,93 @@ async def ops_alert_endpoint(
     return {"status": "queued", "event_code": event_code, "job_id": job_id}
 
 
-async def _telegram_supabase_get(client: httpx.AsyncClient, path: str, params: dict):
-    response = await client.get(f"{SUPABASE_URL}/rest/v1/{path}", headers=sb_headers(), params=params, timeout=8.0)
-    response.raise_for_status()
-    data = response.json()
-    return data if isinstance(data, list) else []
+async def _telegram_audit_action(client: httpx.AsyncClient, chat_id: str, command: str, args: str = "", outcome: str = "viewed"):
+    """L1 audit record only; never mutates customer, job, alert, or credit state."""
+    try:
+        await client.post(
+            f"{SUPABASE_URL}/rest/v1/telegram_audit_log",
+            headers=sb_headers(extra={"Prefer": "return=minimal"}),
+            json={
+                "chat_id": hashlib.sha256(str(chat_id).encode()).hexdigest(),
+                "command": scrub_pii_text(command)[:80],
+                "args": scrub_pii_text(args)[:500],
+                "outcome": scrub_pii_text(outcome)[:80],
+            },
+            timeout=5.0,
+        )
+    except Exception as exc:
+        sentry_capture_exception(exc, stage="TELEGRAM_AUDIT")
 
 
-async def _telegram_supabase_patch(client: httpx.AsyncClient, path: str, params: dict, body: dict):
-    response = await client.patch(
-        f"{SUPABASE_URL}/rest/v1/{path}",
-        headers=sb_headers(extra={"Prefer": "return=representation"}),
-        params=params,
-        json=body,
-        timeout=8.0,
-    )
-    response.raise_for_status()
-    data = response.json()
-    return data if isinstance(data, list) else []
-
-
-async def _telegram_send_command(client: httpx.AsyncClient, chat_id: str, message: str):
+async def _telegram_send_command(client: httpx.AsyncClient, chat_id: str, message: str, reply_markup: dict | None = None):
     await telegram_api_request(
         client,
         "sendMessage",
-        {"chat_id": chat_id, "text": _redact_ops_text(message)[:3900], "disable_web_page_preview": True},
+        {
+            "chat_id": chat_id,
+            "text": str(message)[:4000],
+            "parse_mode": "HTML",
+            "reply_markup": reply_markup,
+            "disable_web_page_preview": True,
+        },
     )
+
+
+async def _telegram_edit_command(client: httpx.AsyncClient, chat_id: str, message_id: int, message: str, reply_markup: dict | None = None):
+    await telegram_api_request(
+        client,
+        "editMessageText",
+        {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": str(message)[:4000],
+            "parse_mode": "HTML",
+            "reply_markup": reply_markup,
+            "disable_web_page_preview": True,
+        },
+    )
+
+
+async def _telegram_resolve_message(client: httpx.AsyncClient, text_in: str):
+    command, argument = ops_parse_command(text_in)
+    if not command:
+        return await ops_resolve_search(client, argument)
+    if command in {"/menu", "/start"}:
+        return await ops_resolve_screen(client, "menu")
+    if command == "/ask":
+        return await ops_answer_question(client, argument)
+    if command == "/job":
+        pieces = argument.split()
+        if not pieces:
+            return await ops_resolve_screen(client, "find")
+        job_id = pieces[0]
+        sub = pieces[1].lower() if len(pieces) > 1 else ""
+        allowed = {"trace", "diagnose", "chunks", "qa", "delivery", "credits", "history"}
+        if sub and sub not in allowed:
+            sub = ""
+        return await ops_resolve_screen(client, "job", sub=sub, argument=job_id)
+    if command == "/customers":
+        pieces = argument.split()
+        if not pieces:
+            return await ops_resolve_screen(client, "customers", sub="all")
+        if len(pieces) == 1 and re.fullmatch(r"[0-9a-fA-F-]{36}", pieces[0]):
+            return await ops_resolve_screen(client, "customers", sub="all", argument=pieces[0])
+        sub = pieces[0].lower()
+        if sub not in {"all", "active", "at_risk", "low_credits", "on_hold", "repeat_issues"}:
+            return await ops_resolve_screen(client, "customers", sub="all", argument="")
+        return await ops_resolve_screen(client, "customers", sub=sub)
+    mapping = {
+        "/dashboard": ("dashboard", {"today", "attention", "contractors", "workload", "revenue", "forecast"}, "today"),
+        "/queue": ("queue", {"active", "waiting", "processing", "stuck", "failed", "held", "overruns", "quota", "deadletter"}, "active"),
+        "/credits": ("credits", {"summary", "available", "reserved", "captured", "expiring", "drift", "overruns", "payments", "ledger"}, "summary"),
+        "/health": ("health", {"all", "services", "quota", "incidents", "webhooks", "storage", "workers", "controls"}, "all"),
+        "/report": ("report", {"daily", "weekly", "contractors", "revenue", "credits", "sla", "failures", "ai_usage", "capacity"}, "daily"),
+    }
+    screen, allowed, default = mapping[command]
+    sub = argument.lower().split()[0] if argument else default
+    if sub not in allowed:
+        sub = default
+    return await ops_resolve_screen(client, screen, sub=sub)
 
 
 @app.post("/api/v1/telegram/webhook")
@@ -3045,6 +3109,7 @@ async def telegram_webhook(
 ):
     if not valid_webhook_secret(x_telegram_bot_api_secret_token, TELEGRAM_WEBHOOK_SECRET):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
     message = payload.get("message") or payload.get("edited_message")
     callback = payload.get("callback_query")
     sender_chat_id = None
@@ -3052,19 +3117,25 @@ async def telegram_webhook(
         sender_chat_id = str((message.get("chat") or {}).get("id", ""))
     elif isinstance(callback, dict):
         sender_chat_id = str(((callback.get("message") or {}).get("chat") or {}).get("id", ""))
+
     if not owner_chat_allowed(sender_chat_id, TELEGRAM_CHAT_ID):
         try:
             async with httpx.AsyncClient(follow_redirects=False) as audit_client:
                 await audit_client.post(
                     f"{SUPABASE_URL}/rest/v1/telegram_audit_log",
                     headers=sb_headers(extra={"Prefer": "return=minimal"}),
-                    json={"chat_id": hashlib.sha256((sender_chat_id or "unknown").encode()).hexdigest(),
-                          "command": "UNKNOWN_CHAT", "args": "", "outcome": "ignored"}, timeout=5.0
+                    json={
+                        "chat_id": hashlib.sha256((sender_chat_id or "unknown").encode()).hexdigest(),
+                        "command": "UNKNOWN_CHAT", "args": "", "outcome": "ignored",
+                    },
+                    timeout=5.0,
                 )
         except Exception:
             pass
         return {"ok": True}
 
+    # Claim both message and callback updates before processing; duplicate callbacks
+    # are acknowledged by Telegram but never execute twice.
     update_id = payload.get("update_id")
     if update_id is not None:
         try:
@@ -3085,114 +3156,51 @@ async def telegram_webhook(
         return {"ok": True, "rate_limited": True}
 
     async with httpx.AsyncClient(follow_redirects=False) as client:
+        # Supply the inspected service-role REST configuration to the read-only
+        # intelligence repository. It issues GET requests only.
+        client.ops_supabase_url = SUPABASE_URL
+        client.ops_supabase_headers = sb_headers()
+
         if isinstance(callback, dict):
             callback_id = str(callback.get("id") or "")
-            data = str(callback.get("data") or "")
-            parts = data.split(":")
-            action = parts[0] if parts else ""
-            job_id = parts[-1] if len(parts) > 1 else ""
-            await telegram_api_request(client, "answerCallbackQuery", {"callback_query_id": callback_id})
-            # Acknowledgement mutates ops_alert_events, so it is a write action.
-            # Keep every callback read-only unless the explicit write flag is enabled.
-            if action == "ack" and not writes_enabled():
-                return {"ok": True}
-            if action == "ack" and job_id and job_id != "none":
-                await _telegram_supabase_patch(
-                    client, "ops_alert_events", {"job_id": f"eq.{job_id}", "acknowledged_at": "is.null"},
-                    {"acknowledged_at": datetime.now(timezone.utc).isoformat()},
-                )
-                await _telegram_send_command(client, sender_chat_id, f"✅ Acknowledged operational alerts for {job_id}.")
-            elif action == "note" and len(parts) == 3:
-                await _telegram_send_command(client, sender_chat_id, _OPS_HOLDING_NOTE)
-            elif action == "retry" and job_id:
-                if not writes_enabled():
-                    await _telegram_send_command(client, sender_chat_id, "Retry is disabled: TELEGRAM_WRITE_ACTIONS_ENABLED=false.")
-                    return {"ok": True}
-                await telegram_api_request(client, "sendMessage", {
-                    "chat_id": sender_chat_id,
-                    "text": "Confirm retry? This changes the job state and queues processing.",
-                    "reply_markup": {"inline_keyboard": [[{"text": "Confirm retry", "callback_data": f"confirm_retry:{job_id}"}]]}
-                })
-            elif action == "confirm_retry" and job_id:
-                if not writes_enabled():
-                    await _telegram_send_command(client, sender_chat_id, "Retry is disabled: TELEGRAM_WRITE_ACTIONS_ENABLED=false.")
-                    return {"ok": True}
-                rows = await _telegram_supabase_get(
-                    client, "compliance_jobs",
-                    {"select": "job_id,status,gmail_thread_id,sender_email,client_name,building_name,hourly_rate,material_markup,site_fee,vat_rate,standard_version,is_test,rates_source", "job_id": f"eq.{job_id}", "status": "eq.failed", "limit": "1"},
-                )
-                if not rows:
-                    await _telegram_send_command(client, sender_chat_id, "Retry refused: job is not in failed state.")
-                else:
-                    row = rows[0]
-                    changed = await _telegram_supabase_patch(
-                        client, "compliance_jobs", {"job_id": f"eq.{job_id}", "status": "eq.failed"},
-                        {"status": "pending", "updated_at": datetime.now(timezone.utc).isoformat()},
-                    )
-                    if not changed:
-                        await _telegram_send_command(client, sender_chat_id, "Retry refused: job state changed; inspect the job before retrying.")
-                    else:
-                        req = ProcessJobRequest(
-                            job_id=row["job_id"],
-                            gmail_thread_id=row.get("gmail_thread_id") or "",
-                            sender_email=row.get("sender_email") or "",
-                            client_name=row.get("client_name") or "UK Fire Contractor",
-                            building_name=row.get("building_name") or "Commercial Site",
-                            hourly_rate=row.get("hourly_rate") or 55,
-                            material_markup=row.get("material_markup") or 0.15,
-                            site_fee=row.get("site_fee") or 0,
-                            vat_rate=row.get("vat_rate") or 0.20,
-                            standard_version=row.get("standard_version") or "BS 8214:2026",
-                            is_trial=bool(row.get("is_test", False)),
-                            rates_source=row.get("rates_source"),
-                        )
-                        background_tasks.add_task(execute_pipeline, req)
-                        await _telegram_send_command(client, sender_chat_id, f"Retry queued for failed job {job_id}.")
+            callback_data_in = str(callback.get("data") or "")
+            # Telegram requires immediate callback acknowledgement before DB reads.
+            await telegram_api_request(
+                client, "answerCallbackQuery",
+                {"callback_query_id": callback_id, "text": ""},
+            )
+            action = callback_data_in.split(":", 2)[1] if callback_data_in.startswith("v7:") and len(callback_data_in.split(":")) > 1 else ""
+            if callback_data_in.startswith("ack:") or action == "ack":
+                await _telegram_audit_action(client, sender_chat_id, "CALLBACK_ACK", callback_data_in, "acknowledged")
+                screen_text, markup = await ops_resolve_screen(client, "attention")
+                screen_text = "✅ Acknowledgement recorded in the Telegram audit log. No alert/job state was changed.\n\n" + screen_text
+            elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")):
+                await _telegram_audit_action(client, sender_chat_id, "WRITE_ACTION_BLOCKED", callback_data_in, "blocked_l2_l3_deferred_pr9")
+                screen_text, markup = await ops_resolve_screen(client, "settings")
+            else:
+                screen_text, markup = await ops_callback_screen(client, callback_data_in)
+                outcome = "refreshed" if action == "refresh" else "viewed"
+                await _telegram_audit_action(client, sender_chat_id, f"CALLBACK_{action.upper() or 'UNKNOWN'}", callback_data_in, outcome)
+
+            callback_message = callback.get("message") or {}
+            message_id = callback_message.get("message_id")
+            if message_id is not None:
+                await _telegram_edit_command(client, sender_chat_id, int(message_id), screen_text, markup)
             return {"ok": True}
 
         text_in = str((message or {}).get("text") or "").strip()
-        command = text_in.split()[0].split("@")[0].lower() if text_in else ""
+        if not text_in:
+            return {"ok": True}
+        command, argument = ops_parse_command(text_in)
+        await _telegram_audit_action(client, sender_chat_id, command or "UNIVERSAL_SEARCH", argument, "received")
         try:
-            await client.post(
-                f"{SUPABASE_URL}/rest/v1/telegram_audit_log",
-                headers=sb_headers(extra={"Prefer": "return=minimal"}),
-                json={"chat_id": hashlib.sha256(sender_chat_id.encode()).hexdigest(),
-                      "command": scrub_pii_text(command),
-                      "args": scrub_pii_text(text_in[len(command):].strip())[:500],
-                      "outcome": "received"}, timeout=5.0
-            )
+            screen_text, markup = await _telegram_resolve_message(client, text_in)
         except Exception as exc:
-            sentry_capture_exception(exc, stage="TELEGRAM_AUDIT")
-        if command == "/health":
-            await _telegram_send_command(client, sender_chat_id, "Engine API health: reachable. Use Render health check for deployment/runtime status.")
-        elif command == "/drift":
-            response = await client.post(
-                f"{SUPABASE_URL}/rest/v1/rpc/rpc_reconciliation_snapshot",
-                headers=sb_headers(),
-                json={},
-                timeout=8.0,
-            )
-            response.raise_for_status()
-            await _telegram_send_command(client, sender_chat_id, "Reconciliation snapshot:\\n" + json.dumps(response.json(), default=str)[:2500])
-        elif command == "/stuck":
-            stale_before = (datetime.now(timezone.utc) - timedelta(minutes=STALE_PROCESSING_MINUTES)).isoformat()
-            draft_before = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
-            rows = await _telegram_supabase_get(
-                client, "compliance_jobs",
-                {
-                    "select": "job_id,status,updated_at,draft_status,draft_created_at",
-                    "or": f"(and(status.eq.processing,updated_at.lt.{stale_before}),and(status.eq.completed,draft_created_at.is.null,updated_at.lt.{draft_before}))",
-                    "order": "updated_at.asc",
-                    "limit": "25",
-                },
-            )
-            if rows:
-                summary = "\\n".join(f"{r.get('job_id')} · {r.get('status')} · {r.get('updated_at')}" for r in rows)
-                await _telegram_send_command(client, sender_chat_id, "Stuck/missing-draft jobs:\\n" + summary)
-            else:
-                await _telegram_send_command(client, sender_chat_id, "No stalled processing or overdue missing-draft jobs found.")
-        else:
-            await _telegram_send_command(client, sender_chat_id, "Available commands: /health, /drift, /stuck")
+            sentry_capture_exception(exc, stage="TELEGRAM_READ_RESOLVER")
+            screen_text, markup = await ops_resolve_screen(client, "menu")
+            screen_text = "Operations data is temporarily unavailable. No write action was attempted.\n\n" + screen_text
+        await _telegram_send_command(client, sender_chat_id, screen_text, markup)
+
     return {"ok": True}
 
 
