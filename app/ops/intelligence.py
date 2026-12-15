@@ -329,7 +329,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 lines = ["No matching records in the current capped query."]
             pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
             selected = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-            return _screen(f"Job Queue · {sub or 'active'}", lines[:0] + [_job_line(r) for r in selected] if sub != "quota" else lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE], "queue", page, pages)
+            page_lines = lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE] if sub in {"quota", "overruns"} else [_job_line(r) for r in selected]
+            return _screen(f"Job Queue · {sub or 'active'}", page_lines, "queue", page, pages)
         if screen == "attention":
             lines = await next_best_actions(client)
             return _screen("Needs Attention · Next Best Actions", lines[:5], "attention")
@@ -343,7 +344,6 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · amount £{_fmt(r.get('amount_net_gbp'))}" for r in rows[:PAGE_SIZE]]
                 return _screen("Dashboard · Revenue (recent invoice sample)", [*lines, "Next Best Action:", *priorities], "dashboard")
             if sub == "forecast":
-                text, markup = _pending("Dashboard · Forecast", "dashboard")
                 return _screen("Dashboard · Forecast", [UNAVAILABLE, "Next Best Action:", *priorities], "dashboard")
             if sub == "workload":
                 rows = await _query_jobs(client, "active")
