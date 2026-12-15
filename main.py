@@ -31,7 +31,7 @@ from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
-from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen)
+from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen, callback_data as ops_callback_data, callback_action as ops_callback_action)
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
     CHUNK_CONCURRENCY,
@@ -2893,12 +2893,11 @@ async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dic
         f"<b>Client holding note:</b> {html.escape(_redact_ops_text(triage.get('client_holding_note', _OPS_HOLDING_NOTE)))[:1000]}",
         f"<i>Triage tier {int(triage.get('tier', 1))} · redacted summary only</i>",
     ]
+    # Opaque, process-local L1 acknowledgement token; no job identifier is embedded.
     buttons = [[
-        {"text": "Ack", "callback_data": f"ack:{job_id or 'none'}"[:64]},
-        {"text": "Client Note", "callback_data": f"note:{event_code}:{job_id or 'none'}"[:64]},
+        {"text": "Ack (audit only)", "callback_data": ops_callback_data("attention", action="ack")},
+        {"text": "Open Control Centre", "callback_data": ops_callback_data("menu")},
     ]]
-    if severity in {"WARN", "CRITICAL"} and job_id:
-        buttons.append([{"text": "Retry", "callback_data": f"retry:{job_id}"[:64]}])
     await telegram_api_request(
         client,
         "sendMessage",
@@ -3169,16 +3168,21 @@ async def telegram_webhook(
                 client, "answerCallbackQuery",
                 {"callback_query_id": callback_id, "text": ""},
             )
-            action = callback_data_in.split(":", 2)[1] if callback_data_in.startswith("v7:") and len(callback_data_in.split(":")) > 1 else ""
+            action = ops_callback_action(callback_data_in)
             if callback_data_in.startswith("ack:") or action == "ack":
                 await _telegram_audit_action(client, sender_chat_id, "CALLBACK_ACK", callback_data_in, "acknowledged")
                 screen_text, markup = await ops_resolve_screen(client, "attention")
-                screen_text = "✅ Acknowledgement recorded in the Telegram audit log. No alert/job state was changed.\n\n" + screen_text
-            elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")):
+                screen_text = "✅ Acknowledgement recorded in the Telegram audit log only. No alert/job state was changed.\n\n" + screen_text
+            elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")) or action in {"retry", "pause", "resume", "draft", "confirm_retry"}:
                 await _telegram_audit_action(client, sender_chat_id, "WRITE_ACTION_BLOCKED", callback_data_in, "blocked_l2_l3_deferred_pr9")
                 screen_text, markup = await ops_resolve_screen(client, "settings")
             else:
-                screen_text, markup = await ops_callback_screen(client, callback_data_in)
+                try:
+                    screen_text, markup = await ops_callback_screen(client, callback_data_in)
+                except Exception as exc:
+                    sentry_capture_exception(exc, stage="TELEGRAM_CALLBACK_RESOLVER")
+                    screen_text, markup = await ops_resolve_screen(client, "menu")
+                    screen_text = "Unavailable (schema pending) or temporary read error. No write action was attempted.\n\n" + screen_text
                 outcome = "refreshed" if action == "refresh" else "viewed"
                 await _telegram_audit_action(client, sender_chat_id, f"CALLBACK_{action.upper() or 'UNKNOWN'}", callback_data_in, outcome)
 
@@ -3198,7 +3202,7 @@ async def telegram_webhook(
         except Exception as exc:
             sentry_capture_exception(exc, stage="TELEGRAM_READ_RESOLVER")
             screen_text, markup = await ops_resolve_screen(client, "menu")
-            screen_text = "Operations data is temporarily unavailable. No write action was attempted.\n\n" + screen_text
+            screen_text = "Unavailable (schema pending) or temporary read error. No write action was attempted.\n\n" + screen_text
         await _telegram_send_command(client, sender_chat_id, screen_text, markup)
 
     return {"ok": True}
