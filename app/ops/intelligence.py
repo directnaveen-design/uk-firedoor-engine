@@ -439,8 +439,14 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
         if sub in {"workers", "webhooks"}:
             return _pending(f"System Health · {sub}", "health")
         if sub == "incidents" or sub in {"", "all"}:
+            probe = await fetch_rows(client, "compliance_jobs", "job_id", {"limit": "1"})
             rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"order": "occurred_at.desc"})
-            lines = [f"• {_fmt(r.get('severity'))} · {_fmt(r.get('layer'))} · {_fmt(r.get('status'))} · {_fmt(r.get('occurred_at'))}" for r in rows[:PAGE_SIZE]]
+            lines = [
+                "FastAPI process: responding (this webhook)",
+                "Supabase read probe: reachable" if isinstance(probe, list) else UNAVAILABLE,
+                "Render worker telemetry: " + UNAVAILABLE,
+            ]
+            lines.extend(f"• {_fmt(r.get('severity'))} · {_fmt(r.get('layer'))} · {_fmt(r.get('status'))} · {_fmt(r.get('occurred_at'))}" for r in rows[:PAGE_SIZE])
         elif sub == "storage":
             rows = await fetch_rows(client, "storage_deletion_events", "job_id,bucket_id,deleted_at", {"order": "deleted_at.desc"})
             lines = [f"• deletion event · {_fmt(r.get('bucket_id'))} · {_fmt(r.get('deleted_at'))}" for r in rows[:PAGE_SIZE]]
