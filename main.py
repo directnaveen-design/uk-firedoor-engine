@@ -3188,7 +3188,12 @@ async def telegram_webhook(
             action = ops_callback_action(callback_data_in)
             if callback_data_in.startswith("ack:") or action == "ack":
                 await _telegram_audit_action(client, sender_chat_id, "CALLBACK_ACK", callback_data_in, "acknowledged")
-                screen_text, markup = await ops_resolve_screen(client, "attention")
+                try:
+                    screen_text, markup = await ops_resolve_screen(client, "attention")
+                except Exception as exc:
+                    sentry_capture_exception(exc, stage="TELEGRAM_ACK_VIEW")
+                    screen_text, markup = await ops_resolve_screen(client, "menu")
+                    screen_text = "Unavailable (schema pending) or temporary read error. "
                 screen_text = "✅ Acknowledgement recorded in the Telegram audit log only. No alert/job state was changed.\n\n" + screen_text
             elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")) or action in {"retry", "pause", "resume", "draft", "confirm_retry"}:
                 await _telegram_audit_action(client, sender_chat_id, "WRITE_ACTION_BLOCKED", callback_data_in, "blocked_l2_l3_deferred_pr9")
