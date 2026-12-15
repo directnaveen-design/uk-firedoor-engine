@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 import html
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -39,12 +41,12 @@ SCREEN_BUTTONS = [
     ("System Health", "health"), ("Reports", "report"),
     ("Ask Ops AI", "ask"), ("Settings", "settings"),
 ]
-JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,last_error,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count"
+JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count"
 CUSTOMER_SELECT = "customer_id,company_name,customer_code,status,account_status,credit_balance,cycle_start_date,cycle_end_date,created_at,updated_at"
 CREDIT_LOT_SELECT = "id,customer_id,plan_code,granted_doors,reserved_doors,used_doors,revoked_doors,remaining_doors,effective_expiry_at,lot_status,single_use_lock"
-LEDGER_SELECT = "ledger_id,customer_id,entry_type,ledger_state,credits_delta,balance_after,job_id,expiry_date,reason,created_at"
+LEDGER_SELECT = "ledger_id,customer_id,entry_type,ledger_state,credits_delta,balance_after,job_id,expiry_date,created_at"
 PAYMENT_SELECT = "invoice_id,customer_id,invoice_number,amount_net_gbp,status,paid_at,due_at,created_at,doc_type,doors_purchased"
-INCIDENT_SELECT = "id,occurred_at,severity,layer,root_cause,affected_job_id,permanent_guard_type,guard_reference,status,created_at"
+INCIDENT_SELECT = "id,occurred_at,severity,layer,affected_job_id,status,created_at"
 
 def utc_stamp(now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
@@ -61,11 +63,25 @@ def parse_command(text: str) -> tuple[str, str]:
         return command, argument
     return "", raw
 
-def callback_data(screen: str, page: int = 0, action: str = "screen") -> str:
-    value = f"v7:{action}:{screen}:{max(0, int(page))}"
-    if len(value.encode("utf-8")) > 64:
-        raise ValueError("callback_data exceeds Telegram's 64-byte limit")
-    return value
+_CALLBACK_CONTEXT: dict[str, dict[str, Any]] = {}
+
+def callback_data(screen: str, page: int = 0, action: str = "screen", sub: str = "") -> str:
+    """Use short opaque callback tokens; never include job/customer identifiers."""
+    context = {"screen": str(screen)[:24], "page": max(0, int(page)), "action": str(action)[:12]}
+    if sub:
+        context["sub"] = str(sub)[:24]
+    token = hashlib.sha256(json.dumps(context, sort_keys=True).encode("utf-8")).hexdigest()[:14]
+    _CALLBACK_CONTEXT[token] = context
+    while len(_CALLBACK_CONTEXT) > 512:
+        _CALLBACK_CONTEXT.pop(next(iter(_CALLBACK_CONTEXT)))
+    return "o:" + token
+
+def callback_action(value: str) -> str:
+    raw = str(value or "")
+    if raw.startswith("o:"):
+        return str(_CALLBACK_CONTEXT.get(raw[2:], {}).get("action", "unknown"))
+    parts = raw.split(":")
+    return parts[1] if len(parts) > 1 else "unknown"
 
 def _button(label: str, data: str) -> dict:
     if len(data.encode("utf-8")) > 64:
@@ -82,7 +98,8 @@ def menu_keyboard() -> dict:
 def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> dict:
     rows = []
     choices = {
-        "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],\n        "job": ["trace", "diagnose", "chunks", "qa", "delivery", "credits", "history"],
+        "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],
+        "job": ["trace", "diagnose", "chunks", "qa", "delivery", "credits", "history"],
         "queue": ["active", "waiting", "processing", "stuck", "failed", "held", "overruns", "quota", "deadletter"],
         "customers": ["all", "active", "at_risk", "low_credits", "on_hold", "repeat_issues"],
         "credits": ["summary", "available", "reserved", "captured", "expiring", "drift", "overruns", "payments", "ledger"],
@@ -91,7 +108,7 @@ def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str
     }
     options = choices.get(screen, [])
     for i in range(0, len(options), 3):
-        rows.append([_button(item.replace("_", " ").title(), f"v7:sub:{screen}:{item}") for item in options[i:i + 3]])
+        rows.append([_button(item.replace("_", " ").title(), callback_data(screen, action="sub", sub=item)) for item in options[i:i + 3]])
     if pages > 1:
         pager = []
         if page > 0:
@@ -154,18 +171,27 @@ def _customer_line(row: dict) -> str:
     return f"• {_fmt(row.get('company_name') or row.get('customer_code') or 'Contractor')} · <code>{masked}</code> · {_fmt(row.get('status') or row.get('account_status'))} · credits {_fmt(row.get('credit_balance'))}"
 
 async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
+    now = datetime.now(timezone.utc)
     params: dict[str, str] = {"order": "updated_at.desc"}
     if sub == "processing":
         params["status"] = "eq.processing"
     elif sub == "waiting":
         params["status"] = "eq.pending"
+    elif sub == "active":
+        params["status"] = "in.(pending,processing)"
     elif sub == "failed":
         params["status"] = "eq.failed"
     elif sub == "held":
         params["status"] = "eq.held"
     elif sub == "stuck":
-        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
-        params.update({"status": "eq.processing", "processing_started_at": f"lt.{cutoff}"})
+        params.update({"status": "eq.processing", "processing_started_at": f"lt.{(now - timedelta(minutes=15)).isoformat()}"})
+    elif sub in {"today", "daily"}:
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        params.update({"created_at": f"gte.{start.isoformat()}", "and": f"(created_at.lt.{(start + timedelta(days=1)).isoformat()})"})
+    elif sub == "weekly":
+        params["created_at"] = f"gte.{(now - timedelta(days=7)).isoformat()}"
+    elif sub == "overruns":
+        params["goodwill_absorbed_credits"] = "gt.0"
     elif sub == "job" and argument:
         if re.fullmatch(r"[0-9a-fA-F-]{36}", argument):
             params["job_id"] = f"eq.{argument}"
@@ -180,6 +206,10 @@ async def _query_customers(client, sub: str, customer_id: str = "") -> list[dict
         params["customer_id"] = f"eq.{customer_id}"
     elif sub == "active":
         params["status"] = "eq.active"
+    elif sub == "on_hold":
+        params["account_status"] = "eq.on_hold"
+    elif sub == "low_credits":
+        params["credit_balance"] = "lte.0"
     return await fetch_rows(client, "customers", CUSTOMER_SELECT, params)
 
 async def _query_credits(client, sub: str, customer_id: str = "") -> list[dict]:
@@ -194,6 +224,10 @@ async def _query_credits(client, sub: str, customer_id: str = "") -> list[dict]:
             params["customer_id"] = f"eq.{customer_id}"
         return await fetch_rows(client, "credit_ledger", LEDGER_SELECT, params)
     params = {"order": "effective_expiry_at.asc"}
+    if sub == "expiring":
+        now = datetime.now(timezone.utc)
+        params["effective_expiry_at"] = f"gte.{now.isoformat()}"
+        params["and"] = f"(effective_expiry_at.lte.{(now + timedelta(days=30)).isoformat()})"
     if customer_id:
         params["customer_id"] = f"eq.{customer_id}"
     return await fetch_rows(client, "credit_lots", CREDIT_LOT_SELECT, params)
@@ -257,9 +291,12 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             ]
             return _screen("Job Detail", lines, "job")
         if screen == "queue":
-            if sub in {"overruns", "deadletter"}:
+            if sub == "deadletter":
                 return _pending(f"Queue · {sub}", "queue", page)
-            if sub == "quota":
+            if sub == "overruns":
+                rows = await _query_jobs(client, "overruns")
+                lines = [_job_line(r) + f" · absorbed credits {_fmt(r.get('goodwill_absorbed_credits'))}" for r in rows]
+            elif sub == "quota":
                 rows = await fetch_rows(client, "quota_events", "job_id,quota_date,status,created_at", {"order": "created_at.desc"})
                 lines = [f"• {_fmt(r.get('quota_date'))} · {_fmt(r.get('status'))} · job {_fmt(r.get('job_id'))}" for r in rows]
             else:
@@ -302,22 +339,42 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             rows = await _query_jobs(client, "today")
             return _screen("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column."], "dashboard")
     if screen == "customers":
-        if sub in {"at_risk", "low_credits", "repeat_issues"}:
-            return _pending(f"Contractors · {sub}", "customers")
+        if sub in {"at_risk", "repeat_issues"}:
+            alerts = await fetch_rows(client, "exceptions_and_alerts", "alert_id,customer_id,severity,source_type,resolution_status,created_at", {"resolution_status": "eq.open", "order": "created_at.desc"})
+            counts: dict[str, int] = {}
+            for alert in alerts:
+                cid = str(alert.get("customer_id") or "")
+                if cid:
+                    counts[cid] = counts.get(cid, 0) + 1
+            ids = [cid for cid, count in counts.items() if sub == "at_risk" or count > 1][:PAGE_SIZE]
+            rows = []
+            for cid in ids:
+                rows.extend(await _query_customers(client, "all", cid))
+            lines = [f"{_customer_line(row)} · open issues {counts.get(str(row.get('customer_id')), 0)}" for row in rows]
+            return _screen(f"Contractors · {sub}", lines or ["No verified open-exception records in the capped query."], "customers")
         rows = await _query_customers(client, sub or "all", argument if argument else "")
         if argument:
             rows = [r for r in rows if str(r.get("customer_id", "")) == argument]
+            if not rows:
+                return _screen("Contractor Detail", ["No contractor matched that exact customer_id."], "customers")
+            cid = str(rows[0].get("customer_id") or "")
+            jobs = await fetch_rows(client, "survey_jobs", JOB_SELECT, {"customer_id": f"eq.{cid}", "order": "updated_at.desc"})
+            lots = await fetch_rows(client, "credit_lots", CREDIT_LOT_SELECT, {"customer_id": f"eq.{cid}", "order": "effective_expiry_at.asc"})
+            lines = [_customer_line(rows[0]), f"Recent jobs for this contractor: {len(jobs)} (capped sample)", f"Credit lots for this contractor: {len(lots)} (capped sample)"]
+            lines.extend(_job_line(job) for job in jobs[:2])
+            return _screen("Contractor Detail", lines, "customers")
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         lines = [_customer_line(r) for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         return _screen(f"Contractors · {sub or 'all'}", lines or ["No matching contractor records."], "customers", page, pages)
     if screen == "credits":
-        if sub in {"drift", "overruns"}:
-            if sub == "drift":
-                rows = await fetch_rows(client, "v_wallet_reconciliation", "wallet_conservation_drift", {"limit": "1"})
-                return _screen("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else "No reconciliation row returned."], "credits")
-            return _pending("Credits · Overruns", "credits")
+        if sub == "drift":
+            rows = await fetch_rows(client, "v_wallet_reconciliation", "wallet_conservation_drift", {"limit": "1"})
+            return _screen("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else UNAVAILABLE], "credits")
         rows = await _query_credits(client, sub or "summary")
-        if sub == "payments":
+        if sub == "overruns":
+            rows = await _query_jobs(client, "overruns")
+            lines = [_job_line(r) + f" · absorbed credits {_fmt(r.get('goodwill_absorbed_credits'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
+        elif sub == "payments":
             lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · £{_fmt(r.get('amount_net_gbp'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         elif sub == "ledger":
             lines = [f"• {_fmt(r.get('entry_type'))}/{_fmt(r.get('ledger_state'))} · Δ {_fmt(r.get('credits_delta'))} · {_fmt(r.get('created_at'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
@@ -340,7 +397,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"order": "occurred_at.desc"})
             lines = [f"• {_fmt(r.get('severity'))} · {_fmt(r.get('layer'))} · {_fmt(r.get('status'))} · {_fmt(r.get('occurred_at'))}" for r in rows[:PAGE_SIZE]]
         elif sub == "storage":
-            rows = await fetch_rows(client, "storage_deletion_events", "job_id,bucket_id,deleted_at,deleted_by,evidence_ref", {"order": "deleted_at.desc"})
+            rows = await fetch_rows(client, "storage_deletion_events", "job_id,bucket_id,deleted_at", {"order": "deleted_at.desc"})
             lines = [f"• deletion event · {_fmt(r.get('bucket_id'))} · {_fmt(r.get('deleted_at'))}" for r in rows[:PAGE_SIZE]]
         elif sub == "quota":
             rows = await fetch_rows(client, "quota_events", "job_id,quota_date,status,created_at", {"order": "created_at.desc"})
@@ -348,7 +405,8 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
         elif sub == "controls":
             lines = ["Telegram writes: disabled by default", "DeepSeek: startup-locked off", "Owner allowlist + webhook secret: enforced", "No quote-send or ledger-edit controls exposed."]
         else:
-            lines = ["FastAPI process: responding (this webhook)", f"Supabase query: {_fmt('not probed')}", "Render worker health: " + UNAVAILABLE]
+            probe = await fetch_rows(client, "compliance_jobs", "job_id", {"limit": "1"})
+            lines = ["FastAPI process: responding (this webhook)", "Supabase query: reachable (read-only probe)" if isinstance(probe, list) else UNAVAILABLE, "Render worker health: " + UNAVAILABLE]
         return _screen(f"System Health · {sub or 'all'}", lines or ["No records returned."], "health")
     if screen == "report":
         if sub in {"ai_usage", "capacity"}:
@@ -433,19 +491,22 @@ async def answer_ops_question(client, question: str) -> tuple[str, dict]:
     return _screen("Ask Ops AI · Verified Data", advisor_answer(question, facts).splitlines(), "ask")
 
 async def callback_screen(client, callback: str) -> tuple[str, dict]:
-    """Parse opaque navigation tokens. Dynamic IDs are never embedded in callback_data."""
-    parts = (callback or "").split(":")
-    if len(parts) != 4 or parts[0] != "v7":
-        return await resolve_screen(client, "menu")
-    action, screen, page = parts[1], parts[2], parts[3]
-    if action == "sub":
-        return await resolve_screen(client, screen, sub=page, argument=LAST_JOB_ID if screen == "job" else "")
-    if action in {"page", "refresh", "screen"}:
-        return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=int(page) if page.isdigit() else 0)
-    if screen not in {"menu", "find", "settings", "ask", "attention", "dashboard", "queue", "customers", "credits", "health", "report"}:
-        return await resolve_screen(client, "menu")
-    try:
-        page_number = int(page)
-    except ValueError:
-        page_number = 0
-    return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=page_number)
+    """Resolve process-local opaque tokens; accept older v7 tokens during rollout."""
+    raw = str(callback or "")
+    if raw.startswith("o:"):
+        context = _CALLBACK_CONTEXT.get(raw[2:])
+        if not context:
+            return await resolve_screen(client, "menu")
+        action, screen = context.get("action", "screen"), context.get("screen", "menu")
+        page = int(context.get("page", 0))
+        if action == "sub":
+            return await resolve_screen(client, screen, sub=context.get("sub", ""), argument=LAST_JOB_ID if screen == "job" else "")
+        return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=page)
+    parts = raw.split(":")
+    if len(parts) == 4 and parts[0] == "v7":
+        action, screen, page = parts[1], parts[2], parts[3]
+        if action == "sub":
+            return await resolve_screen(client, screen, sub=page, argument=LAST_JOB_ID if screen == "job" else "")
+        if action in {"page", "refresh", "screen"}:
+            return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=int(page) if page.isdigit() else 0)
+    return await resolve_screen(client, "menu")
