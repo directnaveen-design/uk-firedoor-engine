@@ -781,3 +781,27 @@ def test_webhook_after_restart_replies_with_expired_button_instead_of_http_500(m
     assert result == {"ok": True, "callback_expired": True}
     assert sent and "This button expired after a server restart" in sent[0][0]
     assert not edited
+
+
+def test_shared_telegram_chat_does_not_authorize_non_owner_user(monkeypatch):
+    audit_posts = []
+    class AuditResponse:
+        def raise_for_status(self): return None
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def post(self, url, **kwargs):
+            audit_posts.append(url)
+            return AuditResponse()
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "-100123456")
+    monkeypatch.setenv("TELEGRAM_OWNER_USER_ID", "123456")
+    payload = {"message": {
+        "chat": {"id": -100123456}, "from": {"id": 999999}, "text": "/customers"
+    }}
+    result = run(main.telegram_webhook(payload, None, "secret"))
+    assert result == {"ok": True}
+    assert audit_posts and audit_posts[0].endswith("/telegram_audit_log")
