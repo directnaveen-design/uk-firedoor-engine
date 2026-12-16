@@ -1,0 +1,54 @@
+{
+  "fixture_id": "golden-digital-standard-v1",
+  "expected_parts_total_gbp": "116.00",
+  "doors": [
+    {
+      "door_id": "GD-001",
+      "floor": "Ground",
+      "rating": "FD30S",
+      "status": "fail",
+      "findings": "Overhead closer defective",
+      "required_works": "Replace overhead fire door closer",
+      "est_time_minutes": 45,
+      "materials": [
+        {
+          "part_code": "CLOSER_OH_EN3",
+          "qty": 1
+        }
+      ]
+    },
+    {
+      "door_id": "GD-002",
+      "floor": "First",
+      "rating": "FD60S",
+      "status": "fail",
+      "findings": "Threshold smoke seal damaged",
+      "required_works": "Replace drop seal",
+      "est_time_minutes": 45,
+      "materials": [
+        {
+          "part_code": "DROP_SEAL_915",
+          "qty": 1
+        }
+      ]
+    },
+    {
+      "door_id": "GD-003",
+      "floor": "Second",
+      "rating": "FD30S",
+      "status": "pass",
+      "findings": "No defects recorded",
+      "required_works": "No remedial works",
+      "materials": []
+    },
+    {
+      "door_id": "GD-004",
+      "floor": "Third",
+      "rating": "FD60S",
+      "status": "no_access",
+      "findings": "Resident unavailable",
+      "required_works": "Rebook access",
+      "materials": []
+    }
+  ]
+}
