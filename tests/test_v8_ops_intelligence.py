@@ -715,3 +715,21 @@ def test_write_action_env_false_is_explicitly_fail_closed_in_webhook(monkeypatch
     run(main.telegram_webhook(payload, None, "secret"))
     assert "blocked_write_gate_closed" in events
     assert "edited" in events
+
+
+def test_stuck_screen_labels_completed_jobs_with_overdue_missing_drafts():
+    class OverdueDraftClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/survey_jobs"):
+                return FakeResponse([])
+            if url.endswith("/compliance_jobs"):
+                return FakeResponse([{
+                    "job_id": "fd_DRAFT123", "status": "completed",
+                    "draft_status": "pending", "draft_created_at": None,
+                    "updated_at": "2026-12-16T00:00:00Z",
+                }])
+            return FakeResponse([])
+    text, _ = run(ops.resolve_screen(OverdueDraftClient(), "queue", sub="stuck"))
+    assert "overdue Gmail draft" in text
+    assert "draft_created_at missing" in text
