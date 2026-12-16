@@ -1227,3 +1227,45 @@ def test_13_predraft_xray_rejects_corrupt_pdf_before_output_release(tmp_path):
     assert audit["pdf_integrity"] is False
     assert audit["integrity_pass"] is False
     assert audit["risk"] == "🔴 QUOTE BLOCKED — OUTPUT INTEGRITY FAILURE"
+
+
+def test_telegram_egress_preserves_authorized_signed_storage_preview_urls(monkeypatch):
+    import asyncio
+
+    signed_url = (
+        "https://project.supabase.co/storage/v1/object/sign/deliverables/job.pdf"
+        "?token=valid-signed-storage-token&download=1"
+    )
+    captured = {}
+
+    class TelegramResponse:
+        status_code = 200
+        text = ""
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"ok": True, "result": {"message_id": 77}}
+
+    class TelegramClient:
+        async def post(self, url, json, timeout):
+            captured["payload"] = json
+            return TelegramResponse()
+
+    monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "test-bot-token")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    payload = {
+        "chat_id": "123456",
+        "text": "Contact jane@example.co.uk; keep normal text PII scrubbed.",
+        "reply_markup": {"inline_keyboard": [[
+            {"text": "Preview PDF", "url": signed_url},
+            {"text": "Untrusted", "url": "https://evil.example/file?token=do-not-preserve"},
+        ]]},
+    }
+    asyncio.run(main.telegram_api_request(TelegramClient(), "sendMessage", payload))
+    outbound = captured["payload"]
+    buttons = outbound["reply_markup"]["inline_keyboard"][0]
+    assert buttons[0]["url"] == signed_url
+    assert "jane@example.co.uk" not in outbound["text"]
+    assert buttons[1]["url"] != "https://evil.example/file?token=do-not-preserve"
+    assert "do-not-preserve" not in buttons[1]["url"]
