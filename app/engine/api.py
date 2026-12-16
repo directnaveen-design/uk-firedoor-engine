@@ -63,7 +63,7 @@ async def requote(request: Request, payload: RequoteRequest,
                   _auth: None = __import__("fastapi").Depends(require_internal_auth)):
     try:
         rows = await _supabase_get("compliance_jobs", {"job_id": f"eq.{payload.job_id}",
-                                                       "select": "job_id,customer_id,status,extracted_doors_json,delivery_status"})
+                                                       "select": "job_id,customer_id,status,extracted_doors_json,delivery_status,overrun_approval_ref,qs_proof,output_pdf_sha256"})
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Job lookup unavailable") from exc
     if not rows:
@@ -78,12 +78,34 @@ async def requote(request: Request, payload: RequoteRequest,
     saved = job.get("extracted_doors_json")
     if saved is not None and canonical.get("doors") != saved:
         raise HTTPException(status_code=409, detail="Canonical payload does not match saved extraction")
+    # Preserve the pre-existing commercial approval and predraft-proof locks (Tests 8A and 13).
+    if canonical.get("requires_overrun_approval") or canonical.get("overrun_hold"):
+        approval = job.get("overrun_approval_ref")
+        if not approval or canonical.get("overrun_approval_ref") != approval:
+            raise HTTPException(status_code=409, detail="Test 8A overrun approval is required")
+    if canonical.get("requires_qs_proof"):
+        proof = job.get("qs_proof")
+        pdf_hash = job.get("output_pdf_sha256")
+        if not proof or not pdf_hash or canonical.get("qs_proof") != proof or canonical.get("output_pdf_sha256") != pdf_hash:
+            raise HTTPException(status_code=409, detail="Test 13 QS proof and PDF hash are required")
     try:
+        baseline = calculate_quote(canonical, {})
         result = calculate_quote(canonical, payload.adjustments)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    money_fields = ("labour_gbp", "material_base_gbp", "material_total_gbp", "site_fee_gbp",
+                    "subtotal_gbp", "vat_gbp", "gross_gbp")
+    revision_diff = {}
+    if baseline.get("status") == "REQUOTE_READY" and result.get("status") == "REQUOTE_READY":
+        from decimal import Decimal
+        for field in money_fields:
+            before = Decimal(baseline[field])
+            after = Decimal(result[field])
+            revision_diff[field] = {"before": str(before), "after": str(after),
+                                    "delta": str(after - before)}
     return scrub({"job_id": payload.job_id, "customer_id": payload.customer_id,
-                  "credit_mutations": 0, "llm_calls": 0, "result": result})
+                  "credit_mutations": 0, "llm_calls": 0, "revision_diff": revision_diff,
+                  "previous_result": baseline, "result": result})
 
 
 @router.post("/api/v1/sweep")
