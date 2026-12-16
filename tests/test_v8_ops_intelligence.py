@@ -268,7 +268,7 @@ def test_webhook_answers_callback_before_edit_and_uses_dedupe(monkeypatch):
     monkeypatch.setattr(main, "_telegram_edit_command", edit)
     monkeypatch.setattr(main, "_telegram_audit_action", audit)
     monkeypatch.setattr(main, "ops_callback_screen", screen)
-    payload = {"update_id": 77, "callback_query": {"id": "cb1", "data": "v7:screen:menu:0",
+    payload = {"update_id": 77, "callback_query": {"id": "cb1", "from": {"id": 123456}, "data": "v7:screen:menu:0",
                "message": {"message_id": 9, "chat": {"id": 123456}}}}
     run(main.telegram_webhook(payload, None, "secret"))
     methods = [e[0] for e in events if isinstance(e, tuple)]
@@ -296,9 +296,9 @@ def test_duplicate_update_ids_are_dropped_for_messages_and_callbacks(monkeypatch
     monkeypatch.setattr(main, "telegram_api_request", telegram)
     payload = {"update_id": 88}
     if update_kind == "message":
-        payload["message"] = {"text": "/menu", "chat": {"id": 123456}}
+        payload["message"] = {"text": "/menu", "chat": {"id": 123456}, "from": {"id": 123456}}
     else:
-        payload["callback_query"] = {"id": "cb2", "data": "v7:screen:menu:0",
+        payload["callback_query"] = {"id": "cb2", "from": {"id": 123456}, "data": "v7:screen:menu:0",
                                      "message": {"message_id": 1, "chat": {"id": 123456}}}
     result = run(main.telegram_webhook(payload, None, "secret"))
     assert result["duplicate"] is True
@@ -330,7 +330,7 @@ def test_write_callbacks_are_blocked_even_if_env_is_enabled(monkeypatch):
     monkeypatch.setattr(main, "_telegram_edit_command", edit)
     monkeypatch.setattr(main, "_telegram_audit_action", audit)
     monkeypatch.setattr(main, "ops_resolve_screen", settings)
-    payload = {"update_id": 89, "callback_query": {"id": "cb3", "data": "retry:fd_123456",
+    payload = {"update_id": 89, "callback_query": {"id": "cb3", "from": {"id": 123456}, "data": "retry:fd_123456",
                "message": {"message_id": 2, "chat": {"id": 123456}}}}
     run(main.telegram_webhook(payload, None, "secret"))
     assert "edited" in events
@@ -641,7 +641,7 @@ def test_incident_ack_preserves_original_alert_and_reports_audit_result(monkeypa
     subject_ref = "0123456789abcdef0123456789abcdef"
     token = ops.callback_data("attention", action="ack", origin="incident_alert", subject_ref=subject_ref)
     payload = {"update_id": 99, "callback_query": {
-        "id": "callback-99", "data": token,
+        "id": "callback-99", "from": {"id": 123456}, "data": token,
         "message": {"message_id": 42, "chat": {"id": 123456}},
     }}
     result = run(main.telegram_webhook(payload, None, "secret"))
@@ -679,7 +679,7 @@ def test_incident_open_control_centre_sends_new_message_not_edit(monkeypatch):
     monkeypatch.setattr(main, "ops_resolve_screen", menu)
     token = ops.callback_data("menu", origin="incident_alert", subject_ref="deadbeef")
     payload = {"update_id": 100, "callback_query": {
-        "id": "callback-100", "data": token,
+        "id": "callback-100", "from": {"id": 123456}, "data": token,
         "message": {"message_id": 43, "chat": {"id": 123456}},
     }}
     run(main.telegram_webhook(payload, None, "secret"))
@@ -709,7 +709,7 @@ def test_write_action_env_false_is_explicitly_fail_closed_in_webhook(monkeypatch
     monkeypatch.setattr(main, "_telegram_edit_command", edit)
     monkeypatch.setattr(main, "ops_resolve_screen", settings)
     payload = {"update_id": 101, "callback_query": {
-        "id": "callback-101", "data": "retry:fd_ABC123",
+        "id": "callback-101", "from": {"id": 123456}, "data": "retry:fd_ABC123",
         "message": {"message_id": 44, "chat": {"id": 123456}},
     }}
     run(main.telegram_webhook(payload, None, "secret"))
@@ -774,7 +774,7 @@ def test_webhook_after_restart_replies_with_expired_button_instead_of_http_500(m
     old_button = ops.callback_data("job", action="sub", sub="history", argument="fd_OLD1234")
     ops._CALLBACK_CONTEXT.clear()
     payload = {"update_id": 102, "callback_query": {
-        "id": "callback-restart-102", "data": old_button,
+        "id": "callback-restart-102", "from": {"id": 123456}, "data": old_button,
         "message": {"message_id": 45, "chat": {"id": 123456}},
     }}
     result = run(main.telegram_webhook(payload, None, "secret"))
