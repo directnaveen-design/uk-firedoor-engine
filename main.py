@@ -13,7 +13,7 @@ import gc
 import hashlib
 import openpyxl
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
@@ -31,7 +31,7 @@ from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
-from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen, callback_data as ops_callback_data, callback_action as ops_callback_action)
+from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen, callback_data as ops_callback_data, callback_action as ops_callback_action, callback_context as ops_callback_context, callback_token_expired as ops_callback_token_expired)
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
     CHUNK_CONCURRENCY,
@@ -214,8 +214,41 @@ async def telegram_api_request(client: httpx.AsyncClient, method: str, payload: 
     """Telegram Bot API wrapper: scrub every outgoing text before network egress."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return None
-    # One egress choke-point: recursively scrub every Telegram payload, not only text.
-    payload = scrub_pii(dict(payload or {}))
+    # One egress choke-point: scrub text and ordinary payload values. Preserve
+    # only authorized signed Supabase Storage preview URLs in inline url buttons.
+    original_payload = dict(payload or {})
+    payload = scrub_pii(original_payload)
+    original_markup = original_payload.get("reply_markup")
+    safe_markup = payload.get("reply_markup") if isinstance(payload, dict) else None
+    if isinstance(original_markup, dict) and isinstance(safe_markup, dict):
+        base = urlsplit(SUPABASE_URL)
+        base_host = (base.hostname or "").lower()
+        original_rows = original_markup.get("inline_keyboard")
+        safe_rows = safe_markup.get("inline_keyboard")
+        if isinstance(original_rows, list) and isinstance(safe_rows, list):
+            for row_index, row in enumerate(original_rows):
+                if not isinstance(row, list) or row_index >= len(safe_rows):
+                    continue
+                for button_index, button in enumerate(row):
+                    if not isinstance(button, dict) or button_index >= len(safe_rows[row_index]):
+                        continue
+                    signed_url = button.get("url")
+                    if not isinstance(signed_url, str):
+                        continue
+                    try:
+                        parts = urlsplit(signed_url)
+                        query = parse_qs(parts.query)
+                        authorized_preview = (
+                            parts.scheme == "https"
+                            and bool(base_host)
+                            and (parts.hostname or "").lower() == base_host
+                            and parts.path.startswith("/storage/v1/object/sign/")
+                            and bool(query.get("token") and query["token"][0])
+                        )
+                    except (TypeError, ValueError):
+                        authorized_preview = False
+                    if authorized_preview:
+                        safe_rows[row_index][button_index]["url"] = signed_url
     last_exc = None
     for attempt in range(3):
         try:
@@ -2885,6 +2918,8 @@ async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dic
     job_id = str(event.get("job_id") or "")[:64]
     event_code = str(event.get("event_code") or "OPS_ALERT")[:32]
     severity = str(event.get("severity") or "WARN").upper()
+    # Stable, traceable audit subject; raw job identifiers never enter callback data.
+    subject_ref = hashlib.sha256(f"{event_code}|{job_id}".encode("utf-8")).hexdigest()[:32]
     lines = [
         f"<b>{html.escape(severity)} · {html.escape(event_code)}</b>",
         f"<b>Job:</b> <code>{html.escape(job_id or 'not supplied')}</code>",
@@ -2893,17 +2928,20 @@ async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dic
         f"<b>Client holding note:</b> {html.escape(_redact_ops_text(triage.get('client_holding_note', _OPS_HOLDING_NOTE)))[:1000]}",
         f"<i>Triage tier {int(triage.get('tier', 1))} · redacted summary only</i>",
     ]
-    # Opaque, process-local L1 acknowledgement token; no job identifier is embedded.
     buttons = [[
-        {"text": "Ack (audit only)", "callback_data": ops_callback_data("attention", action="ack")},
-        {"text": "Open Control Centre", "callback_data": ops_callback_data("menu")},
+        {"text": "Ack (audit only)", "callback_data": ops_callback_data(
+            "attention", action="ack", origin="incident_alert", subject_ref=subject_ref
+        )},
+        {"text": "Open Control Centre", "callback_data": ops_callback_data(
+            "menu", origin="incident_alert", subject_ref=subject_ref
+        )},
     ]]
     await telegram_api_request(
         client,
         "sendMessage",
         {
             "chat_id": TELEGRAM_CHAT_ID,
-            "text": "\\n".join(lines),
+            "text": "\n".join(lines),
             "parse_mode": "HTML",
             "reply_markup": {"inline_keyboard": buttons},
             "disable_web_page_preview": True,
@@ -3010,10 +3048,10 @@ async def ops_alert_endpoint(
     return {"status": "queued", "event_code": event_code, "job_id": job_id}
 
 
-async def _telegram_audit_action(client: httpx.AsyncClient, chat_id: str, command: str, args: str = "", outcome: str = "viewed"):
-    """L1 audit record only; never mutates customer, job, alert, or credit state."""
+async def _telegram_audit_action(client: httpx.AsyncClient, chat_id: str, command: str, args: str = "", outcome: str = "viewed") -> bool:
+    """Persist an L1 audit row and report success only after PostgREST confirms it."""
     try:
-        await client.post(
+        response = await client.post(
             f"{SUPABASE_URL}/rest/v1/telegram_audit_log",
             headers=sb_headers(extra={"Prefer": "return=minimal"}),
             json={
@@ -3024,8 +3062,11 @@ async def _telegram_audit_action(client: httpx.AsyncClient, chat_id: str, comman
             },
             timeout=5.0,
         )
+        response.raise_for_status()
+        return True
     except Exception as exc:
         sentry_capture_exception(exc, stage="TELEGRAM_AUDIT")
+        return False
 
 
 async def _telegram_send_command(client: httpx.AsyncClient, chat_id: str, message: str, reply_markup: dict | None = None):
@@ -3185,23 +3226,69 @@ async def telegram_webhook(
         if isinstance(callback, dict):
             callback_id = str(callback.get("id") or "")
             callback_data_in = str(callback.get("data") or "")
-            # Telegram requires immediate callback acknowledgement before DB reads.
+            callback_message = callback.get("message") or {}
+            message_id = callback_message.get("message_id")
+            callback_ctx = ops_callback_context(callback_data_in)
             await telegram_api_request(
                 client, "answerCallbackQuery",
                 {"callback_query_id": callback_id, "text": ""},
             )
             action = ops_callback_action(callback_data_in)
+            alert_origin = callback_ctx.get("origin") == "incident_alert"
+
+            # On Render restart the process-local context is gone. Send a new
+            # reply instead of editing an unknown message (possibly an incident).
+            if ops_callback_token_expired(callback_data_in):
+                expired_text, expired_markup = await ops_callback_screen(client, callback_data_in)
+                await _telegram_send_command(client, sender_chat_id, expired_text, expired_markup)
+                return {"ok": True, "callback_expired": True}
+
             if callback_data_in.startswith("ack:") or action == "ack":
-                await _telegram_audit_action(client, sender_chat_id, "CALLBACK_ACK", callback_data_in, "acknowledged")
-                try:
+                subject_ref = str(callback_ctx.get("subject_ref") or hashlib.sha256(
+                    callback_data_in.encode("utf-8")
+                ).hexdigest()[:32])
+                audit_args = (
+                    f"subject_ref={subject_ref};telegram_message_id={message_id or 'unknown'};"
+                    f"update_id={update_id if update_id is not None else 'unknown'}"
+                )
+                audit_ok = await _telegram_audit_action(
+                    client, sender_chat_id, "CALLBACK_ACK", audit_args,
+                    "acknowledged" if alert_origin else "acknowledged_view",
+                )
+                if audit_ok:
+                    acknowledgement = (
+                        "✅ Acknowledgement recorded in the Telegram audit log only. "
+                        "No alert/job state was changed."
+                    )
+                else:
+                    acknowledgement = (
+                        "⚠️ Acknowledgement audit write failed. Nothing was recorded; "
+                        "please retry. No alert/job state was changed."
+                    )
+                if alert_origin:
+                    menu_text, menu_markup = await ops_resolve_screen(client, "menu")
+                    await _telegram_send_command(
+                        client, sender_chat_id, acknowledgement + "\n\n" + menu_text, menu_markup
+                    )
+                else:
                     screen_text, markup = await ops_resolve_screen(client, "attention")
-                except Exception as exc:
-                    sentry_capture_exception(exc, stage="TELEGRAM_ACK_VIEW")
-                    screen_text, markup = await ops_resolve_screen(client, "menu")
-                    screen_text = "Unavailable (schema pending) or temporary read error. "
-                screen_text = "✅ Acknowledgement recorded in the Telegram audit log only. No alert/job state was changed.\n\n" + screen_text
+                    await _telegram_send_command(
+                        client, sender_chat_id, acknowledgement + "\n\n" + screen_text, markup
+                    )
+                return {"ok": True, "audit_recorded": audit_ok}
+
             elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")) or action in {"retry", "pause", "resume", "draft", "confirm_retry"}:
-                await _telegram_audit_action(client, sender_chat_id, "WRITE_ACTION_BLOCKED", callback_data_in, "blocked_l2_l3_deferred_pr9")
+                # False is an explicit fail-closed environment gate. Even if true,
+                # all L2/L3 mutations remain unavailable until PR #9.
+                write_gate_open = writes_enabled()
+                blocked_outcome = (
+                    "blocked_l2_l3_deferred_pr9" if write_gate_open
+                    else "blocked_write_gate_closed"
+                )
+                await _telegram_audit_action(
+                    client, sender_chat_id, "WRITE_ACTION_BLOCKED",
+                    callback_data_in, blocked_outcome,
+                )
                 screen_text, markup = await ops_resolve_screen(client, "settings")
             else:
                 try:
@@ -3211,13 +3298,21 @@ async def telegram_webhook(
                     screen_text, markup = await ops_resolve_screen(client, "menu")
                     screen_text = "Unavailable (schema pending) or temporary read error. No write action was attempted.\n\n" + screen_text
                 outcome = "refreshed" if action == "refresh" else "viewed"
-                await _telegram_audit_action(client, sender_chat_id, f"CALLBACK_{action.upper() or 'UNKNOWN'}", callback_data_in, outcome)
+                # L0 view logging remains best effort; only L1 Ack needs a receipt.
+                await _telegram_audit_action(
+                    client, sender_chat_id, f"CALLBACK_{action.upper() or 'UNKNOWN'}",
+                    f"subject_ref={callback_ctx.get('subject_ref', '')};message_id={message_id or 'unknown'}",
+                    outcome,
+                )
 
-            callback_message = callback.get("message") or {}
-            message_id = callback_message.get("message_id")
-            if message_id is not None:
+            if alert_origin:
+                await _telegram_send_command(client, sender_chat_id, screen_text, markup)
+            elif message_id is not None:
                 await _telegram_edit_command(client, sender_chat_id, int(message_id), screen_text, markup)
+            else:
+                await _telegram_send_command(client, sender_chat_id, screen_text, markup)
             return {"ok": True}
+
 
         text_in = str((message or {}).get("text") or "").strip()
         if not text_in:
