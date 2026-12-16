@@ -29,12 +29,18 @@ jobs:
           test -n "$SUPABASE_DB_URL" || { echo "::error::Missing repository secret SUPABASE_DB_URL"; exit 1; }
           test -n "$BACKUP_GPG_PASSPHRASE" || { echo "::error::Missing repository secret BACKUP_GPG_PASSPHRASE"; exit 1; }
 
+          # Validate the connection-string shape without ever printing the secret.
+          if [[ ! "$SUPABASE_DB_URL" =~ ^postgres(ql)?:// ]] || [[ "$SUPABASE_DB_URL" != *@* ]]; then
+            echo "::error::Malformed SUPABASE_DB_URL: expected a postgres:// or postgresql:// URL containing @. The secret value was not displayed."
+            exit 1
+          fi
+
           TS=$(date -u +"%Y%m%d_%H%M%S")
           DUMP_FILE="supabase_$TS.sql"
           trap 'rm -f "$DUMP_FILE"' EXIT
 
-          # Read the server major version from Supabase before selecting pg_dump.
-          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtqc "SHOW server_version_num")
+          # Connect explicitly to Supabase; never allow psql to fall back to a local socket.
+          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -X -tAc "SHOW server_version_num;")
           if [[ ! "$SERVER_VERSION_NUM" =~ ^[0-9]+$ ]]; then
             echo "::error::Could not determine Supabase PostgreSQL server_version_num (received: '$SERVER_VERSION_NUM')."
             exit 1
