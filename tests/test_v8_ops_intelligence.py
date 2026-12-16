@@ -371,23 +371,13 @@ def test_job_command_typed_subcommand_keeps_exact_job_id(monkeypatch):
     assert captured == {"screen": "job", "sub": "trace", "argument": "fd_ABC123"}
 
 
-def test_plain_text_customer_mask_search_rereads_exact_tenant():
-    suffix = "abcdef"
-    full_id = "11111111-2222-4333-8444-555555abcdef"
-    class CustomerSearchClient(FakeReadClient):
-        async def get(self, url, headers=None, params=None, timeout=None):
-            self.calls.append(("GET", url, params, timeout))
-            if url.endswith("/customers") and params.get("customer_id") is None:
-                return FakeResponse([{"customer_id": full_id, "company_name": "Example Contractor"}])
-            if url.endswith("/customers") and params.get("customer_id") == f"eq.{full_id}":
-                return FakeResponse([{"customer_id": full_id, "company_name": "Example Contractor"}])
-            return FakeResponse([])
-    client = CustomerSearchClient()
+def test_masked_customer_suffix_never_opens_a_tenant_from_a_capped_sample():
+    client = FakeReadClient([{"customer_id": "11111111-2222-4333-8444-555555abcdef",
+                              "company_name": "Do Not Open"}])
     text, _ = run(ops.resolve_search(client, "…abcdef"))
-    customer_calls = [x[2] for x in client.calls if x[1].endswith("/customers")]
-    assert len(customer_calls) == 2
-    assert customer_calls[1]["customer_id"] == f"eq.{full_id}"
-    assert "Example Contractor" in text
+    assert "full customer UUID" in text
+    assert "Do Not Open" not in text
+    assert not any(call[1].endswith("/customers") for call in client.calls)
 
 
 def test_rendered_screen_stays_within_telegram_character_limit():
@@ -409,9 +399,10 @@ def test_callback_navigation_preserves_typed_subcommand_across_pages():
     client = FakeReadClient([{"job_id": str(i), "external_job_key": f"fd_{i:06d}",
                               "status": "failed", "qa_flag": False, "updated_at": "2026-12-15"}
                              for i in range(12)])
-    run(ops.resolve_screen(client, "queue", sub="failed"))
-    text, _ = run(ops.callback_screen(client, "v7:page:queue:1"))
-    assert "Queue · failed" in text
+    _, markup = run(ops.resolve_screen(client, "queue", sub="failed"))
+    next_button = next(b for b in all_buttons(markup) if b["text"] == "Next ▶️")
+    text, _ = run(ops.callback_screen(client, next_button["callback_data"]))
+    assert "Job Queue · failed" in text
 
 
 def test_callback_data_contains_no_dynamic_job_or_tenant_identifier():
@@ -512,3 +503,215 @@ def test_dashboard_includes_deterministic_next_best_action_section():
     text, _ = run(ops.resolve_screen(client, "dashboard", sub="today"))
     assert "Next Best Action:" in text
     assert "No priority items found" in text
+
+
+def test_exact_job_key_with_stuck_substring_precedes_keyword_routing():
+    class ExactJobClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/survey_jobs"):
+                return FakeResponse([{"job_id": "job-1", "external_job_key": "fd_stuck123",
+                                      "status": "failed", "qa_flag": False}])
+            return FakeResponse([])
+    client = ExactJobClient()
+    text, _ = run(ops.resolve_search(client, "fd_stuck123"))
+    assert "Job Detail" in text
+    assert any(call[2].get("external_job_key") == "eq.fd_stuck123"
+               for call in client.calls if call[1].endswith("/survey_jobs"))
+
+
+def test_full_customer_uuid_search_uses_exact_customer_id_filter():
+    customer_id = "11111111-2222-4333-8444-555555555555"
+    class ExactTenantClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/customers") and params.get("customer_id") == f"eq.{customer_id}":
+                return FakeResponse([{"customer_id": customer_id, "company_name": "Exact Tenant"}])
+            return FakeResponse([])
+    client = ExactTenantClient()
+    text, _ = run(ops.resolve_search(client, customer_id))
+    assert "Exact Tenant" in text
+    customer_reads = [c for c in client.calls if c[1].endswith("/customers")]
+    assert customer_reads and all(c[2].get("customer_id") == f"eq.{customer_id}" for c in customer_reads)
+
+
+def test_callback_context_keeps_job_a_separate_from_job_b_and_refreshes_exact_customer():
+    client = FakeReadClient([{"job_id": "job-1", "external_job_key": "fd_JOBAAA1",
+                              "status": "processing", "delivery_mode": "draft"}])
+    _, job_a_markup = run(ops.resolve_screen(client, "job", argument="fd_JOBAAA1"))
+    delivery_token = next(b["callback_data"] for b in all_buttons(job_a_markup) if b["text"] == "Delivery")
+    run(ops.resolve_screen(client, "job", argument="fd_JOBBBB2"))
+    run(ops.callback_screen(client, delivery_token))
+    last_job_read = next(c for c in reversed(client.calls) if c[1].endswith("/survey_jobs"))
+    assert last_job_read[2]["external_job_key"] == "eq.fd_JOBAAA1"
+
+    customer_a = "11111111-2222-4333-8444-555555555555"
+    customer_b = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    _, customer_markup = run(ops.resolve_screen(client, "customers", sub="all", argument=customer_a))
+    refresh_token = next(b["callback_data"] for b in all_buttons(customer_markup) if b["text"] == "🔄 Refresh")
+    run(ops.resolve_screen(client, "customers", sub="all", argument=customer_b))
+    run(ops.callback_screen(client, refresh_token))
+    last_customer_read = next(c for c in reversed(client.calls) if c[1].endswith("/customers"))
+    assert last_customer_read[2]["customer_id"] == f"eq.{customer_a}"
+
+
+def test_callback_restart_simulation_returns_explicit_expiry_message_and_home_keyboard():
+    old_button = ops.callback_data("job", action="sub", sub="delivery", argument="fd_OLD1234")
+    ops._CALLBACK_CONTEXT.clear()
+    text, markup = run(ops.callback_screen(FakeReadClient(), old_button))
+    assert "This button expired after a server restart" in text
+    labels = [b["text"] for b in all_buttons(markup)]
+    assert "🏠 Home" in labels and "🔄 Refresh" in labels
+
+
+def test_failed_supabase_job_reads_are_not_reported_as_empty():
+    class BrokenReadClient(FakeReadClient):
+        async def get(self, *args, **kwargs):
+            raise TimeoutError("Supabase read timed out")
+    with pytest.raises(RuntimeError, match="reads failed|read failed"):
+        run(ops._query_jobs(BrokenReadClient(), "active"))
+
+
+def test_stuck_query_includes_completed_jobs_with_overdue_missing_drafts():
+    client = FakeReadClient([])
+    run(ops._query_jobs(client, "stuck"))
+    legacy = next(c for c in client.calls if c[1].endswith("/compliance_jobs"))
+    assert "status.eq.completed" in legacy[2]["or"]
+    assert "draft_created_at.is.null" in legacy[2]["or"]
+    assert "draft_created_at" in legacy[2]["select"]
+    assert "draft_status" in legacy[2]["select"]
+
+
+def test_overrun_projection_includes_absorbed_goodwill_credits():
+    assert "goodwill_absorbed_credits" in ops.JOB_SELECT
+
+
+def test_telegram_audit_action_returns_true_only_after_success(monkeypatch):
+    class AuditResponse:
+        def raise_for_status(self):
+            return None
+    class AuditClient:
+        async def post(self, *args, **kwargs):
+            return AuditResponse()
+    assert run(main._telegram_audit_action(AuditClient(), "123", "CALLBACK_ACK", "subject_ref=abc")) is True
+
+    class FailedAuditResponse:
+        def raise_for_status(self):
+            raise RuntimeError("database rejected insert")
+    class FailedAuditClient:
+        async def post(self, *args, **kwargs):
+            return FailedAuditResponse()
+    assert run(main._telegram_audit_action(FailedAuditClient(), "123", "CALLBACK_ACK", "subject_ref=abc")) is False
+
+
+@pytest.mark.parametrize("audit_ok,expected", [
+    (True, "Acknowledgement recorded"),
+    (False, "Acknowledgement audit write failed"),
+])
+def test_incident_ack_preserves_original_alert_and_reports_audit_result(monkeypatch, audit_ok, expected):
+    events = []
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    async def telegram(client, method, payload):
+        events.append((method, payload))
+        return {"ok": True}
+    async def audit(client, chat_id, command, args="", outcome="viewed"):
+        events.append(("audit", args))
+        return audit_ok
+    async def send(client, chat_id, message, reply_markup=None):
+        events.append(("send", message))
+    async def edit(*args, **kwargs):
+        events.append(("edit", args))
+    async def menu(client, screen, *args, **kwargs):
+        return "Owner Control Centre", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_audit_action", audit)
+    monkeypatch.setattr(main, "_telegram_send_command", send)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    monkeypatch.setattr(main, "ops_resolve_screen", menu)
+    subject_ref = "0123456789abcdef0123456789abcdef"
+    token = ops.callback_data("attention", action="ack", origin="incident_alert", subject_ref=subject_ref)
+    payload = {"update_id": 99, "callback_query": {
+        "id": "callback-99", "data": token,
+        "message": {"message_id": 42, "chat": {"id": 123456}},
+    }}
+    result = run(main.telegram_webhook(payload, None, "secret"))
+    sent = [event[1] for event in events if event[0] == "send"]
+    assert sent and expected in sent[0]
+    assert not any(event[0] == "edit" for event in events)
+    audit_args = next(event[1] for event in events if event[0] == "audit")
+    assert "subject_ref=" + subject_ref in audit_args
+    assert "telegram_message_id=42" in audit_args
+    assert result["audit_recorded"] is audit_ok
+
+
+def test_incident_open_control_centre_sends_new_message_not_edit(monkeypatch):
+    events = []
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    async def telegram(client, method, payload): events.append(method)
+    async def audit(*args, **kwargs): return True
+    async def send(*args, **kwargs): events.append("send")
+    async def edit(*args, **kwargs): events.append("edit")
+    async def menu(*args, **kwargs): return "Owner Control Centre", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_audit_action", audit)
+    monkeypatch.setattr(main, "_telegram_send_command", send)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    monkeypatch.setattr(main, "ops_resolve_screen", menu)
+    token = ops.callback_data("menu", origin="incident_alert", subject_ref="deadbeef")
+    payload = {"update_id": 100, "callback_query": {
+        "id": "callback-100", "data": token,
+        "message": {"message_id": 43, "chat": {"id": 123456}},
+    }}
+    run(main.telegram_webhook(payload, None, "secret"))
+    assert "send" in events and "edit" not in events
+
+
+def test_write_action_env_false_is_explicitly_fail_closed_in_webhook(monkeypatch):
+    events = []
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    monkeypatch.setenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "false")
+    async def telegram(client, method, payload): events.append(method)
+    async def audit(client, chat_id, command, args="", outcome="viewed"): events.append(outcome); return True
+    async def edit(*args, **kwargs): events.append("edited")
+    async def settings(*args, **kwargs): return "L2/L3 disabled", {"inline_keyboard": []}
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_audit_action", audit)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    monkeypatch.setattr(main, "ops_resolve_screen", settings)
+    payload = {"update_id": 101, "callback_query": {
+        "id": "callback-101", "data": "retry:fd_ABC123",
+        "message": {"message_id": 44, "chat": {"id": 123456}},
+    }}
+    run(main.telegram_webhook(payload, None, "secret"))
+    assert "blocked_write_gate_closed" in events
+    assert "edited" in events
