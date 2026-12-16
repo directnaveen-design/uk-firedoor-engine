@@ -26,9 +26,9 @@ def _sql() -> str:
 
 def test_migration_is_present_and_transaction_wrapper_is_balanced():
     sql = _sql()
-    begins = len(re.findall(r"^\\s*begin\\s*;", sql, re.MULTILINE))
-    commits = len(re.findall(r"^\\s*commit\\s*;", sql, re.MULTILINE))
-    rollbacks = len(re.findall(r"^\\s*rollback\\s*;", sql, re.MULTILINE))
+    begins = len(re.findall(r"^\s*begin\\s*;", sql, re.MULTILINE))
+    commits = len(re.findall(r"^\s*commit\\s*;", sql, re.MULTILINE))
+    rollbacks = len(re.findall(r"^\s*rollback\\s*;", sql, re.MULTILINE))
     assert begins == commits + rollbacks
     # The migration intentionally leaves transaction ownership to its runner,
     # so it can be enclosed in BEGIN; ... ROLLBACK; for an editor dry run.
@@ -70,7 +70,7 @@ def test_all_lease_rpcs_are_search_path_pinned_and_privileged():
     for function in ("acquire_lease", "heartbeat_lease", "reclaim_stale_leases"):
         assert f"create or replace function public.{function}" in sql
         match = re.search(
-            rf"create or replace function public\\.{function}\\b(.*?)(?=create or replace function|$)",
+            rf"create or replace function public\.{function}\b(.*?)(?=create or replace function|$)",
             sql,
             re.DOTALL,
         )
