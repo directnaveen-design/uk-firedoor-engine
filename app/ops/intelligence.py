@@ -401,7 +401,17 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 rows = await _query_jobs(client, sub or "active")
                 if sub == "active":
                     rows = [r for r in rows if str(r.get("status", "")).lower() not in {"completed", "delivered", "failed"}]
-                lines = [_job_line(r) for r in rows]
+                if sub == "stuck":
+                    lines = [
+                        _job_line(r) + (
+                            " · completed; overdue Gmail draft (draft_created_at missing)"
+                            if str(r.get("status", "")).lower() == "completed" and not r.get("draft_created_at")
+                            else " · stale processing"
+                        )
+                        for r in rows
+                    ]
+                else:
+                    lines = [_job_line(r) for r in rows]
             if not rows:
                 lines = ["No matching records in the current capped query."]
             pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
