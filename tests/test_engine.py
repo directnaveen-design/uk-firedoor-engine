@@ -1166,7 +1166,7 @@ def _assert_phase1_unknown_callback_is_read_only(
         )
 
     assert response.status_code == 200 and response.json() == {"ok": True}
-    assert telegram_methods == ["answerCallbackQuery"]
+    assert telegram_methods == ["answerCallbackQuery", "sendMessage"]
     assert mutations == []
     assert queued == []
 
