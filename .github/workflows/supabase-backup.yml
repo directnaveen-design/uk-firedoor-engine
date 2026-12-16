@@ -45,7 +45,7 @@ jobs:
               scheme = parsed.scheme.lower()
               hostname = parsed.hostname or ""
               port = parsed.port
-              has_fragment = bool(parsed.fragment)
+              has_fragment = "#" in raw
           except ValueError:
               scheme = ""
               hostname = ""
