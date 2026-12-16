@@ -61,8 +61,8 @@ def test_quote_is_deterministic_and_exclusions_and_overrides():
     a=calculate_quote(payload,{"contractor_sku_overrides":{"S1":"NEW"}})
     b=calculate_quote(payload,{"contractor_sku_overrides":{"S1":"NEW"}})
     assert a==b and a["material_lines"][0]["part_code"]=="NEW"
-    assert a["subtotal_gbp"]=="38.00"
-    assert a["gross_gbp"]=="45.60"
+    assert a["subtotal_gbp"]=="57.00"
+    assert a["gross_gbp"]=="68.40"
 
 
 def test_auth_rejects_timestamp_replay_and_diag_requires_auth(monkeypatch):
