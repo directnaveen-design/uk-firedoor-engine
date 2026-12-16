@@ -416,7 +416,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 lines = ["No matching records in the current capped query."]
             pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
             selected = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
-            page_lines = lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE] if sub in {"quota", "overruns"} else [_job_line(r) for r in selected]
+            page_lines = lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE] if sub in {"quota", "overruns", "stuck"} else [_job_line(r) for r in selected]
             return render(f"Job Queue · {sub or 'active'}", page_lines, "queue", page, pages)
         if screen == "attention":
             lines = await next_best_actions(client)
