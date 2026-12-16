@@ -3265,16 +3265,10 @@ async def telegram_webhook(
                         "⚠️ Acknowledgement audit write failed. Nothing was recorded; "
                         "please retry. No alert/job state was changed."
                     )
-                if alert_origin:
-                    menu_text, menu_markup = await ops_resolve_screen(client, "menu")
-                    await _telegram_send_command(
-                        client, sender_chat_id, acknowledgement + "\n\n" + menu_text, menu_markup
-                    )
-                else:
-                    screen_text, markup = await ops_resolve_screen(client, "attention")
-                    await _telegram_send_command(
-                        client, sender_chat_id, acknowledgement + "\n\n" + screen_text, markup
-                    )
+                menu_text, menu_markup = await ops_resolve_screen(client, "menu")
+                await _telegram_send_command(
+                    client, sender_chat_id, acknowledgement + "\n\n" + menu_text, menu_markup
+                )
                 return {"ok": True, "audit_recorded": audit_ok}
 
             elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")) or action in {"retry", "pause", "resume", "draft", "confirm_retry"}:
