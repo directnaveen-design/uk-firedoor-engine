@@ -32,7 +32,7 @@ jobs:
             echo "Forbidden Railway endpoint reference detected."
             exit 1
           fi
-          if git grep -n -I -E "($deepseek_var)[[:space:]]*[:=][[:space:]]*[\"']?($true_value|1|yes)" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
+          if git grep -n -I -E "($deepseek_var)[[:space:]]*[:=][[:space:]]*["']?($true_value|1|yes)" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
             echo "DeepSeek enablement is forbidden."
             exit 1
           fi
@@ -49,8 +49,37 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install pytest ruff bandit hypothesis
 
-      - name: Syntax check (py_compile)
-        run: python -m py_compile catalog.py main.py generators.py engine_guard.py app/security/pii_scrubber.py app/ops/telegram_bot.py app/ops/ai_advisor.py app/ops/intelligence.py tests/test_v8_ops_intelligence.py
+      - name: Syntax check (compileall)
+        run: python -m compileall -q catalog.py main.py generators.py engine_guard.py app tests
+
+      - name: Fail-closed tracked-source and dependency pin checks
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+          forbidden = "RAIL" + "WAY_URL"
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).decode().split("\\0")
+          violations = []
+          for name in filter(None, tracked):
+              if name == "tests/test_v12_golden_and_alerts.py":
+                  continue
+              path = pathlib.Path(name)
+              if path.is_file() and forbidden in path.read_text(encoding="utf-8", errors="replace"):
+                  violations.append(name)
+          if violations:
+              print("Forbidden production endpoint token found:", *violations, sep="\\n")
+              sys.exit(1)
+          for number, raw in enumerate(pathlib.Path("requirements.txt").read_text(encoding="utf-8").splitlines(), 1):
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if "==" not in line:
+                  print(f"Unpinned direct dependency at requirements.txt:{number}: {line}")
+                  sys.exit(1)
+          print("Tracked Python endpoint policy and exact dependency pins: PASS")
+          PY
 
       - name: Fatal lint check (ruff)
         run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py engine_guard.py app/
