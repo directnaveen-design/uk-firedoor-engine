@@ -77,17 +77,19 @@ def format_gmail_triage(job: dict[str, Any], doors: Iterable[dict[str, Any]]) ->
     return _bounded("OWNER REVIEW — 4-POINT TRIAGE\n" + "\n".join(bullets) + "\n\n" + spot)
 
 def build_day7_deletion_certificate(job_ref: str, deleted_at_utc: datetime | str,
-        deleted_artifacts: Iterable[str] = ("raw-surveys PDF","PII redaction vault"),
-        backup_exclusion: str | None = None) -> str:
+        deleted_artifacts: Iterable[str] = ("raw-surveys PDF","PII redaction vault")) -> str:
+    if not str(job_ref or "").strip():
+        raise ValueError("An exact job reference is required")
     timestamp = _iso(_utc(deleted_at_utc))
     artifacts = [scrub_text(str(x)) for x in deleted_artifacts]
     if not artifacts:
         raise ValueError("At least one deleted active artifact must be listed")
-    backup = backup_exclusion or ("This certificate covers the listed active artifacts only. It does not certify deletion from logs, backups, replicas, or provider retention systems; those copies, if any, remain subject to their applicable retention and expiry controls.")
-    return _bounded("DAY-7 ACTIVE-ARTIFACT DELETION CONFIRMATION\n"
-        f"Job Ref: {scrub_text(str(job_ref))}\nDeletion timestamp (UTC): {timestamp}\n"
-        "Deleted active artifacts: " + ", ".join(artifacts) + "\nBackup/log scope: " + scrub_text(backup))
-
+    backup = ("This certificate covers the listed active artifacts only. It does not certify "
+        "deletion from logs, backups, replicas, or provider retention systems; those copies, "
+        "if any, remain subject to their applicable retention and expiry controls.")
+    return _bounded("DAY-7 ACTIVE-ARTIFACT DELETION CONFIRMATION\\n"
+        f"Job Ref: {scrub_text(str(job_ref))}\\nDeletion timestamp (UTC): {timestamp}\\n"
+        "Deleted active artifacts: " + ", ".join(artifacts) + "\\nBackup/log scope: " + backup)
 def _metric(label: str, metric: dict[str, Any]) -> str:
     sample = int(metric.get("sample_size", 0) or 0)
     if sample <= 0:
