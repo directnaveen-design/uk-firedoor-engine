@@ -32,7 +32,7 @@ jobs:
             echo "Forbidden Railway endpoint reference detected."
             exit 1
           fi
-          if git grep -n -I -E "($deepseek_var)[[:space:]]*[:=][[:space:]]*["']?($true_value|1|yes)" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
+          if git grep -n -I -E "($deepseek_var)[[:space:]]*[:=][[:space:]]*['\"]?($true_value|1|yes)" -- '*.py' '*.yml' '*.yaml' '*.toml' '*.sh' '*.js' '*.gs'; then
             echo "DeepSeek enablement is forbidden."
             exit 1
           fi
