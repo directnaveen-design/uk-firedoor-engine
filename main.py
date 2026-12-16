@@ -3171,12 +3171,22 @@ async def telegram_webhook(
     message = payload.get("message") or payload.get("edited_message")
     callback = payload.get("callback_query")
     sender_chat_id = None
+    sender_user_id = None
     if isinstance(message, dict):
         sender_chat_id = str((message.get("chat") or {}).get("id", ""))
+        sender_user_id = str((message.get("from") or {}).get("id", ""))
     elif isinstance(callback, dict):
         sender_chat_id = str(((callback.get("message") or {}).get("chat") or {}).get("id", ""))
+        sender_user_id = str((callback.get("from") or {}).get("id", ""))
 
-    if not owner_chat_allowed(sender_chat_id, TELEGRAM_CHAT_ID):
+    # The chat allowlist alone is group-wide. Require the configured owner
+    # Telegram user as well; in private chats this defaults to chat_id.
+    owner_user_id = (os.getenv("TELEGRAM_OWNER_USER_ID") or TELEGRAM_CHAT_ID).strip()
+    owner_sender_ok = bool(
+        sender_user_id and owner_user_id
+        and hmac.compare_digest(sender_user_id, owner_user_id)
+    )
+    if not owner_chat_allowed(sender_chat_id, TELEGRAM_CHAT_ID) or not owner_sender_ok:
         try:
             async with httpx.AsyncClient(follow_redirects=False) as audit_client:
                 await audit_client.post(
