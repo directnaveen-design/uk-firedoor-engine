@@ -77,6 +77,7 @@ def test_quote_is_deterministic_and_exclusions_and_overrides():
 def test_auth_rejects_timestamp_replay_and_diag_requires_auth(monkeypatch):
     from main import app
     _configure_lifespan(monkeypatch)
+    _configure_lifespan(monkeypatch)
     monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
     with TestClient(app) as client:
@@ -88,6 +89,7 @@ def test_auth_rejects_timestamp_replay_and_diag_requires_auth(monkeypatch):
 def test_requote_route_tenant_isolation(monkeypatch):
     from app.engine import api
     from main import app
+    _configure_lifespan(monkeypatch)
     async def fake_get(path,params):
         return [{"job_id":"fd_123456","customer_id":"tenant-a","status":"completed","extracted_doors_json":[]}]
     monkeypatch.setattr(api,"_supabase_get",fake_get)
@@ -103,6 +105,7 @@ def test_requote_route_tenant_isolation(monkeypatch):
 def test_sweep_db_error_is_explicit_503(monkeypatch):
     from app.engine import api
     from main import app
+    _configure_lifespan(monkeypatch)
     async def broken(*args,**kwargs): raise RuntimeError("db offline")
     monkeypatch.setattr(api,"_supabase_get",broken)
     monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
@@ -114,6 +117,7 @@ def test_sweep_db_error_is_explicit_503(monkeypatch):
 def test_sweep_skips_already_delivered_without_draft_creation(monkeypatch):
     from app.engine import api
     from main import app
+    _configure_lifespan(monkeypatch)
     calls=[]
     async def fake_get(path, params):
         calls.append(path)
@@ -134,6 +138,7 @@ def test_sweep_skips_already_delivered_without_draft_creation(monkeypatch):
 def test_diag_outputs_only_safe_scrubbed_runtime_state(monkeypatch):
     from app.engine import api
     from main import app
+    _configure_lifespan(monkeypatch)
     async def fake_get(*args,**kwargs):
         return []
     monkeypatch.setattr(api,"_supabase_get",fake_get)
@@ -153,6 +158,7 @@ def test_diag_outputs_only_safe_scrubbed_runtime_state(monkeypatch):
 def test_timestamp_hmac_route_authentication(monkeypatch):
     from app.engine.replay_guard import sign_request
     from main import app
+    _configure_lifespan(monkeypatch)
     monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
     payload=b""
