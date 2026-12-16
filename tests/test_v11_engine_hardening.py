@@ -11,6 +11,15 @@ from app.engine.replay_guard import sign_request, verify_request
 from app.engine.validation_requote import calculate_quote, validate_extraction
 
 
+def _configure_lifespan(monkeypatch):
+    import main
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-service-role")
+    monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+
 def test_hmac_timestamp_bound_and_window():
     body=b'{"ok":true}'; secret="S"*40; now=1_800_000_000; ts=str(now)
     sig=sign_request(body,ts,secret)
@@ -67,6 +76,7 @@ def test_quote_is_deterministic_and_exclusions_and_overrides():
 
 def test_auth_rejects_timestamp_replay_and_diag_requires_auth(monkeypatch):
     from main import app
+    _configure_lifespan(monkeypatch)
     monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
     with TestClient(app) as client:
