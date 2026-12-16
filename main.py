@@ -3274,7 +3274,7 @@ async def telegram_webhook(
             elif callback_data_in.startswith(("retry:", "confirm_retry:", "pause:", "resume:", "note:")) or action in {"retry", "pause", "resume", "draft", "confirm_retry"}:
                 # False is an explicit fail-closed environment gate. Even if true,
                 # all L2/L3 mutations remain unavailable until PR #9.
-                write_gate_open = writes_enabled()
+                write_gate_open = os.getenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
                 blocked_outcome = (
                     "blocked_l2_l3_deferred_pr9" if write_gate_open
                     else "blocked_write_gate_closed"
