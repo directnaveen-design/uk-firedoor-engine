@@ -805,3 +805,31 @@ def test_shared_telegram_chat_does_not_authorize_non_owner_user(monkeypatch):
     result = run(main.telegram_webhook(payload, None, "secret"))
     assert result == {"ok": True}
     assert audit_posts and audit_posts[0].endswith("/telegram_audit_log")
+
+
+def test_webhook_shows_read_error_unverified_instead_of_empty_results(monkeypatch):
+    sent = []
+    class AuditResponse:
+        def raise_for_status(self): return None
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def get(self, *args, **kwargs):
+            raise TimeoutError("Supabase read timeout")
+        async def post(self, *args, **kwargs): return AuditResponse()
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.delenv("TELEGRAM_OWNER_USER_ID", raising=False)
+    async def send(client, chat_id, message, reply_markup=None): sent.append(message)
+    monkeypatch.setattr(main, "_telegram_send_command", send)
+    payload = {"message": {
+        "chat": {"id": 123456}, "from": {"id": 123456}, "text": "/queue active"
+    }}
+    result = run(main.telegram_webhook(payload, None, "secret"))
+    assert result == {"ok": True}
+    assert sent and "Read error — result unverified" in sent[0]
+    assert "No empty result was assumed" in sent[0]
