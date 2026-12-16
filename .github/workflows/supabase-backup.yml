@@ -33,6 +33,42 @@ jobs:
           DUMP_FILE="supabase_$TS.sql"
           trap 'rm -f "$DUMP_FILE"' EXIT
 
+          # Read the server major version from Supabase before selecting pg_dump.
+          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtqc "SHOW server_version_num")
+          if [[ ! "$SERVER_VERSION_NUM" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not determine Supabase PostgreSQL server_version_num (received: '$SERVER_VERSION_NUM')."
+            exit 1
+          fi
+          SERVER_MAJOR=$((SERVER_VERSION_NUM / 10000))
+
+          PG_DUMP_VERSION=$(pg_dump --version | awk '{print $3}')
+          PG_DUMP_MAJOR="${PG_DUMP_VERSION%%.*}"
+          if [[ ! "$PG_DUMP_MAJOR" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not determine pg_dump major version (received: '$PG_DUMP_VERSION')."
+            exit 1
+          fi
+
+          # If Ubuntu's default client is older, install the exact server-major
+          # client from the official PostgreSQL APT (PGDG) repository.
+          if (( PG_DUMP_MAJOR < SERVER_MAJOR )); then
+            echo "pg_dump $PG_DUMP_MAJOR is older than Supabase PostgreSQL $SERVER_MAJOR; installing postgresql-client-$SERVER_MAJOR from PGDG."
+            sudo apt-get install -y ca-certificates curl
+            sudo install -d /usr/share/postgresql-common/pgdg
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor --yes -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y "postgresql-client-${SERVER_MAJOR}"
+          fi
+
+          PG_DUMP_VERSION=$(pg_dump --version | awk '{print $3}')
+          PG_DUMP_MAJOR="${PG_DUMP_VERSION%%.*}"
+          if [[ ! "$PG_DUMP_MAJOR" =~ ^[0-9]+$ ]] || (( PG_DUMP_MAJOR < SERVER_MAJOR )); then
+            echo "::error::Incompatible PostgreSQL dump client: pg_dump ${PG_DUMP_VERSION:-unknown}, Supabase server major ${SERVER_MAJOR}. Refusing to run pg_dump."
+            exit 1
+          fi
+          echo "Verified PostgreSQL compatibility: pg_dump $PG_DUMP_VERSION (major $PG_DUMP_MAJOR) >= server major $SERVER_MAJOR."
+
           pg_dump "$SUPABASE_DB_URL" --no-owner --no-acl --exclude-table-data='public.job_redaction_map' --exclude-table-data='public.job_chunks' --format=plain --file="$DUMP_FILE"
 
           # Passphrase is sent over stdin, not as a visible process argument.
