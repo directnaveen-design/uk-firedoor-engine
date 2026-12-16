@@ -481,13 +481,14 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
         if sub == "overruns":
             rows = await _query_jobs(client, "overruns")
             lines = [_job_line(r) + f" · absorbed credits {_fmt(r.get('goodwill_absorbed_credits'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
-        else:
-            rows = await _query_credits(client, sub or "summary")
-        if sub == "payments":
+        elif sub == "payments":
+            rows = await _query_credits(client, "payments")
             lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · £{_fmt(r.get('amount_net_gbp'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         elif sub == "ledger":
+            rows = await _query_credits(client, "ledger")
             lines = [f"• {_fmt(r.get('entry_type'))}/{_fmt(r.get('ledger_state'))} · Δ {_fmt(r.get('credits_delta'))} · {_fmt(r.get('created_at'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         else:
+            rows = await _query_credits(client, sub or "summary")
             if sub == "available":
                 rows = [r for r in rows if int(r.get("remaining_doors") or 0) > 0]
             elif sub == "reserved":
