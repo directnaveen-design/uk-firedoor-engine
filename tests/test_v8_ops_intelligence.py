@@ -749,3 +749,35 @@ def test_credits_overrun_screen_reads_absorbed_credit_jobs_without_credit_lot_de
     text, _ = run(ops.resolve_screen(client, "credits", sub="overruns"))
     assert "absorbed credits 3" in text
     assert not any(call[1].endswith("/credit_lots") for call in client.calls)
+
+
+def test_webhook_after_restart_replies_with_expired_button_instead_of_http_500(monkeypatch):
+    sent = []
+    edited = []
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+    monkeypatch.setattr(main.httpx, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(main, "valid_webhook_secret", lambda *a: True)
+    monkeypatch.setattr(main, "owner_chat_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "rate_limit_allowed", lambda *a: True)
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setattr(main, "claim_telegram_update", lambda *a: asyncio.sleep(0, result=True))
+    async def telegram(client, method, payload): return {"ok": True}
+    async def send(client, chat_id, message, reply_markup=None): sent.append((message, reply_markup))
+    async def edit(*args, **kwargs): edited.append((args, kwargs))
+    monkeypatch.setattr(main, "telegram_api_request", telegram)
+    monkeypatch.setattr(main, "_telegram_send_command", send)
+    monkeypatch.setattr(main, "_telegram_edit_command", edit)
+    old_button = ops.callback_data("job", action="sub", sub="history", argument="fd_OLD1234")
+    ops._CALLBACK_CONTEXT.clear()
+    payload = {"update_id": 102, "callback_query": {
+        "id": "callback-restart-102", "data": old_button,
+        "message": {"message_id": 45, "chat": {"id": 123456}},
+    }}
+    result = run(main.telegram_webhook(payload, None, "secret"))
+    assert result == {"ok": True, "callback_expired": True}
+    assert sent and "This button expired after a server restart" in sent[0][0]
+    assert not edited
