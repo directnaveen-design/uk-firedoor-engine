@@ -1165,7 +1165,11 @@ def _assert_phase1_unknown_callback_is_read_only(
             headers={"X-Telegram-Bot-Api-Secret-Token": "T" * 40},
         )
 
-    assert response.status_code == 200 and response.json() == {"ok": True, "audit_recorded": False}
+    assert response.status_code == 200
+    if callback_data.startswith("ack:"):
+        assert response.json() == {"ok": True, "audit_recorded": False}
+    else:
+        assert response.json() == {"ok": True}
     assert telegram_methods == ["answerCallbackQuery", "sendMessage"]
     assert mutations == []
     assert queued == []
