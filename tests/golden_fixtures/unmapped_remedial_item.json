@@ -1,0 +1,21 @@
+{
+  "fixture_id": "golden-unmapped-v1",
+  "doors": [
+    {
+      "door_id": "UM-001",
+      "floor": "Ground",
+      "rating": "FD60S",
+      "status": "fail",
+      "findings": "Specialist concealed multipoint lock is damaged",
+      "required_works": "Replace specialist multipoint lock",
+      "est_time_minutes": 60,
+      "materials": [
+        {
+          "part_code": "UNKNOWN_MULTIPOINT_LOCK_X9",
+          "qty": 1,
+          "custom_description": "Specialist concealed multipoint lock"
+        }
+      ]
+    }
+  ]
+}
