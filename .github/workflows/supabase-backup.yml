@@ -29,12 +29,69 @@ jobs:
           test -n "$SUPABASE_DB_URL" || { echo "::error::Missing repository secret SUPABASE_DB_URL"; exit 1; }
           test -n "$BACKUP_GPG_PASSPHRASE" || { echo "::error::Missing repository secret BACKUP_GPG_PASSPHRASE"; exit 1; }
 
+          # Validate connection-string structure without exposing credentials.
+          python - <<'PY'
+          import os
+          import sys
+          from urllib.parse import urlsplit
+
+          raw = os.environ.get("SUPABASE_DB_URL", "")
+          is_empty = not raw
+          has_whitespace = any(ch.isspace() for ch in raw)
+          has_quotes = any(ch in raw for ch in ("'", '"'))
+          at_count = raw.count("@")
+          try:
+              parsed = urlsplit(raw)
+              scheme = parsed.scheme.lower()
+              hostname = parsed.hostname or ""
+              port = parsed.port
+              has_fragment = bool(parsed.fragment)
+          except ValueError:
+              scheme = ""
+              hostname = ""
+              port = None
+              has_fragment = "#" in raw
+
+          # Only structural metadata is printed; never print raw, userinfo, or credentials.
+          print(f"is_empty={is_empty}")
+          print(f"scheme={scheme or '(missing)'}")
+          print(f"hostname={hostname or '(missing)'}")
+          print(f"port={port if port is not None else '(default/ missing)'}")
+          print(f"at_count={at_count}")
+          print(f"has_fragment={has_fragment}")
+          print(f"has_whitespace={has_whitespace}")
+          print(f"has_quotes={has_quotes}")
+
+          if at_count > 1 or has_fragment:
+              print("::warning::Special characters such as @ or # in the password may have broken URL parsing; percent-encode reserved characters.")
+
+          errors = []
+          if is_empty:
+              errors.append("SUPABASE_DB_URL is empty")
+          if scheme not in ("postgres", "postgresql"):
+              errors.append("scheme must be postgres or postgresql")
+          if not hostname:
+              errors.append("hostname is missing or invalid")
+          if at_count != 1:
+              errors.append("connection URL must contain exactly one @ delimiter")
+          if has_fragment:
+              errors.append("URL fragment detected; encode # in the password as %23")
+          if has_whitespace:
+              errors.append("connection URL contains whitespace")
+          if has_quotes:
+              errors.append("connection URL contains quote characters")
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+          PY
+
           TS=$(date -u +"%Y%m%d_%H%M%S")
           DUMP_FILE="supabase_$TS.sql"
           trap 'rm -f "$DUMP_FILE"' EXIT
 
           # Read the server major version from Supabase before selecting pg_dump.
-          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtqc "SHOW server_version_num")
+          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtq -v ON_ERROR_STOP=1 -c "SHOW server_version_num")
           if [[ ! "$SERVER_VERSION_NUM" =~ ^[0-9]+$ ]]; then
             echo "::error::Could not determine Supabase PostgreSQL server_version_num (received: '$SERVER_VERSION_NUM')."
             exit 1
