@@ -60,7 +60,7 @@ jobs:
           import subprocess
           import sys
           forbidden = "RAIL" + "WAY_URL"
-          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).decode().split("\\0")
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).decode().split("\0")
           violations = []
           for name in filter(None, tracked):
               if name == "tests/test_v12_golden_and_alerts.py":
