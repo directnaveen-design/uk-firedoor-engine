@@ -985,9 +985,9 @@ def test_telegram_webhook_rejects_bad_secret_and_foreign_chat(monkeypatch):
     monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
     monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
     with TestClient(main.app) as client:
-        bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
+        bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"from":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
         assert bad_secret.status_code == 401
-        foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
+        foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"from":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
         assert foreign.status_code == 200 and foreign.json()["ok"] is True
 
 
@@ -1005,7 +1005,7 @@ def test_telegram_commands_health_drift_and_stuck(monkeypatch):
             return FakeResponse([])
     monkeypatch.setattr(main.httpx, "AsyncClient", lambda **kwargs: FakeClient())
     sent = []
-    async def fake_send(client, chat_id, text): sent.append(text)
+    async def fake_send(client, chat_id, text, reply_markup=None): sent.append(text)
     monkeypatch.setattr(main, "_telegram_send_command", fake_send)
     _configure_ops_test_lifespan(monkeypatch)
     monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T"*40)
@@ -1015,7 +1015,7 @@ def test_telegram_commands_health_drift_and_stuck(monkeypatch):
         for command in ("/health", "/drift", "/stuck"):
             response = client.post(
                 "/api/v1/telegram-webhook",
-                json={"message":{"chat":{"id":123456},"text":command}},
+                json={"message":{"chat":{"id":123456},"from":{"id":123456},"text":command}},
                 headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40},
             )
             assert response.status_code == 200
@@ -1062,6 +1062,8 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
             return self
         async def __aexit__(self, *args):
             return False
+        async def get(self, url, **kwargs):
+            return FakeResponse([])
         async def post(self, url, **kwargs):
             if url.endswith("/telegram_updates_seen"):
                 update_id = kwargs["json"]["update_id"]
@@ -1076,13 +1078,13 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
 
     monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
     sent_messages = []
-    async def fake_send(client, chat_id, message):
+    async def fake_send(client, chat_id, message, reply_markup=None):
         sent_messages.append(message)
     monkeypatch.setattr(main, "_telegram_send_command", fake_send)
 
     payload = {
         "update_id": 987654321,
-        "message": {"chat": {"id": 87654321}, "text": "/health"},
+        "message": {"chat": {"id": 87654321}, "from": {"id": 87654321}, "text": "/health"},
     }
     headers = {"X-Telegram-Bot-Api-Secret-Token": "T" * 40}
     with TestClient(main.app) as client:
@@ -1093,9 +1095,10 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
     assert second.status_code == 200 and second.json() == {"ok": True, "duplicate": True}
     assert len(seen_update_ids) == 1
     assert len(audit_rows) == 1
-    assert sent_messages == [
-        "Engine API health: reachable. Use Render health check for deployment/runtime status."
-    ]
+    assert len(sent_messages) == 1
+    assert "System Health" in sent_messages[0]
+    assert "Checked:" in sent_messages[0]
+    assert "Supabase query" in sent_messages[0]
 
 
 def _assert_phase1_unknown_callback_is_read_only(
@@ -1122,6 +1125,8 @@ def _assert_phase1_unknown_callback_is_read_only(
             return self
         async def __aexit__(self, *args):
             return False
+        async def get(self, url, **kwargs):
+            return FakeResponse([])
         async def post(self, url, **kwargs):
             assert url.endswith("/telegram_updates_seen")
             return FakeResponse()
@@ -1149,6 +1154,7 @@ def _assert_phase1_unknown_callback_is_read_only(
         "update_id": update_id,
         "callback_query": {
             "id": f"callback-{update_id}",
+            "from": {"id": 87654321},
             "data": callback_data,
             "message": {"chat": {"id": 87654321}},
         },
@@ -1160,8 +1166,12 @@ def _assert_phase1_unknown_callback_is_read_only(
             headers={"X-Telegram-Bot-Api-Secret-Token": "T" * 40},
         )
 
-    assert response.status_code == 200 and response.json() == {"ok": True}
-    assert telegram_methods == ["answerCallbackQuery"]
+    assert response.status_code == 200
+    if callback_data.startswith("ack:"):
+        assert response.json() == {"ok": True, "audit_recorded": False}
+    else:
+        assert response.json() == {"ok": True}
+    assert telegram_methods == ["answerCallbackQuery", "sendMessage"]
     assert mutations == []
     assert queued == []
 
@@ -1222,3 +1232,45 @@ def test_13_predraft_xray_rejects_corrupt_pdf_before_output_release(tmp_path):
     assert audit["pdf_integrity"] is False
     assert audit["integrity_pass"] is False
     assert audit["risk"] == "🔴 QUOTE BLOCKED — OUTPUT INTEGRITY FAILURE"
+
+
+def test_telegram_egress_preserves_authorized_signed_storage_preview_urls(monkeypatch):
+    import asyncio
+
+    signed_url = (
+        "https://project.supabase.co/storage/v1/object/sign/deliverables/job.pdf"
+        "?token=valid-signed-storage-token&download=1"
+    )
+    captured = {}
+
+    class TelegramResponse:
+        status_code = 200
+        text = ""
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"ok": True, "result": {"message_id": 77}}
+
+    class TelegramClient:
+        async def post(self, url, json, timeout):
+            captured["payload"] = json
+            return TelegramResponse()
+
+    monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "test-bot-token")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
+    monkeypatch.setattr(main, "SUPABASE_URL", "https://project.supabase.co")
+    payload = {
+        "chat_id": "123456",
+        "text": "Contact jane@example.co.uk; keep normal text PII scrubbed.",
+        "reply_markup": {"inline_keyboard": [[
+            {"text": "Preview PDF", "url": signed_url},
+            {"text": "Untrusted", "url": "https://evil.example/file?token=do-not-preserve"},
+        ]]},
+    }
+    asyncio.run(main.telegram_api_request(TelegramClient(), "sendMessage", payload))
+    outbound = captured["payload"]
+    buttons = outbound["reply_markup"]["inline_keyboard"][0]
+    assert buttons[0]["url"] == signed_url
+    assert "jane@example.co.uk" not in outbound["text"]
+    assert buttons[1]["url"] != "https://evil.example/file?token=do-not-preserve"
+    assert "do-not-preserve" not in buttons[1]["url"]

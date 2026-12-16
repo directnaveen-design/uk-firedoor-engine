@@ -50,7 +50,7 @@ jobs:
           pip install pytest ruff bandit hypothesis
 
       - name: Syntax check (py_compile)
-        run: python -m py_compile catalog.py main.py generators.py engine_guard.py app/security/pii_scrubber.py app/ops/telegram_bot.py app/ops/ai_advisor.py
+        run: python -m py_compile catalog.py main.py generators.py engine_guard.py app/security/pii_scrubber.py app/ops/telegram_bot.py app/ops/ai_advisor.py app/ops/intelligence.py tests/test_v8_ops_intelligence.py
 
       - name: Fatal lint check (ruff)
         run: ruff check --select E9,F63,F7,F82 catalog.py main.py generators.py engine_guard.py app/
