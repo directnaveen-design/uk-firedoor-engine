@@ -3285,13 +3285,18 @@ async def telegram_webhook(
                 )
                 screen_text, markup = await ops_resolve_screen(client, "settings")
             else:
+                read_ok = True
                 try:
                     screen_text, markup = await ops_callback_screen(client, callback_data_in)
                 except Exception as exc:
+                    read_ok = False
                     sentry_capture_exception(exc, stage="TELEGRAM_CALLBACK_RESOLVER")
                     screen_text, markup = await ops_resolve_screen(client, "menu")
-                    screen_text = "Unavailable (schema pending) or temporary read error. No write action was attempted.\n\n" + screen_text
-                outcome = "refreshed" if action == "refresh" else "viewed"
+                    screen_text = "⚠️ Read error — result unverified. No empty result was assumed.\n\n" + screen_text
+                outcome = (
+                    "read_error_unverified" if not read_ok
+                    else ("refreshed" if action == "refresh" else "viewed")
+                )
                 # L0 view logging remains best effort; only L1 Ack needs a receipt.
                 await _telegram_audit_action(
                     client, sender_chat_id, f"CALLBACK_{action.upper() or 'UNKNOWN'}",
@@ -3313,12 +3318,14 @@ async def telegram_webhook(
             return {"ok": True}
         command, argument = ops_parse_command(text_in)
         await _telegram_audit_action(client, sender_chat_id, command or "UNIVERSAL_SEARCH", argument, "received")
+        read_ok = True
         try:
             screen_text, markup = await _telegram_resolve_message(client, text_in)
         except Exception as exc:
+            read_ok = False
             sentry_capture_exception(exc, stage="TELEGRAM_READ_RESOLVER")
             screen_text, markup = await ops_resolve_screen(client, "menu")
-            screen_text = "Unavailable (schema pending) or temporary read error. No write action was attempted.\n\n" + screen_text
+            screen_text = "⚠️ Read error — result unverified. No empty result was assumed.\n\n" + screen_text
         await _telegram_send_command(client, sender_chat_id, screen_text, markup)
 
     return {"ok": True}
