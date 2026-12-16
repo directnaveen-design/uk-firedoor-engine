@@ -733,3 +733,19 @@ def test_stuck_screen_labels_completed_jobs_with_overdue_missing_drafts():
     text, _ = run(ops.resolve_screen(OverdueDraftClient(), "queue", sub="stuck"))
     assert "overdue Gmail draft" in text
     assert "draft_created_at missing" in text
+
+
+def test_credits_overrun_screen_reads_absorbed_credit_jobs_without_credit_lot_dependency():
+    class OverrunClient(FakeReadClient):
+        async def get(self, url, headers=None, params=None, timeout=None):
+            self.calls.append(("GET", url, params, timeout))
+            if url.endswith("/survey_jobs"):
+                return FakeResponse([{
+                    "job_id": "job-overrun", "external_job_key": "fd_OVERRUN1",
+                    "status": "completed", "goodwill_absorbed_credits": 3,
+                }])
+            return FakeResponse([])
+    client = OverrunClient()
+    text, _ = run(ops.resolve_screen(client, "credits", sub="overruns"))
+    assert "absorbed credits 3" in text
+    assert not any(call[1].endswith("/credit_lots") for call in client.calls)
