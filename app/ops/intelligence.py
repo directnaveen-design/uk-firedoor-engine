@@ -9,14 +9,13 @@ import re
 import html
 import hashlib
 import json
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.security.pii_scrubber import scrub_text
 
 PAGE_SIZE = 5
-LAST_SCREEN_SUB: dict[str, str] = {}
-LAST_JOB_ID = ""
 MAX_TELEGRAM_TEXT = 4096
 QUERY_TIMEOUT = 8.0
 UNAVAILABLE = "Unavailable (schema pending)"
@@ -41,7 +40,7 @@ SCREEN_BUTTONS = [
     ("System Health", "health"), ("Reports", "report"),
     ("Ask Ops AI", "ask"), ("Settings", "settings"),
 ]
-JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count"
+JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count,goodwill_absorbed_credits"
 LEGACY_JOB_SELECT = "job_id,customer_id,status,delivery_status,delivery_mode,attempt_count,delivery_started_at,delivered_at,draft_status,draft_created_at,draft_error_code,created_at,updated_at"
 CUSTOMER_SELECT = "customer_id,company_name,customer_code,status,account_status,credit_balance,cycle_start_date,cycle_end_date,created_at,updated_at"
 CREDIT_LOT_SELECT = "id,customer_id,plan_code,granted_doors,reserved_doors,used_doors,revoked_doors,remaining_doors,effective_expiry_at,lot_status,single_use_lock"
@@ -66,16 +65,34 @@ def parse_command(text: str) -> tuple[str, str]:
 
 _CALLBACK_CONTEXT: dict[str, dict[str, Any]] = {}
 
-def callback_data(screen: str, page: int = 0, action: str = "screen", sub: str = "") -> str:
-    """Use short opaque callback tokens; never include job/customer identifiers."""
+def callback_data(
+    screen: str, page: int = 0, action: str = "screen", sub: str = "",
+    *, argument: str = "", filter_value: str = "", origin: str = "",
+    subject_ref: str = "",
+) -> str:
+    """Store exact message-specific navigation context behind an opaque token."""
     context = {"screen": str(screen)[:24], "page": max(0, int(page)), "action": str(action)[:12]}
     if sub:
-        context["sub"] = str(sub)[:24]
-    token = hashlib.sha256(json.dumps(context, sort_keys=True).encode("utf-8")).hexdigest()[:14]
+        context["sub"] = str(sub)[:64]
+    if argument:
+        context["argument"] = str(argument)[:128]
+    if filter_value:
+        context["filter"] = str(filter_value)[:128]
+    if origin:
+        context["origin"] = str(origin)[:32]
+    if subject_ref:
+        context["subject_ref"] = str(subject_ref)[:64]
+    token = secrets.token_hex(7)
     _CALLBACK_CONTEXT[token] = context
     while len(_CALLBACK_CONTEXT) > 512:
         _CALLBACK_CONTEXT.pop(next(iter(_CALLBACK_CONTEXT)))
     return "o:" + token
+
+def callback_context(value: str) -> dict[str, Any]:
+    raw = str(value or "")
+    if raw.startswith("o:"):
+        return dict(_CALLBACK_CONTEXT.get(raw[2:], {}))
+    return {}
 
 def callback_action(value: str) -> str:
     raw = str(value or "")
@@ -83,6 +100,10 @@ def callback_action(value: str) -> str:
         return str(_CALLBACK_CONTEXT.get(raw[2:], {}).get("action", "unknown"))
     parts = raw.split(":")
     return parts[1] if len(parts) > 1 else "unknown"
+
+def callback_token_expired(value: str) -> bool:
+    raw = str(value or "")
+    return raw.startswith("o:") and raw[2:] not in _CALLBACK_CONTEXT
 
 def _button(label: str, data: str) -> dict:
     if len(data.encode("utf-8")) > 64:
@@ -96,7 +117,7 @@ def menu_keyboard() -> dict:
     rows.append([_button("⬅️ Back", callback_data("menu")), _button("🏠 Home", callback_data("menu")), _button("🔄 Refresh", callback_data("menu", 0, "refresh"))])
     return {"inline_keyboard": rows}
 
-def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> dict:
+def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str = "menu", context: dict[str, Any] | None = None) -> dict:
     rows = []
     choices = {
         "dashboard": ["today", "attention", "contractors", "workload", "revenue", "forecast"],
@@ -108,20 +129,32 @@ def navigation_keyboard(screen: str, page: int = 0, pages: int = 1, *, back: str
         "report": ["daily", "weekly", "contractors", "revenue", "credits", "sla", "failures", "ai_usage", "capacity"],
     }
     options = choices.get(screen, [])
+    context = dict(context or {})
+    argument = str(context.get("argument") or "")
+    filter_value = str(context.get("filter") or "")
+    current_sub = str(context.get("sub") or "")
     for i in range(0, len(options), 3):
-        rows.append([_button(item.replace("_", " ").title(), callback_data(screen, action="sub", sub=item)) for item in options[i:i + 3]])
+        rows.append([_button(item.replace("_", " ").title(), callback_data(
+            screen, action="sub", sub=item, argument=argument, filter_value=filter_value
+        )) for item in options[i:i + 3]])
     if pages > 1:
         pager = []
         if page > 0:
-            pager.append(_button("◀️ Prev", callback_data(screen, page - 1, "page")))
+            pager.append(_button("◀️ Prev", callback_data(
+                screen, page - 1, "page", current_sub, argument=argument, filter_value=filter_value
+            )))
         if page + 1 < pages:
-            pager.append(_button("Next ▶️", callback_data(screen, page + 1, "page")))
+            pager.append(_button("Next ▶️", callback_data(
+                screen, page + 1, "page", current_sub, argument=argument, filter_value=filter_value
+            )))
         if pager:
             rows.append(pager)
     rows.append([
         _button("⬅️ Back", callback_data(back)),
         _button("🏠 Home", callback_data("menu")),
-        _button("🔄 Refresh", callback_data(screen, page, "refresh")),
+        _button("🔄 Refresh", callback_data(
+            screen, page, "refresh", current_sub, argument=argument, filter_value=filter_value
+        )),
     ])
     return {"inline_keyboard": rows}
 
@@ -132,12 +165,12 @@ def _fmt(value: Any) -> str:
         return "[structured data omitted]"
     return html.escape(scrub_text(str(value))[:160])
 
-def _screen(title: str, lines: list[str], screen: str, page: int = 0, pages: int = 1, *, back: str = "menu") -> tuple[str, dict]:
+def _screen(title: str, lines: list[str], screen: str, page: int = 0, pages: int = 1, *, back: str = "menu", context: dict[str, Any] | None = None) -> tuple[str, dict]:
     body = [f"🏠 <b>{scrub_text(title)[:100]}</b>", *lines, "", f"<i>Checked: {utc_stamp()}</i>"]
     text = "\n".join(body)
     if len(text) > MAX_TELEGRAM_TEXT:
         text = text[:MAX_TELEGRAM_TEXT - 24] + "\n[Output shortened]"
-    return text, navigation_keyboard(screen, page, pages, back=back)
+    return text, navigation_keyboard(screen, page, pages, back=back, context=context)
 
 async def fetch_rows(client, table: str, select: str, params: dict | None = None) -> list[dict]:
     """Read-only, capped PostgREST query. Callers pass only inspected table/column names."""
@@ -198,30 +231,50 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
             params["job_id"] = f"eq.{argument}"
         else:
             params["external_job_key"] = f"eq.{argument}"
-    try:
-        # Normalized survey rows provide door/page/QA metrics when available.
-        rows = await fetch_rows(client, "survey_jobs", JOB_SELECT, params)
-    except Exception:
-        rows = []
-    if rows or sub == "overruns":
-        return rows
 
-    # The live FastAPI pipeline also writes compliance_jobs. Its separate,
-    # narrower projection avoids assuming survey-only columns exist there.
-    legacy_params = {"order": "updated_at.desc"}
+    survey_error = None
+    try:
+        survey_rows = await fetch_rows(client, "survey_jobs", JOB_SELECT, params)
+    except Exception as exc:
+        survey_error = exc
+        survey_rows = []
+
+    legacy_params: dict[str, str] = {"order": "updated_at.asc"}
     for key in ("status", "created_at"):
         if key in params:
             legacy_params[key] = params[key]
     if "and" in params:
         legacy_params["and"] = params["and"]
     if sub == "stuck":
-        legacy_params["updated_at"] = f"lt.{(now - timedelta(minutes=15)).isoformat()}"
+        stale_before = (now - timedelta(minutes=15)).isoformat()
+        draft_before = (now - timedelta(minutes=4)).isoformat()
+        legacy_params.pop("status", None)
+        legacy_params["or"] = (
+            f"(and(status.eq.processing,updated_at.lt.{stale_before}),"
+            f"and(status.eq.completed,draft_created_at.is.null,updated_at.lt.{draft_before}))"
+        )
     if sub == "job" and argument:
         legacy_params["job_id"] = f"eq.{argument}"
     try:
-        return await fetch_rows(client, "compliance_jobs", LEGACY_JOB_SELECT, legacy_params)
-    except Exception:
-        return []
+        legacy_rows = await fetch_rows(client, "compliance_jobs", LEGACY_JOB_SELECT, legacy_params)
+    except Exception as legacy_error:
+        if survey_error is not None:
+            raise RuntimeError("Both survey_jobs and compliance_jobs reads failed") from legacy_error
+        if sub == "stuck" and survey_rows:
+            raise RuntimeError("Completed-job overdue-draft check could not be verified") from legacy_error
+        if survey_rows:
+            return survey_rows
+        raise RuntimeError("compliance_jobs read failed") from legacy_error
+
+    if sub == "overruns":
+        if survey_error is not None:
+            raise RuntimeError("Overrun jobs could not be read") from survey_error
+        return survey_rows
+    if sub == "stuck":
+        combined = {str(row.get("job_id")): row for row in survey_rows if row.get("job_id")}
+        combined.update({str(row.get("job_id")): row for row in legacy_rows if row.get("job_id")})
+        return list(combined.values())
+    return survey_rows if survey_rows else legacy_rows
 
 async def _query_customers(client, sub: str, customer_id: str = "") -> list[dict]:
     params: dict[str, str] = {"order": "updated_at.desc"}
@@ -277,15 +330,15 @@ async def next_best_actions(client) -> list[str]:
     actions.sort(key=lambda item: (item[0], item[1]))
     return [f"{i}. {line}" for i, (_rank, _stamp, line) in enumerate(actions[:5], 1)] or ["No priority items found in the inspected records."]
 
-async def resolve_screen(client, screen: str, sub: str = "", argument: str = "", page: int = 0) -> tuple[str, dict]:
+async def resolverender(client, screen: str, sub: str = "", argument: str = "", page: int = 0, filter_value: str = "") -> tuple[str, dict]:
     """Resolve an owner screen using only fixed, schema-backed projections."""
-    global LAST_JOB_ID
     screen = (screen or "menu").lower()
     sub = (sub or "").lower()
-    LAST_SCREEN_SUB[screen] = sub
-    if screen == "job" and argument:
-        LAST_JOB_ID = argument
     page = max(0, int(page))
+    context = {"sub": sub, "argument": argument, "filter": filter_value}
+    def render(*args, **kwargs):
+        kwargs.setdefault("context", context)
+        return _screen(*args, **kwargs)
     if screen == "menu":
         text, _ = _screen("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu")
         return text, menu_keyboard()
@@ -485,32 +538,38 @@ async def resolve_search(client, query: str) -> tuple[str, dict]:
     low = q.lower()
     if not q:
         return await resolve_screen(client, "find")
+    if re.fullmatch(r"fd_[A-Za-z0-9_-]{6,64}", q):
+        return await resolve_screen(client, "job", argument=q)
+    uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"
+    if re.fullmatch(uuid_pattern, q):
+        job_rows = await _query_jobs(client, "job", q)
+        if job_rows:
+            return await resolve_screen(client, "job", argument=q)
+        incidents = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"id": f"eq.{q}", "limit": "1"})
+        if incidents:
+            row = incidents[0]
+            return _screen("Incident", [
+                f"Severity: {_fmt(row.get('severity'))}", f"Layer: {_fmt(row.get('layer'))}",
+                f"Status: {_fmt(row.get('status'))}", f"Occurred: {_fmt(row.get('occurred_at'))}"
+            ], "health")
+        customers = await _query_customers(client, "all", q)
+        if customers:
+            return await resolve_screen(client, "customers", sub="all", argument=q)
+        return _screen("Search", ["No record matched that exact UUID. No suffix or capped-sample inference was used."], "find")
     if "stuck" in low:
         return await resolve_screen(client, "queue", "stuck")
     if low in {"failed jobs", "failed"}:
         return await resolve_screen(client, "queue", "failed")
     if low in {"waiting jobs", "pending jobs"}:
         return await resolve_screen(client, "queue", "waiting")
-    if re.fullmatch(r"[0-9a-fA-F-]{36}", q) or re.fullmatch(r"fd_[A-Za-z0-9_-]{6,64}", q):
-        result = await resolve_screen(client, "job", argument=q)
-        if "No matching job" not in result[0]:
-            return result
-        if re.fullmatch(r"[0-9a-fA-F-]{36}", q):
-            rows = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"id": f"eq.{q}", "limit": "1"})
-            if rows:
-                row = rows[0]
-                return _screen("Incident", [f"Severity: {_fmt(row.get('severity'))}", f"Layer: {_fmt(row.get('layer'))}", f"Status: {_fmt(row.get('status'))}", f"Occurred: {_fmt(row.get('occurred_at'))}"], "health")
     suffix = q.lstrip("…").lstrip(".")
     if re.fullmatch(r"[0-9a-fA-F]{6,12}", suffix):
-        customers = await _query_customers(client, "all")
-        matches = [r for r in customers if str(r.get("customer_id", "")).lower().endswith(suffix.lower())]
-        if len(matches) == 1:
-            cid = str(matches[0].get("customer_id"))
-            # Re-read the selected tenant by exact UUID equality before rendering details.
-            return await resolve_screen(client, "customers", sub="all", argument=cid)
-        if len(matches) > 1:
-            return _screen("Search", ["Masked customer ID is ambiguous in the capped customer sample. Supply the full customer_id to avoid cross-tenant ambiguity."], "find")
-    return _screen("Search", ["No verified match. Search supports exact job keys and known operational keywords; no broad PII search is performed."], "find")
+        return _screen("Search", [
+            "A masked customer-ID suffix is not an exact identity. Send the full customer UUID; no contractor has been opened."
+        ], "find")
+    return _screen("Search", [
+        "No verified match. Search supports exact job keys, full customer UUIDs, incident UUIDs and known operational keywords; no broad PII search is performed."
+    ], "find")
 
 def advisor_answer(question: str, facts: dict) -> str:
     """Deterministic verified-data response; no LLM and no generated SQL."""
@@ -542,22 +601,24 @@ async def answer_ops_question(client, question: str) -> tuple[str, dict]:
     return _screen("Ask Ops AI · Verified Data", advisor_answer(question, facts).splitlines(), "ask")
 
 async def callback_screen(client, callback: str) -> tuple[str, dict]:
-    """Resolve process-local opaque tokens; accept older v7 tokens during rollout."""
+    """Resolve navigation from the exact opaque token context, never global last-view state."""
     raw = str(callback or "")
     if raw.startswith("o:"):
-        context = _CALLBACK_CONTEXT.get(raw[2:])
+        context = callback_context(raw)
         if not context:
-            return await resolve_screen(client, "menu")
-        action, screen = context.get("action", "screen"), context.get("screen", "menu")
-        page = int(context.get("page", 0))
-        if action == "sub":
-            return await resolve_screen(client, screen, sub=context.get("sub", ""), argument=LAST_JOB_ID if screen == "job" else "")
-        return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=page)
-    parts = raw.split(":")
-    if len(parts) == 4 and parts[0] == "v7":
-        action, screen, page = parts[1], parts[2], parts[3]
-        if action == "sub":
-            return await resolve_screen(client, screen, sub=page, argument=LAST_JOB_ID if screen == "job" else "")
-        if action in {"page", "refresh", "screen"}:
-            return await resolve_screen(client, screen, sub=LAST_SCREEN_SUB.get(screen, ""), argument=LAST_JOB_ID if screen == "job" else "", page=int(page) if page.isdigit() else 0)
-    return await resolve_screen(client, "menu")
+            return (
+                "⌛ This button expired after a server restart — tap Home or Refresh.",
+                menu_keyboard(),
+            )
+        screen = str(context.get("screen", "menu"))
+        sub = str(context.get("sub", ""))
+        argument = str(context.get("argument", ""))
+        filter_value = str(context.get("filter", ""))
+        page = max(0, int(context.get("page", 0)))
+        return await resolve_screen(
+            client, screen, sub=sub, argument=argument, page=page, filter_value=filter_value
+        )
+    return (
+        "⌛ This button is from an older menu — tap Home or Refresh.",
+        menu_keyboard(),
+    )
