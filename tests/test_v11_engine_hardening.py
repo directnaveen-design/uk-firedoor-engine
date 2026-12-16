@@ -99,3 +99,57 @@ def test_sweep_db_error_is_explicit_503(monkeypatch):
     with TestClient(app) as client:
         response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"S"*40})
     assert response.status_code==503
+
+
+def test_sweep_skips_already_delivered_without_draft_creation(monkeypatch):
+    from app.engine import api
+    from main import app
+    calls=[]
+    async def fake_get(path, params):
+        calls.append(path)
+        if path=="compliance_jobs":
+            return [{"job_id":"fd_stale123","customer_id":"tenant-a","status":"processing","delivery_status":"pending"}]
+        if path=="delivered_jobs":
+            return [{"job_id":"fd_stale123","draft_id":"draft-existing"}]
+        raise AssertionError("Chunks must not be inspected for an already-delivered job")
+    monkeypatch.setattr(api,"_supabase_get",fake_get)
+    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    with TestClient(app) as client:
+        response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"S"*40})
+    assert response.status_code==200
+    assert response.json()["jobs"]==[{"job_id":"fd_stale123","action":"skip_already_delivered"}]
+    assert calls==["compliance_jobs","delivered_jobs"]
+
+
+def test_diag_outputs_only_safe_scrubbed_runtime_state(monkeypatch):
+    from app.engine import api
+    from main import app
+    async def fake_get(*args,**kwargs):
+        return []
+    monkeypatch.setattr(api,"_supabase_get",fake_get)
+    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("SUPABASE_URL","https://secret.example.test")
+    monkeypatch.setenv("SUPABASE_SECRET_KEY","sb_secret_supersecretvalue")
+    with TestClient(app) as client:
+        response=client.get("/api/v1/diag",headers={"X-Webhook-Secret":"S"*40})
+        llm=client.get("/api/v1/diag/llm",headers={"X-Webhook-Secret":"S"*40})
+    assert response.status_code==200 and llm.status_code==200
+    rendered=response.text+llm.text
+    assert "sb_secret_supersecretvalue" not in rendered
+    assert "secret.example.test" not in rendered
+    assert "deepseek_enabled" in rendered and "sentry_scrubber_active" in rendered
+
+
+def test_timestamp_hmac_route_authentication(monkeypatch):
+    from app.engine.replay_guard import sign_request
+    from main import app
+    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
+    payload=b'{}'
+    timestamp=str(int(time.time()))
+    signature=sign_request(payload,timestamp,"S"*40)
+    with TestClient(app) as client:
+        response=client.get("/api/v1/diag/llm",content=payload,headers={
+            "X-Request-Timestamp":timestamp,"X-Request-Signature":signature,
+        })
+    assert response.status_code==200
