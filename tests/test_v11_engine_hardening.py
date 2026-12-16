@@ -145,11 +145,11 @@ def test_timestamp_hmac_route_authentication(monkeypatch):
     from main import app
     monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
-    payload=b'{}'
+    payload=b""
     timestamp=str(int(time.time()))
     signature=sign_request(payload,timestamp,"S"*40)
     with TestClient(app) as client:
-        response=client.get("/api/v1/diag/llm",content=payload,headers={
+        response=client.request("GET","/api/v1/diag/llm",content=payload,headers={
             "X-Request-Timestamp":timestamp,"X-Request-Signature":signature,
         })
     assert response.status_code==200
