@@ -985,9 +985,9 @@ def test_telegram_webhook_rejects_bad_secret_and_foreign_chat(monkeypatch):
     monkeypatch.setattr(main, "TELEGRAM_WEBHOOK_SECRET", "T" * 40)
     monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "123456")
     with TestClient(main.app) as client:
-        bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
+        bad_secret = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":123456},"from":{"id":123456},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"bad"})
         assert bad_secret.status_code == 401
-        foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
+        foreign = client.post("/api/v1/telegram-webhook", json={"message":{"chat":{"id":999999},"from":{"id":999999},"text":"/health"}}, headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40})
         assert foreign.status_code == 200 and foreign.json()["ok"] is True
 
 
@@ -1015,7 +1015,7 @@ def test_telegram_commands_health_drift_and_stuck(monkeypatch):
         for command in ("/health", "/drift", "/stuck"):
             response = client.post(
                 "/api/v1/telegram-webhook",
-                json={"message":{"chat":{"id":123456},"text":command}},
+                json={"message":{"chat":{"id":123456},"from":{"id":123456},"text":command}},
                 headers={"X-Telegram-Bot-Api-Secret-Token":"T"*40},
             )
             assert response.status_code == 200
@@ -1084,7 +1084,7 @@ def test_telegram_duplicate_update_id_is_ignored_without_reprocessing(monkeypatc
 
     payload = {
         "update_id": 987654321,
-        "message": {"chat": {"id": 87654321}, "text": "/health"},
+        "message": {"chat": {"id": 87654321}, "from": {"id": 87654321}, "text": "/health"},
     }
     headers = {"X-Telegram-Bot-Api-Secret-Token": "T" * 40}
     with TestClient(main.app) as client:
@@ -1154,6 +1154,7 @@ def _assert_phase1_unknown_callback_is_read_only(
         "update_id": update_id,
         "callback_query": {
             "id": f"callback-{update_id}",
+            "from": {"id": 87654321},
             "data": callback_data,
             "message": {"chat": {"id": 87654321}},
         },
