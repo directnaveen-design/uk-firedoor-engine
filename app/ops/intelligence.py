@@ -192,8 +192,8 @@ def _supabase_url(client) -> str:
 def _supabase_headers(client) -> dict:
     return dict(getattr(client, "ops_supabase_headers", {}))
 
-def _pending(label: str, screen: str, page: int = 0) -> tuple[str, dict]:
-    return _screen(label, [UNAVAILABLE], screen, page)
+def _pending(label: str, screen: str, page: int = 0, *, context: dict[str, Any] | None = None) -> tuple[str, dict]:
+    return _screen(label, [UNAVAILABLE], screen, page, context=context)
 
 def _job_line(row: dict) -> str:
     key = row.get("external_job_key") or row.get("job_id")
@@ -330,7 +330,7 @@ async def next_best_actions(client) -> list[str]:
     actions.sort(key=lambda item: (item[0], item[1]))
     return [f"{i}. {line}" for i, (_rank, _stamp, line) in enumerate(actions[:5], 1)] or ["No priority items found in the inspected records."]
 
-async def resolverender(client, screen: str, sub: str = "", argument: str = "", page: int = 0, filter_value: str = "") -> tuple[str, dict]:
+async def resolve_screen(client, screen: str, sub: str = "", argument: str = "", page: int = 0, filter_value: str = "") -> tuple[str, dict]:
     """Resolve an owner screen using only fixed, schema-backed projections."""
     screen = (screen or "menu").lower()
     sub = (sub or "").lower()
@@ -340,43 +340,43 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
         kwargs.setdefault("context", context)
         return _screen(*args, **kwargs)
     if screen == "menu":
-        text, _ = _screen("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu")
+        text, _ = render("Owner Control Centre", ["Choose an area. All controls are read-only in Phase 1–2."], "menu")
         return text, menu_keyboard()
     if screen == "find":
-        return _screen("Find a Job", ["Send a job ID, incident ID, masked customer ID, or a keyword such as <code>stuck jobs</code> as a normal message."], "find")
+        return render("Find a Job", ["Send a job ID, incident ID, masked customer ID, or a keyword such as <code>stuck jobs</code> as a normal message."], "find")
     if screen == "settings":
-        return _screen("Settings", ["Safety level: L0 Read + L1 Refresh/Acknowledge only", "L2/L3 writes: disabled and deferred to PR #9", "Credit ledger edits / quote sending: prohibited"], "settings")
+        return render("Settings", ["Safety level: L0 Read + L1 Refresh/Acknowledge only", "L2/L3 writes: disabled and deferred to PR #9", "Credit ledger edits / quote sending: prohibited"], "settings")
     if screen == "ask":
-        return _screen("Ask Ops AI", ["Ask a question using <code>/ask your question</code>. Answers use approved read-only records only."], "ask")
+        return render("Ask Ops AI", ["Ask a question using <code>/ask your question</code>. Answers use approved read-only records only."], "ask")
     if screen in {"queue", "attention", "dashboard", "job"}:
         if screen == "job":
             if sub == "chunks":
-                return _pending("Job · Chunks", "job")
+                return _pending("Job · Chunks", "job", context=context)
             rows = await _query_jobs(client, "job", argument)
             if not rows:
-                return _screen("Job", ["No matching job was found in the inspected job keys."], "job")
+                return render("Job", ["No matching job was found in the inspected job keys."], "job")
             row = rows[0]
             actual_id = str(row.get("job_id") or "")
             if sub in {"chunks", "trace"}:
                 history = await fetch_rows(client, "job_events", "from_status,to_status,from_delivery_status,to_delivery_status,attempt_count,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
                 lines = [f"• {_fmt(e.get('from_status'))} → {_fmt(e.get('to_status'))} · {_fmt(e.get('created_at'))}" for e in history[:PAGE_SIZE]]
-                return _screen("Job · Trace", lines or ["No job event history recorded."], "job")
+                return render("Job · Trace", lines or ["No job event history recorded."], "job")
             if sub == "history":
                 history = await fetch_rows(client, "job_events", "from_status,to_status,from_delivery_status,to_delivery_status,attempt_count,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
                 lines = [f"• {_fmt(e.get('from_status'))} → {_fmt(e.get('to_status'))} · attempts {_fmt(e.get('attempt_count'))} · {_fmt(e.get('created_at'))}" for e in history[:PAGE_SIZE]]
-                return _screen("Job · History", lines or ["No job event history recorded."], "job")
+                return render("Job · History", lines or ["No job event history recorded."], "job")
             if sub == "qa":
                 qa = await fetch_rows(client, "qa_exceptions", "external_exception_id,door_id,exception_type,resolution_status", {"job_id": f"eq.{actual_id}", "limit": "20"})
                 lines = [f"• {_fmt(e.get('exception_type'))} · {_fmt(e.get('resolution_status'))}" for e in qa[:PAGE_SIZE]]
-                return _screen("Job · QA", lines or ["No QA exception rows found."], "job")
+                return render("Job · QA", lines or ["No QA exception rows found."], "job")
             if sub == "credits":
                 ledger = await fetch_rows(client, "credit_ledger", "entry_type,ledger_state,credits_delta,balance_after,created_at", {"job_id": f"eq.{actual_id}", "order": "created_at.desc"})
                 lines = [f"• {_fmt(e.get('entry_type'))}/{_fmt(e.get('ledger_state'))} · delta {_fmt(e.get('credits_delta'))} · {_fmt(e.get('created_at'))}" for e in ledger[:PAGE_SIZE]]
-                return _screen("Job · Credits", lines or ["No job-linked credit ledger entries."], "job")
+                return render("Job · Credits", lines or ["No job-linked credit ledger entries."], "job")
             if sub == "delivery":
-                return _screen("Job · Delivery", [f"Mode: {_fmt(row.get('delivery_mode'))}", f"Delivered at: {_fmt(row.get('delivered_at'))}", "Storage object paths are intentionally withheld."], "job")
+                return render("Job · Delivery", [f"Mode: {_fmt(row.get('delivery_mode'))}", f"Delivered at: {_fmt(row.get('delivered_at'))}", "Storage object paths are intentionally withheld."], "job")
             if sub == "diagnose":
-                return _screen("Job · Diagnose", [f"State: {_fmt(row.get('status'))}", f"Attempts: {_fmt(row.get('attempt_count'))}", "Detailed error text is withheld to prevent accidental PII disclosure.", "Recommended: inspect secured server logs and the QA evidence pack."], "job")
+                return render("Job · Diagnose", [f"State: {_fmt(row.get('status'))}", f"Attempts: {_fmt(row.get('attempt_count'))}", "Detailed error text is withheld to prevent accidental PII disclosure.", "Recommended: inspect secured server logs and the QA evidence pack."], "job")
             lines = [
                 f"Job: <code>{_fmt(row.get('external_job_key') or row.get('job_id'))}</code>",
                 f"State: {_fmt(row.get('status'))} · Attempts: {_fmt(row.get('attempt_count'))}",
@@ -387,7 +387,7 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
                 f"SLA deadline: {_fmt(row.get('sla_deadline_uk'))}",
                 "Raw errors, email addresses, postcode and PDF content are not displayed.",
             ]
-            return _screen("Job Detail", lines, "job")
+            return render("Job Detail", lines, "job")
         if screen == "queue":
             if sub == "deadletter":
                 return _pending(f"Queue · {sub}", "queue", page)
@@ -407,21 +407,21 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
             pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
             selected = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
             page_lines = lines[page*PAGE_SIZE:(page+1)*PAGE_SIZE] if sub in {"quota", "overruns"} else [_job_line(r) for r in selected]
-            return _screen(f"Job Queue · {sub or 'active'}", page_lines, "queue", page, pages)
+            return render(f"Job Queue · {sub or 'active'}", page_lines, "queue", page, pages)
         if screen == "attention":
             lines = await next_best_actions(client)
-            return _screen("Needs Attention · Next Best Actions", lines[:5], "attention")
+            return render("Needs Attention · Next Best Actions", lines[:5], "attention")
         if screen == "dashboard":
             priorities = await next_best_actions(client)
             if sub == "contractors":
                 rows = await _query_customers(client, "all")
-                return _screen("Dashboard · Contractors", [f"Contractor records returned: {len(rows)} (capped sample).", "Next Best Action:", *priorities], "dashboard")
+                return render("Dashboard · Contractors", [f"Contractor records returned: {len(rows)} (capped sample).", "Next Best Action:", *priorities], "dashboard")
             if sub == "revenue":
                 rows = await _query_credits(client, "payments")
                 lines = [f"• {_fmt(r.get('invoice_number') or r.get('invoice_id'))} · {_fmt(r.get('status'))} · amount £{_fmt(r.get('amount_net_gbp'))}" for r in rows[:PAGE_SIZE]]
-                return _screen("Dashboard · Revenue (recent invoice sample)", [*lines, "Next Best Action:", *priorities], "dashboard")
+                return render("Dashboard · Revenue (recent invoice sample)", [*lines, "Next Best Action:", *priorities], "dashboard")
             if sub == "forecast":
-                return _screen("Dashboard · Forecast", [UNAVAILABLE, "Next Best Action:", *priorities], "dashboard")
+                return render("Dashboard · Forecast", [UNAVAILABLE, "Next Best Action:", *priorities], "dashboard")
             if sub == "workload":
                 rows = await _query_jobs(client, "active")
                 counts: dict[str, int] = {}
@@ -431,11 +431,11 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
                 workload_lines = [f"• {k}: {v}" for k, v in sorted(counts.items())]
                 if not workload_lines:
                     workload_lines = ["No job rows returned."]
-                return _screen("Dashboard · Workload", [*workload_lines, "Next Best Action:", *priorities], "dashboard")
+                return render("Dashboard · Workload", [*workload_lines, "Next Best Action:", *priorities], "dashboard")
             if sub == "attention":
-                return _screen("Dashboard · Attention", ["Next Best Action:", *priorities], "dashboard")
+                return render("Dashboard · Attention", ["Next Best Action:", *priorities], "dashboard")
             rows = await _query_jobs(client, "today")
-            return _screen("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column.", "Next Best Action:", *priorities], "dashboard")
+            return render("Dashboard · Today", [f"Jobs created today (UTC, capped sample): {len(rows)}", "Query is filtered by the live created_at column.", "Next Best Action:", *priorities], "dashboard")
     if screen == "customers":
         if sub in {"at_risk", "repeat_issues"}:
             alerts = await fetch_rows(client, "exceptions_and_alerts", "alert_id,customer_id,severity,source_type,resolution_status,created_at", {"resolution_status": "eq.open", "order": "created_at.desc"})
@@ -449,25 +449,25 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
             for cid in ids:
                 rows.extend(await _query_customers(client, "all", cid))
             lines = [f"{_customer_line(row)} · open issues {counts.get(str(row.get('customer_id')), 0)}" for row in rows]
-            return _screen(f"Contractors · {sub}", lines or ["No verified open-exception records in the capped query."], "customers")
+            return render(f"Contractors · {sub}", lines or ["No verified open-exception records in the capped query."], "customers")
         rows = await _query_customers(client, sub or "all", argument if argument else "")
         if argument:
             rows = [r for r in rows if str(r.get("customer_id", "")) == argument]
             if not rows:
-                return _screen("Contractor Detail", ["No contractor matched that exact customer_id."], "customers")
+                return render("Contractor Detail", ["No contractor matched that exact customer_id."], "customers")
             cid = str(rows[0].get("customer_id") or "")
             jobs = await fetch_rows(client, "survey_jobs", JOB_SELECT, {"customer_id": f"eq.{cid}", "order": "updated_at.desc"})
             lots = await fetch_rows(client, "credit_lots", CREDIT_LOT_SELECT, {"customer_id": f"eq.{cid}", "order": "effective_expiry_at.asc"})
             lines = [_customer_line(rows[0]), f"Recent jobs for this contractor: {len(jobs)} (capped sample)", f"Credit lots for this contractor: {len(lots)} (capped sample)"]
             lines.extend(_job_line(job) for job in jobs[:2])
-            return _screen("Contractor Detail", lines, "customers")
+            return render("Contractor Detail", lines, "customers")
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         lines = [_customer_line(r) for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
-        return _screen(f"Contractors · {sub or 'all'}", lines or ["No matching contractor records."], "customers", page, pages)
+        return render(f"Contractors · {sub or 'all'}", lines or ["No matching contractor records."], "customers", page, pages)
     if screen == "credits":
         if sub == "drift":
             rows = await fetch_rows(client, "v_wallet_reconciliation", "wallet_conservation_drift", {"limit": "1"})
-            return _screen("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else "No reconciliation row returned."], "credits")
+            return render("Credits · Drift", [f"Wallet conservation drift: {_fmt(rows[0].get('wallet_conservation_drift'))}" if rows else "No reconciliation row returned."], "credits")
         rows = await _query_credits(client, sub or "summary")
         if sub == "overruns":
             rows = await _query_jobs(client, "overruns")
@@ -487,7 +487,7 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
                 rows = [r for r in rows if r.get("effective_expiry_at")]
             lines = [f"• lot {_fmt(r.get('plan_code'))} · remaining {_fmt(r.get('remaining_doors'))} · reserved {_fmt(r.get('reserved_doors'))} · used {_fmt(r.get('used_doors'))} · expiry {_fmt(r.get('effective_expiry_at'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
-        return _screen(f"Credits · {sub or 'summary'}", lines or ["No matching credit records."], "credits", page, pages)
+        return render(f"Credits · {sub or 'summary'}", lines or ["No matching credit records."], "credits", page, pages)
     if screen == "health":
         if sub in {"workers", "webhooks"}:
             return _pending(f"System Health · {sub}", "health")
@@ -511,7 +511,7 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
         else:
             probe = await fetch_rows(client, "compliance_jobs", "job_id", {"limit": "1"})
             lines = ["FastAPI process: responding (this webhook)", "Supabase query: reachable (read-only probe)" if isinstance(probe, list) else UNAVAILABLE, "Render worker health: " + UNAVAILABLE]
-        return _screen(f"System Health · {sub or 'all'}", lines or ["No records returned."], "health")
+        return render(f"System Health · {sub or 'all'}", lines or ["No records returned."], "health")
     if screen == "report":
         if sub in {"ai_usage", "capacity"}:
             return _pending(f"Reports · {sub}", "report")
@@ -529,8 +529,8 @@ async def resolverender(client, screen: str, sub: str = "", argument: str = "", 
         else:
             rows = await _query_credits(client, "summary")
             lines = [f"• {_fmt(r.get('plan_code'))} · remaining {_fmt(r.get('remaining_doors'))}" for r in rows[:PAGE_SIZE]]
-        return _screen(f"Report · {sub}", lines or ["No records returned."], "report")
-    text, _ = _screen("Owner Control Centre", ["Unknown screen. Return Home."], "menu")
+        return render(f"Report · {sub}", lines or ["No records returned."], "report")
+    text, _ = render("Owner Control Centre", ["Unknown screen. Return Home."], "menu")
     return text, menu_keyboard()
 
 async def resolve_search(client, query: str) -> tuple[str, dict]:
