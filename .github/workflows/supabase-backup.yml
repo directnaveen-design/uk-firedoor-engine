@@ -32,9 +32,9 @@ jobs:
           from urllib.parse import urlsplit
 
           raw = os.environ.get("SUPABASE_DB_URL", "")
-          trimmed = raw.strip(" \\r\\n\\t")
+          trimmed = raw.strip(" \r\n\t")
           trimmed_edge_whitespace = trimmed != raw
-          whitespace = set(" \\r\\n\\t")
+          whitespace = set(" \r\n\t")
           has_internal_whitespace = any(ch in whitespace for ch in trimmed)
 
           # Attribute internal whitespace to a URL section without ever printing
@@ -80,7 +80,7 @@ jobs:
           print(f"port={port if port is not None else '(default/ missing)'}")
           print(f"at_count={trimmed.count('@')}")
           print(f"has_fragment={has_fragment}")
-          print(f"has_quotes={any(ch in trimmed for ch in ('\\'', '"'))}")
+          print(f"has_quotes={any(ch in trimmed for ch in (chr(39), chr(34)))}")
 
           if has_internal_whitespace:
               for section in sections_with_whitespace:
@@ -108,10 +108,10 @@ jobs:
               sys.exit(1)
 
           # Mask the normalized value and export it only for subsequent steps.
-          print("::add-mask::" + trimmed.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A"))
+          print("::add-mask::" + trimmed.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
           delimiter = "SUPABASE_DB_URL_" + uuid.uuid4().hex
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"SUPABASE_DB_URL<<{delimiter}\\n{trimmed}\\n{delimiter}\\n")
+              env_file.write(f"SUPABASE_DB_URL<<{delimiter}\n{trimmed}\n{delimiter}\n")
           PY
 
       - name: Dump & Encrypt Supabase DB
@@ -166,9 +166,9 @@ jobs:
           pg_dump "$SUPABASE_DB_URL" --no-owner --no-acl --exclude-table-data='public.job_redaction_map' --exclude-table-data='public.job_chunks' --format=plain --file="$DUMP_FILE"
 
           # Passphrase is sent over stdin, not as a visible process argument.
-          printf '%s' "$BACKUP_GPG_PASSPHRASE" | gpg \\
-            --batch --yes --pinentry-mode loopback --passphrase-fd 0 \\
-            --symmetric --cipher-algo AES256 \\
+          printf '%s' "$BACKUP_GPG_PASSPHRASE" | gpg \
+            --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
             --output "$DUMP_FILE.gpg" "$DUMP_FILE"
 
       - name: Upload Encrypted Backup Artifact
