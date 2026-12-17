@@ -1,0 +1,24 @@
+{
+  "fixture_id": "golden-overrun-v1",
+  "reserved_doors": 10,
+  "surveyed_doors": 16,
+  "overrun_approval_ref": null,
+  "door_refs": [
+    "OV-001",
+    "OV-002",
+    "OV-003",
+    "OV-004",
+    "OV-005",
+    "OV-006",
+    "OV-007",
+    "OV-008",
+    "OV-009",
+    "OV-010",
+    "OV-011",
+    "OV-012",
+    "OV-013",
+    "OV-014",
+    "OV-015",
+    "OV-016"
+  ]
+}
