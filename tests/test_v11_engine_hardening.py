@@ -278,5 +278,5 @@ def test_phase3_delivered_jobs_contract_matches_migration():
     ):
         assert column in normalized
     assert "public.reclaim_stale_leases(p_limit integer default 50)" in normalized
-    assert "public.acquire_lease(p_job_id text, p_worker_id text, p_ttl_seconds integer default 120)" in normalized
-    assert "public.heartbeat_lease(p_job_id text, p_worker_id text, p_ttl_seconds integer default 120)" in normalized
+    assert "public.acquire_lease( p_job_id text, p_worker_id text, p_ttl_seconds integer default 120 )" in normalized
+    assert "public.heartbeat_lease( p_job_id text, p_worker_id text, p_ttl_seconds integer default 120 )" in normalized
