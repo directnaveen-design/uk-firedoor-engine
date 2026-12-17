@@ -31,6 +31,7 @@ from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import generate_excel_pack, generate_prework_pdf
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
+from app.engine.api import router as engine_hardening_router
 from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen, callback_data as ops_callback_data, callback_action as ops_callback_action, callback_context as ops_callback_context, callback_token_expired as ops_callback_token_expired)
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
@@ -157,6 +158,9 @@ app = FastAPI(
     redoc_url=None if IS_PRODUCTION else "/redoc",
     openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
+
+# Internal Phase 3 routes; each route enforces its own HMAC/owner authentication.
+app.include_router(engine_hardening_router)
 
 
 class ProcessJobRequest(BaseModel):
