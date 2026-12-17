@@ -19,9 +19,103 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client gnupg
 
-      - name: Dump & Encrypt Supabase DB
+      - name: Trim & validate Supabase DB URL
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import sys
+          import uuid
+          from urllib.parse import urlsplit
+
+          raw = os.environ.get("SUPABASE_DB_URL", "")
+          trimmed = raw.strip(" \r\n\t")
+          trimmed_edge_whitespace = trimmed != raw
+          whitespace = set(" \r\n\t")
+          has_internal_whitespace = any(ch in whitespace for ch in trimmed)
+
+          # Attribute internal whitespace to a URL section without ever printing
+          # the URL or any userinfo/credential material.
+          before_at, separator, after_at = trimmed.partition("@")
+          if separator:
+              authority, slash, remainder = after_at.partition("/")
+              path_section = ("/" + remainder) if slash else ""
+              if not path_section and "?" in authority:
+                  authority, query = authority.split("?", 1)
+                  path_section = "?" + query
+              sections = {
+                  "before_at": before_at,
+                  "after_at": authority,
+                  "path": path_section,
+              }
+          else:
+              sections = {"before_at": trimmed, "after_at": "", "path": ""}
+
+          sections_with_whitespace = [
+              name for name, value in sections.items()
+              if any(ch in whitespace for ch in value)
+          ]
+
+          try:
+              parsed = urlsplit(trimmed)
+              scheme = parsed.scheme.lower()
+              hostname = parsed.hostname or ""
+              port = parsed.port
+              has_fragment = "#" in trimmed
+          except ValueError:
+              scheme = ""
+              hostname = ""
+              port = None
+              has_fragment = "#" in trimmed
+
+          print(f"trimmed_edge_whitespace={trimmed_edge_whitespace}")
+          print(f"has_internal_whitespace={has_internal_whitespace}")
+          # Retain the existing zero-secret structural diagnostic fields.
+          print(f"is_empty={not bool(trimmed)}")
+          print(f"scheme={scheme or '(missing)'}")
+          print(f"hostname={hostname or '(missing)'}")
+          print(f"port={port if port is not None else '(default/ missing)'}")
+          print(f"at_count={trimmed.count('@')}")
+          print(f"has_fragment={has_fragment}")
+          print(f"has_quotes={any(ch in trimmed for ch in (chr(39), chr(34)))}")
+
+          if has_internal_whitespace:
+              for section in sections_with_whitespace:
+                  print(f"internal_whitespace_section={section}")
+
+          errors = []
+          if not trimmed:
+              errors.append("SUPABASE_DB_URL is empty")
+          if scheme not in ("postgres", "postgresql"):
+              errors.append("scheme must be postgres or postgresql")
+          if not hostname:
+              errors.append("hostname is missing or invalid")
+          if trimmed.count("@") != 1:
+              errors.append("connection URL must contain exactly one @ delimiter")
+          if has_fragment:
+              errors.append("URL fragment detected; encode # in the password as %23")
+          if has_internal_whitespace:
+              errors.append("connection URL contains internal ASCII whitespace")
+          if any(ch in trimmed for ch in ("'", '"')):
+              errors.append("connection URL contains quote characters")
+
+          if errors:
+              for error in errors:
+                  print(f"::error::{error}")
+              sys.exit(1)
+
+          # Mask the normalized value and export it only for subsequent steps.
+          print("::add-mask::" + trimmed.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          delimiter = "SUPABASE_DB_URL_" + uuid.uuid4().hex
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"SUPABASE_DB_URL<<{delimiter}\n{trimmed}\n{delimiter}\n")
+          PY
+
+      - name: Dump & Encrypt Supabase DB
+        env:
           BACKUP_GPG_PASSPHRASE: ${{ secrets.BACKUP_GPG_PASSPHRASE }}
         shell: bash
         run: |
@@ -34,7 +128,7 @@ jobs:
           trap 'rm -f "$DUMP_FILE"' EXIT
 
           # Read the server major version from Supabase before selecting pg_dump.
-          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtqc "SHOW server_version_num")
+          SERVER_VERSION_NUM=$(psql "$SUPABASE_DB_URL" -XAtq -v ON_ERROR_STOP=1 -c "SHOW server_version_num")
           if [[ ! "$SERVER_VERSION_NUM" =~ ^[0-9]+$ ]]; then
             echo "::error::Could not determine Supabase PostgreSQL server_version_num (received: '$SERVER_VERSION_NUM')."
             exit 1
