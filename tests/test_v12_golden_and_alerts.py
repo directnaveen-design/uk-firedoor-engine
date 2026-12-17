@@ -81,6 +81,8 @@ def test_day7_deletion_certificate_does_not_overclaim_backup_deletion():
     assert all(x in text for x in ("fd_golden_001","2026-12-16T12:30:00Z","raw-surveys PDF","PII redaction vault"))
     assert "does not certify deletion from logs, backups" in text
     assert "backups deleted" not in text.lower()
+    assert "\\n" not in text
+    assert "\n" in text
 
 def test_scoreboard_empty_samples_are_unavailable_not_zero_or_hundred():
     text=alerts.format_weekly_scoreboard({"operator_edit_rate":{"numerator":0,"denominator":0,"sample_size":0},
