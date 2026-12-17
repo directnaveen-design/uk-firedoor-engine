@@ -87,9 +87,9 @@ def build_day7_deletion_certificate(job_ref: str, deleted_at_utc: datetime | str
     backup = ("This certificate covers the listed active artifacts only. It does not certify "
         "deletion from logs, backups, replicas, or provider retention systems; those copies, "
         "if any, remain subject to their applicable retention and expiry controls.")
-    return _bounded("DAY-7 ACTIVE-ARTIFACT DELETION CONFIRMATION\\n"
-        f"Job Ref: {scrub_text(str(job_ref))}\\nDeletion timestamp (UTC): {timestamp}\\n"
-        "Deleted active artifacts: " + ", ".join(artifacts) + "\\nBackup/log scope: " + backup)
+    return _bounded("DAY-7 ACTIVE-ARTIFACT DELETION CONFIRMATION\n"
+        f"Job Ref: {scrub_text(str(job_ref))}\nDeletion timestamp (UTC): {timestamp}\n"
+        "Deleted active artifacts: " + ", ".join(artifacts) + "\nBackup/log scope: " + backup)
 def _metric(label: str, metric: dict[str, Any]) -> str:
     sample = int(metric.get("sample_size", 0) or 0)
     if sample <= 0:
