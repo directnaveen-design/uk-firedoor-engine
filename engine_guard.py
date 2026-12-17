@@ -363,3 +363,22 @@ def count_scanned_pages(pdf_bytes: bytes) -> int:
         return 0
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return sum(1 for page in reader.pages if len((page.extract_text() or "").strip()) < 30)
+
+
+# Explicit memory ceiling helpers for 512MB Render instances.
+import gc as _gc
+
+
+def bounded_page_batches(reader, batch_size: int = 10):
+    """Yield bounded page-index batches; callers release each batch before continuing."""
+    if batch_size < 1 or batch_size > 25:
+        raise ValueError("batch_size must be between 1 and 25")
+    total = len(reader.pages)
+    for start in range(0, total, batch_size):
+        yield range(start, min(total, start + batch_size))
+        _gc.collect()
+
+
+def collect_engine_memory() -> int:
+    """Run a deterministic collection checkpoint after large PDF buffers are released."""
+    return _gc.collect()
