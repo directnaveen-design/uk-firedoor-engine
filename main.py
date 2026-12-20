@@ -3107,6 +3107,30 @@ async def _ops_gemini_triage(client: httpx.AsyncClient, redacted_text: str) -> d
     return {k: _redact_ops_text(parsed.get(k, ""))[:1200] for k in ("cause", "owner_action", "client_holding_note")} | {"tier": 3}
 
 
+
+async def _ops_triage_unknown(client: httpx.AsyncClient | None, redacted_prompt: str) -> dict:
+    """Track 1 deterministic alert triage; Track 2 LLM triage is explicit opt-in only."""
+    if not PRODUCTION_AI_ENABLED:
+        return {
+            "cause": "Unclassified operational event; deterministic Track 1 triage is active.",
+            "owner_action": "Inspect the secured job record and application logs. Verify the existing delivery state before retrying.",
+            "client_holding_note": _OPS_HOLDING_NOTE,
+            "tier": 1,
+        }
+    try:
+        return await _ops_openrouter_triage(client, redacted_prompt)
+    except Exception:
+        try:
+            return await _ops_gemini_triage(client, redacted_prompt)
+        except Exception:
+            return {
+                "cause": _redact_ops_text(redacted_prompt) or "Unclassified pipeline failure.",
+                "owner_action": "Inspect the secured job record and application logs. Verify delivery state before retrying.",
+                "client_holding_note": _OPS_HOLDING_NOTE,
+                "tier": 3,
+            }
+
+
 async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dict):
     job_id = str(event.get("job_id") or "")[:64]
     event_code = str(event.get("event_code") or "OPS_ALERT")[:32]
@@ -3180,18 +3204,7 @@ async def emit_proactive_ops_alert(
                     f"Severity: {event['severity']}\\nJob: {event['job_id'] or 'unknown'}\\n"
                     f"Operational summary: {safe_summary}"
                 )
-                try:
-                    triage = await _ops_openrouter_triage(client, redacted_prompt)
-                except Exception:
-                    try:
-                        triage = await _ops_gemini_triage(client, redacted_prompt)
-                    except Exception:
-                        triage = {
-                            "cause": safe_summary or "Unclassified pipeline failure.",
-                            "owner_action": "Inspect the secured job record and application logs. Verify delivery state before retrying.",
-                            "client_holding_note": _OPS_HOLDING_NOTE,
-                            "tier": 3,
-                        }
+                triage = await _ops_triage_unknown(client, redacted_prompt)
             # Sanitize all generated text again immediately before Telegram egress.
             triage = {k: _redact_ops_text(v) for k, v in triage.items() if k != "tier"} | {"tier": triage.get("tier", 1)}
             await _send_ops_telegram(client, event, triage)

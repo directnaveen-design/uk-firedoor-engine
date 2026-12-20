@@ -1,6 +1,7 @@
 """Track 1 no-paid-API parser regressions based on TEST-001's table geometry."""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -209,3 +210,17 @@ def test_test001_client_deliverables_are_static_white_label_and_preserve_all_sta
     assert reader.metadata is not None
     assert reader.metadata.title == "Client Tender Pack — Stage 1 Desktop Estimating Aid"
     assert reader.metadata.author == "UK Fire Door Estimating Desk"
+
+
+def test_track1_unknown_ops_triage_is_deterministic_and_does_not_call_ai(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", False)
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("Track 1 attempted an external AI triage call")
+
+    monkeypatch.setattr(main, "_ops_openrouter_triage", forbidden)
+    monkeypatch.setattr(main, "_ops_gemini_triage", forbidden)
+
+    result = asyncio.run(main._ops_triage_unknown(None, "A redacted test event"))
+    assert result["tier"] == 1
+    assert "deterministic Track 1" in result["cause"]
