@@ -12,6 +12,11 @@ import generators
 import main
 
 
+@pytest.fixture(autouse=True)
+def _legacy_track2_mode_for_existing_regressions(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
+
+
 def _sample_info():
     return {
         "building_name": "Maida Vale Mansion Block B",
@@ -112,7 +117,7 @@ def test_safety_hold_reverse_traps_and_precedence():
         # Null part_code with custom_description MUST become UNMAPPED (never dropped)
         {"door_id": "D-08", "floor": "2", "rating": "FD60S", "status": "fail", "findings": "Broken X-ray glass", "required_works": "Replace glazing", "est_time_minutes": 90, "materials": [{"part_code": None, "qty": 1, "custom_description": "Lead-Lined Glazing 450x900mm"}]},
     ]
-    failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
     assert len(passed) == 0
     assert len(no_access) == 0
     assert {e["door_id"] for e in excluded} == {"D-01", "D-02"}
@@ -175,7 +180,7 @@ def test_end_to_end_pipeline_contract(tmp_path):
         {"door_id": "D-01", "floor": "G", "rating": "FD30S", "status": "pass", "findings": "OK", "required_works": "None"},
         {"door_id": "D-02", "floor": "G", "rating": "FD30S", "status": "fail", "findings": "Missing smoke strip", "required_works": "Fit 3 lengths 15x4mm FD30S smoke strip", "est_time_minutes": 45, "materials": [{"part_code": "INTUM_STRIP_15X4_SMOKE_2100", "qty": 3}]},
     ]
-    failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
     info = _sample_info()
     info["passed_count"] = len(passed)
     info["passed_ids"] = [d["door_id"] for d in passed]
@@ -233,7 +238,7 @@ def test_upper_bounds_overlap_and_empty_materials():
         # Empty materials on failed door mentioning replacement MUST trigger UNMAPPED quote block
         {"door_id": "D-70", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Missing strip", "required_works": "Adjust door and replace missing intumescent strip", "est_time_minutes": 45, "materials": [], "page": 2},
     ]
-    failed, _, _, _, warnings = main.process_extracted_doors(raw)
+    failed, _, _, _, _, warnings = main.process_extracted_doors(raw)
     d50 = next(d for d in failed if d["door_id"] == "D-50")
     assert d50["has_est_time"] is False and 30 <= d50["labour_mins"] <= 600
     assert d50["is_unmapped"] is True
@@ -448,16 +453,14 @@ def test_predraft_xray_and_telegram_html_split(tmp_path):
         assert message.count("<b>") == message.count("</b>")
 
 
-def test_callback_retry_recovers_on_second_attempt(monkeypatch):
+def test_callback_ambiguous_failure_is_not_retried_to_avoid_duplicate_drafts(monkeypatch):
     import asyncio
 
     calls = {"n": 0}
 
     def handler(request):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(503, text="Temporary unavailable")
-        return httpx.Response(200, json={"ok": True})
+        return httpx.Response(503, text="Temporary unavailable")
 
     async def run():
         transport = httpx.MockTransport(handler)
@@ -471,9 +474,9 @@ def test_callback_retry_recovers_on_second_attempt(monkeypatch):
             )
 
     ok, code, _preview = asyncio.run(run())
-    assert ok is True
-    assert code == 200
-    assert calls["n"] == 2
+    assert ok is False
+    assert code == 503
+    assert calls["n"] == 1
 
 
 def test_count_scanned_pages_handles_empty_and_scanned_pdfs():
@@ -715,18 +718,22 @@ def test_telegram_xray_redaction_removes_site_door_defect_text():
     assert all(x not in text for x in ("D-001","D-002","D-003","closer broken","Suspect ACM panel"))
 
 
-def test_callback_redirect_is_not_followed(monkeypatch):
+def test_callback_follows_apps_script_redirect_and_requires_json_ack(monkeypatch):
     import asyncio
     seen=[]
     def handler(request):
-        seen.append(request.url)
-        return httpx.Response(302,headers={"Location":"https://external.example/callback"},text="redirect")
+        seen.append((request.method, str(request.url)))
+        if request.method == "POST":
+            return httpx.Response(302, headers={"Location": "/redirected-ack"}, text="redirect")
+        return httpx.Response(200, json={"ok": True, "draft_id": "draft-test-001"})
     async def run():
-        monkeypatch.setattr(main,"N8N_CALLBACK_URL","https://callback.example/endpoint")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler),follow_redirects=True) as client:
-            return await main.post_callback_with_retry(client,{"job_id":"fd_redirect1"},attempts=1)
-    ok,status,_preview=asyncio.run(run())
-    assert ok is False and status==302 and len(seen)==1
+        monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://callback.example/endpoint")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await main.post_callback_with_retry(client, {"job_id": "fd_redirect1"}, attempts=3)
+    ok, status, _preview = asyncio.run(run())
+    assert ok is True and status == 200
+    assert len(seen) == 2
+    assert seen[0][0] == "POST" and seen[1][0] == "GET"
 
 
 def test_survey_standard_default_is_not_misrepresented():

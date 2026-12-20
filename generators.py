@@ -1,8 +1,9 @@
 
+import json
 import math
 import os
 import re
-import urllib.parse
+from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import openpyxl
 from openpyxl.formatting.rule import FormulaRule
@@ -13,20 +14,27 @@ from reportlab.lib import colors
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.platypus import Flowable
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
+from reportlab.graphics import renderPDF
+from reportlab.lib.utils import simpleSplit
 from catalog import CATALOG_VERSION, LAST_VERIFIED_DATE
 
-DEFAULT_TALLY_URL = "https://tally.so/r/BEdLx4"
+# External photo portals are intentionally disabled. Photo evidence must remain source-supplied.
+TALLY_BASE_URL = ""
+
+STAGE1_BOUNDARY_TEXT = (
+    "Stage 1 Desktop Estimating Aid only. Not a physical fire-door inspection, Fire Risk Assessment (FRA), "
+    "BM TRADA/FIRAS certification, or Building Safety Act 2022 compliance sign-off. All schedules, quantities, "
+    "and rates require review and written sign-off by the contractor's qualified QS before tender submission."
+)
 
 
-def _resolve_tally_url() -> str:
-    raw = (os.getenv("TALLY_FORM_URL") or DEFAULT_TALLY_URL).strip()
-    parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme == "https" and parsed.netloc.lower() in ("tally.so", "tally.app"):
-        return raw.split("?")[0]
-    return DEFAULT_TALLY_URL
-
-
-TALLY_BASE_URL = _resolve_tally_url()
+def _brand_operator_name() -> str:
+    raw = safe_plain_text(os.getenv("BRAND_OPERATOR_NAME"), "")
+    # Never use Gmail profile/display handles as white-label branding.
+    return raw or "UK Fire Door Estimating Desk"
 GBP_FMT = "\u00a3#,##0.00"
 UNMAPPED_LABEL = "Bespoke / Specialist Item — Manual Trade Quote Required"
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -42,8 +50,8 @@ def truncate_word_boundary(text: str, max_len: int) -> str:
 
 
 def build_tally_link(building: str, door_id: str, defect: str) -> str:
-    """Tally evidence URL without raw site, door or defect query parameters."""
-    return TALLY_BASE_URL
+    """External photo portal removed; return no hyperlink."""
+    return ""
 
 
 def safe_plain_text(val, default: str = "") -> str:
@@ -72,7 +80,7 @@ def clean_contractor_name(raw_name: str, client_company: str = "") -> str:
     return s
 
 
-def _safe_float(val, default: float = 0.0) -> float:
+def _safe_float(val, default: float | None = 0.0) -> float | None:
     try:
         f = float(val)
         return f if math.isfinite(f) else default
@@ -318,10 +326,11 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$7)),'1Click_Quote_Calculator'!$C$7<0,'1Click_Quote_Calculator'!$C$7>0.5,"
         "NOT(ISNUMBER('1Click_Quote_Calculator'!$C$13)),'1Click_Quote_Calculator'!$C$13<0,'1Click_Quote_Calculator'!$C$13>50000"
     )
+    vat_treatment_bad_expr = "'1Click_Quote_Calculator'!$C$17=\"\""
     qa_block_expr = (
-        f'OR({unpriced_expr}>0, UPPER(TRIM(\'1Click_Quote_Calculator\'!$C$18))<>"APPROVED", {rate_bad_expr})'
+        f'OR({unpriced_expr}>0, UPPER(TRIM(\'1Click_Quote_Calculator\'!$C$18))<>"APPROVED", {rate_bad_expr}, {vat_treatment_bad_expr})'
         if needs_review_flag else
-        f"OR({unpriced_expr}>0, {rate_bad_expr})"
+        f"OR({unpriced_expr}>0, {rate_bad_expr}, {vat_treatment_bad_expr})"
     )
 
     # =========================================================================
@@ -401,6 +410,9 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ws_dash[f"C{idx}"].alignment = Alignment(horizontal="center")
         ws_dash[f"C{idx}"].border = border
 
+    # Numeric source value for the first dashboard KPI; do not store a display string.
+    ws_dash["C9"] = int(total_leaves)
+    ws_dash["C9"].number_format = "0"
     ws_dash["B20"] = "Survey Marked PASS Door IDs (No Remedial Action Listed)"
     ws_dash["B20"].font = bold_font
     ws_dash["B20"].fill = p3_fill
@@ -431,6 +443,11 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["C22"].alignment = Alignment(horizontal="center", wrap_text=True)
     ws_dash.row_dimensions[22].height = 34
 
+    ws_dash.merge_cells("B26:C26")
+    ws_dash["B26"] = STAGE1_BOUNDARY_TEXT
+    ws_dash["B26"].font = Font(name="Calibri", size=9, italic=True, color="475569")
+    ws_dash["B26"].alignment = Alignment(wrap_text=True, vertical="top")
+    ws_dash.row_dimensions[26].height = 54
     ws_dash.column_dimensions["B"].width = 48
     ws_dash.column_dimensions["C"].width = 65
 
@@ -464,7 +481,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         defect_plain = safe_plain_text(d.get("defect"), "Unspecified defect")
         defect = safe_excel_text(defect_plain, "Unspecified defect")
         remedial_action = safe_excel_text(d.get("remedial_action"), "MANUAL REVIEW REQUIRED")
-        priority = safe_excel_text(d.get("priority"), "Medium (P2)")
+        priority = safe_excel_text(d.get("priority") or d.get("priority_text"), "Not stated")
 
         mats = get_door_materials(d)
         if len(mats) == 0:
@@ -479,13 +496,14 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
             unit_display = "Multi (see Breakdown)"
 
         labour_mins = max(0, _safe_int(d.get("labour_mins", 0), 0))
-        tally_url = build_tally_link(raw_site, door_id_plain, defect_plain)
-
-        # Exact-match SUMPRODUCT on unique Row Ref (M{r}) prevents duplicate Door ID collisions & wildcard bugs
-        qty_formula = (
-            f"=SUMPRODUCT((Material_Breakdown!$G$5:$G${mb_max_row}=M{r})*1,"
-            f" Material_Breakdown!$D$5:$D${mb_max_row})"
-        )
+        # Do not add quantities measured in different units. This column is numeric only
+        # where every item uses the same unit and every quantity is explicit.
+        material_units = {str(m.get("unit") or "").strip().casefold() for m in mats}
+        explicit_qty = [m.get("qty") for m in mats]
+        if len(material_units) <= 1 and all(isinstance(q, (int, float)) and not isinstance(q, bool) for q in explicit_qty):
+            qty_formula = sum(explicit_qty) if explicit_qty else 0
+        else:
+            qty_formula = ""
         parts_total_formula = (
             f"=SUMPRODUCT((Material_Breakdown!$G$5:$G${mb_max_row}=M{r})*1,"
             f" Material_Breakdown!$F$5:$F${mb_max_row})"
@@ -509,8 +527,8 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         for c_idx, val in enumerate(row_vals, start=1):
             cell = ws_carp.cell(r, c_idx, val)
             if c_idx == 12:
-                cell.hyperlink = tally_url
-                cell.font = link_font
+                cell.value = "Photo evidence not supplied"
+                cell.font = reg_font
             else:
                 cell.font = reg_font
             cell.border = border
@@ -657,10 +675,10 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ws_q[col].font = white_bold
         ws_q[col].border = border
 
-    hourly_rate = max(1.0, min(500.0, _safe_float(building_info.get("hourly_rate", 55.0), 55.0)))
-    material_markup = max(0.0, min(1.0, _safe_float(building_info.get("material_markup", 0.15), 0.15)))
-    vat_rate = max(0.0, min(0.50, _safe_float(building_info.get("vat_rate", 0.20), 0.20)))
-    site_fee = max(0.0, min(50000.0, _safe_float(building_info.get("site_fee", 0.0), 0.0)))
+    hourly_rate = _safe_float(building_info.get("hourly_rate"), None)
+    material_markup = _safe_float(building_info.get("material_markup"), None)
+    vat_rate = _safe_float(building_info.get("vat_rate"), None)
+    site_fee = _safe_float(building_info.get("site_fee"), None)
 
     quote_rows = [
         ("Joiner Hourly Rate (\u00a3/hr)", hourly_rate, GBP_FMT, True),
@@ -675,8 +693,9 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ("Material Total with Markup (\u00a3)", "=ROUND(C11*(1+C6), 2)", GBP_FMT, False),
         ("Site Setup / Admin Fee (GBP)", site_fee, GBP_FMT, True),
         ("NET QUOTE SUBTOTAL (Excl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", C10+C12+C13)', GBP_FMT, False),
-        ("UK VAT Amount (\u00a3)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", ROUND(C14*C7, 2))', GBP_FMT, False),
+        ("UK VAT Amount (\u00a3)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", IF(C17="VAT", ROUND(C14*C7, 2), 0))', GBP_FMT, False),
         ("GROSS CLIENT QUOTE (Incl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED — REVIEW / PRICE ITEMS", C14+C15)', GBP_FMT, False),
+        ("VAT / DRC / Non-VAT Treatment (not CIS)", safe_excel_text(building_info.get("vat_treatment"), ""), "General", True),
     ]
     for offset, (label, val, num_fmt, is_input) in enumerate(quote_rows):
         r = 5 + offset
@@ -733,6 +752,9 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     dv_pct.add(ws_q["C6"])
     dv_vat.add(ws_q["C7"])
     dv_fee.add(ws_q["C13"])
+    dv_tax = DataValidation(type="list", formula1='"VAT,DRC,Non-VAT"', allow_blank=True)
+    ws_q.add_data_validation(dv_tax)
+    dv_tax.add(ws_q["C17"])
 
     ws_q["B18"] = "Estimator QA Sign-Off (Type APPROVED to clear QA flags)"
     ws_q["B18"].font = bold_font
@@ -839,7 +861,9 @@ class _NumberedCanvas(rl_canvas.Canvas):
         self.setFillColor(colors.HexColor("#64748B"))
         width = self._pagesize[0]
         self.drawRightString(width - 20, 12, f"Page {self._pageNumber} of {page_count}")
-        self.drawString(20, 12, f"Stage 1 Desktop Estimate (Catalogue v{CATALOG_VERSION}, verified {LAST_VERIFIED_DATE}) — On-site competent-person verification required")
+        width = self._pagesize[0]
+        for idx, line in enumerate(simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)[:6]):
+            self.drawString(20, 12 + idx * 7, line)
         self.restoreState()
 
 
@@ -975,7 +999,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         rating_esc = escape(safe_plain_text(d.get("rating"), "Unknown"))
         defect_esc = escape(defect_raw)
         remedial_esc = escape(safe_plain_text(d.get("remedial_action"), "MANUAL REVIEW REQUIRED"))
-        priority_esc = escape(safe_plain_text(d.get("priority"), "Medium (P2)"))
+        priority_esc = escape(safe_plain_text(d.get("priority") or d.get("priority_text"), "Not stated"))
         page_tag = escape(f" (p.{d.get('source_page')})") if d.get("source_page") else ""
 
         mats = get_door_materials(d)
@@ -985,8 +1009,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
             fallback_mat = safe_plain_text(d.get("materials_summary") or d.get("part_needed"), "Labour Only")
             part_html = escape(fallback_mat)
 
-        tally_url = escape(build_tally_link(clean_site, door_id_raw, defect_raw))
-        evidence_html = f'Pending Photo<br/><a href="{tally_url}" color="#0563C1"><u>Upload Evidence</u></a>'
+        evidence_html = "Photo evidence not supplied"
 
         table_data.append([
             Paragraph(door_id_esc, cell_style),
@@ -1061,3 +1084,225 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
     ])
     doc.build(elements, canvasmaker=_NumberedCanvas)
 
+
+
+class _QRFooterCanvas(rl_canvas.Canvas):
+    """White-label Stage 1 footer and job/output-hash QR code."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._states = []
+
+    def showPage(self):
+        self._states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        total = len(self._states)
+        for state in self._states:
+            self.__dict__.update(state)
+            self._draw_footer(total)
+            super().showPage()
+        super().save()
+
+    def _draw_footer(self, total_pages: int):
+        self.saveState()
+        self.setTitle("Client Tender Pack — Stage 1 Desktop Estimating Aid")
+        self.setAuthor(_brand_operator_name())
+        self.setSubject("Survey-derived tender schedule for contractor QS review")
+        width = self._pagesize[0]
+        footer_lines = simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)
+        self.setFont("Helvetica", 6.2)
+        self.setFillColor(colors.HexColor("#475569"))
+        y = 9
+        for line in footer_lines[:6]:
+            self.drawString(20, y, line)
+            y += 7
+        self.setFont("Helvetica", 7)
+        self.drawRightString(width - 20, 9, f"Page {self._pageNumber} of {total_pages}")
+        self.restoreState()
+
+
+class _QRBlock(Flowable):
+    """Compact QR code for Job Ref + client schedule SHA-256."""
+    def __init__(self, value: str, size: float = 48):
+        super().__init__()
+        self.size = size
+        self.width = size
+        self.height = size
+        self.widget = QrCodeWidget(value)
+        x1, y1, x2, y2 = self.widget.getBounds()
+        self.scale_x = size / max(1, x2 - x1)
+        self.scale_y = size / max(1, y2 - y1)
+        self.drawing = Drawing(x2 - x1, y2 - y1)
+        self.drawing.add(self.widget)
+
+    def draw(self):
+        self.canv.saveState()
+        self.canv.scale(self.scale_x, self.scale_y)
+        renderPDF.draw(self.drawing, self.canv, 0, 0)
+        self.canv.restoreState()
+
+
+def generate_client_tender_schedule(building_info: dict, output_path: str):
+    """Build a static client-safe XLSX with no prices, margins, formulas or portal links."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Client_Tender_Schedule"
+    ws.sheet_view.showGridLines = False
+    title = Font(name="Calibri", size=16, bold=True, color="1B365D")
+    header = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    body = Font(name="Calibri", size=10, color="1F2937")
+    side = Side(style="thin", color="CBD5E0")
+    border = Border(left=side, right=side, top=side, bottom=side)
+    ws.merge_cells("A1:J1")
+    ws["A1"] = _brand_operator_name()
+    ws["A1"].font = title
+    ws.merge_cells("A2:J2")
+    ws["A2"] = "CLIENT TENDER SCHEDULE — FOR CONTRACTOR QS REVIEW"
+    ws["A2"].font = title
+    ws.append([])
+    ws.append(["Job Ref", safe_excel_text(building_info.get("job_id"), "Not supplied"),
+               "Estimate Date", safe_excel_text(building_info.get("estimate_date"), "Not supplied"),
+               "Site", safe_excel_text(building_info.get("building_name"), "Not supplied"),
+               "Client", safe_excel_text(building_info.get("client_company"), "Not supplied"),
+               "Survey Standard", safe_excel_text(building_info.get("estimate_reference_standard") or building_info.get("standard_version"), "Not stated")])
+    records = list(building_info.get("all_status_records") or [])
+    labels = {"pass": "PASS", "fail": "FAIL", "no_access": "NO ACCESS",
+              "not_inspected": "NOT INSPECTED", "excluded": "EXCLUDED"}
+    records.sort(key=lambda item: (int(item.get("source_page") or item.get("page") or 0), str(item.get("door_id") or "")))
+    counts = {label: 0 for label in ("PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED")}
+    for rec in records:
+        raw = str(rec.get("status") or "").lower()
+        label = labels.get(raw)
+        if label:
+            counts[label] += 1
+    ws.append(["Status Counts", f"PASS {counts['PASS']}", f"FAIL {counts['FAIL']}",
+               f"NO ACCESS {counts['NO ACCESS']}", f"NOT INSPECTED {counts['NOT INSPECTED']}",
+               f"EXCLUDED {counts['EXCLUDED']}"])
+    headers = [
+        "Door ID", "Full Location (Floor + Room)", "Fire Rating", "Status",
+        "Recorded finding / observation", "Indicative remedial action (for QS review)",
+        "Line item / specification status", "Priority", "Source Page", "Safety / access note",
+    ]
+    ws.append(headers)
+    failed_ids = {str(x.get("door_id")) for x in records if x.get("remedial_action")}
+    for rec in records:
+        raw_status = str(rec.get("status") or ("fail" if str(rec.get("door_id")) in failed_ids else "unknown")).lower()
+        status = labels.get(raw_status, "EXCLUDED" if rec.get("reason") else "FAIL")
+        if status == "FAIL":
+            action = rec.get("remedial_action") or "Indicative action — specification not supplied"
+        elif status == "EXCLUDED":
+            action = "Safety hold — do not disturb; refer for competent assessment"
+        else:
+            action = "No remedial action recorded"
+        note = {"NO ACCESS": "Re-attendance / access required",
+                "NOT INSPECTED": "Inspection not undertaken; no defect inferred",
+                "EXCLUDED": "Quarantined / excluded from active remedial scope"}.get(status, "")
+        line_item = "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else ""
+        ws.append([
+            safe_excel_text(rec.get("door_id"), "Unknown"),
+            safe_excel_text(rec.get("floor") or rec.get("location"), "Not supplied"),
+            safe_excel_text(rec.get("rating"), "Not supplied"),
+            status,
+            safe_excel_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
+            safe_excel_text(action),
+            line_item,
+            safe_excel_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
+            rec.get("source_page") or rec.get("page"),
+            note,
+        ])
+    for cell in ws[7]:
+        cell.font = header
+        cell.fill = PatternFill("solid", fgColor="2C5282")
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+    for row in ws.iter_rows(min_row=8, max_row=ws.max_row, min_col=1, max_col=10):
+        for cell in row:
+            cell.font = body
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+    for idx, width in enumerate([13, 27, 13, 17, 42, 44, 28, 16, 12, 42], 1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
+    disclaimer_row = ws.max_row + 2
+    ws.merge_cells(start_row=disclaimer_row, start_column=1, end_row=disclaimer_row, end_column=10)
+    ws.cell(disclaimer_row, 1, STAGE1_BOUNDARY_TEXT)
+    ws.cell(disclaimer_row, 1).font = Font(name="Calibri", size=9, italic=True, color="475569")
+    ws.cell(disclaimer_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
+    ws.row_dimensions[disclaimer_row].height = 60
+    ws.freeze_panes = "A8"
+    ws.auto_filter.ref = f"A7:J{max(7, disclaimer_row - 2)}"
+    wb.properties.title = "Client Tender Schedule — Stage 1 Desktop Estimating Aid"
+    wb.properties.creator = _brand_operator_name()
+    wb.properties.subject = "Static client-safe schedule; contractor QS review required"
+    wb.save(output_path)
+
+
+def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
+    """Build the white-label client tender PDF without internal QA flags, prices or portal links."""
+    records = list(building_info.get("all_status_records") or [])
+    failed_ids = {str(x.get("door_id")) for x in records if x.get("remedial_action")}
+    labels = {"pass": "PASS", "fail": "FAIL", "no_access": "NO ACCESS",
+              "not_inspected": "NOT INSPECTED", "excluded": "EXCLUDED"}
+    rows = []
+    records.sort(key=lambda item: (int(item.get("source_page") or item.get("page") or 0), str(item.get("door_id") or "")))
+    for rec in records:
+        raw_status = str(rec.get("status") or ("fail" if str(rec.get("door_id")) in failed_ids else "unknown")).lower()
+        status = labels.get(raw_status, "EXCLUDED" if rec.get("reason") else "FAIL")
+        if status == "FAIL":
+            action = rec.get("remedial_action") or "Indicative action — specification not supplied"
+        elif status == "EXCLUDED":
+            action = "Safety hold — do not disturb; refer for competent assessment"
+        else:
+            action = "No remedial action recorded"
+        rows.append([
+            safe_plain_text(rec.get("door_id"), "Unknown"),
+            safe_plain_text(rec.get("floor") or rec.get("location"), "Not supplied"),
+            safe_plain_text(rec.get("rating"), "Not supplied"),
+            status,
+            safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
+            safe_plain_text(action),
+            "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else "",
+            safe_plain_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
+            str(rec.get("source_page") or rec.get("page") or ""),
+        ])
+    job_id = safe_plain_text(building_info.get("job_id"), "Not supplied")
+    estimate_date = safe_plain_text(building_info.get("estimate_date"), datetime.now(timezone.utc).strftime("%d %b %Y"))
+    output_hash = safe_plain_text(building_info.get("output_sha256"), "Not calculated")
+    counts = {label: sum(1 for row in rows if row[3] == label) for label in ("PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED")}
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("ClientTenderTitle", parent=styles["Title"], fontSize=15, leading=18, textColor=colors.HexColor("#1B365D"), spaceAfter=6)
+    normal = ParagraphStyle("ClientTenderNormal", parent=styles["Normal"], fontSize=8, leading=10)
+    small = ParagraphStyle("ClientTenderSmall", parent=styles["Normal"], fontSize=7, leading=8)
+    head = ParagraphStyle("ClientTenderHead", parent=styles["Normal"], fontSize=7, leading=8, textColor=colors.white, fontName="Helvetica-Bold")
+    flow = [
+        Paragraph(escape(_brand_operator_name()), title_style),
+        Paragraph("CLIENT TENDER PACK — STAGE 1 DESKTOP ESTIMATING AID", title_style),
+        Paragraph(f"<b>Job Ref:</b> {escape(job_id)} &nbsp;&nbsp; <b>Estimate Date:</b> {escape(estimate_date)}", normal),
+        Paragraph(f"<b>Site:</b> {escape(safe_plain_text(building_info.get('building_name'), 'Not supplied'))} &nbsp;&nbsp; <b>Client:</b> {escape(safe_plain_text(building_info.get('client_company'), 'Not supplied'))}", normal),
+        Paragraph(f"<b>Estimate Reference:</b> {escape(safe_plain_text(building_info.get('estimate_reference_standard') or building_info.get('standard_version'), 'Not stated'))}", normal),
+        Paragraph(f"<b>Output SHA-256 (client schedule):</b> {escape(output_hash)}", normal),
+        Paragraph(" <b>Status counts:</b> " + " &nbsp; | &nbsp; ".join(f"{k}: {v}" for k, v in counts.items()), normal),
+        Spacer(1, 5),
+        _QRBlock(json.dumps({"job_ref": job_id, "client_schedule_sha256": output_hash}, separators=(",", ":")), 42),
+        Spacer(1, 5),
+    ]
+    headers = ["Door ID", "Full Location", "Rating", "Status", "Recorded finding / observation", "Indicative remedial action (for QS review)", "Line item / specification status", "Priority", "Page"]
+    data = [[Paragraph(escape(value), head) for value in headers]]
+    for row in rows:
+        data.append([Paragraph(escape(str(value)), small) for value in row])
+    table = Table(data, colWidths=[48, 90, 40, 62, 135, 170, 120, 62, 25], repeatRows=1, splitInRow=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2C5282")),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E0")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7FAFC")]),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    flow.append(table)
+    doc = SimpleDocTemplate(
+        output_path, pagesize=landscape(A4), leftMargin=18, rightMargin=18,
+        topMargin=18, bottomMargin=62, title="Client Tender Pack — Stage 1 Desktop Estimating Aid",
+        author=_brand_operator_name(), subject="Survey-derived tender preparation schedule",
+    )
+    doc.build(flow, canvasmaker=_QRFooterCanvas)

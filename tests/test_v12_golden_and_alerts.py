@@ -3,6 +3,12 @@ from decimal import Decimal
 from pathlib import Path
 import catalog
 import main
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _legacy_track2_mode_for_existing_regressions(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
 from app.ops import proactive_alerts as alerts
 from app.security.pii_scrubber import scrub_text
 from generators import get_door_materials
@@ -13,7 +19,7 @@ def fixture(name):
 
 def test_digital_standard_golden_uses_real_engine_and_decimal_catalog_totals():
     data=fixture("digital_standard_survey.json")
-    failed,passed,no_access,excluded,_=main.process_extracted_doors(data["doors"])
+    failed,passed,no_access,not_inspected,excluded,_=main.process_extracted_doors(data["doors"])
     assert {d["rating"] for d in failed} >= {"FD30S","FD60S"}
     assert len(passed)==1 and len(no_access)==1 and not excluded
     assert {d["door_id"] for d in failed}.isdisjoint({d["door_id"] for d in passed+no_access})

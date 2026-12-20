@@ -10,6 +10,10 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 from app.engine.deterministic_parser import parse_csv_bytes, parse_pdf_bytes, parse_xlsx_bytes
+import main
+import hashlib
+from pypdf import PdfReader
+from generators import STAGE1_BOUNDARY_TEXT, generate_client_tender_schedule, generate_client_tender_pack_pdf
 
 ROOT = Path(__file__).resolve().parent
 EXPECTED = json.loads((ROOT / "golden_fixtures" / "test001_expected.json").read_text(encoding="utf-8"))
@@ -119,3 +123,89 @@ def test_parser_never_fabricates_commercial_or_product_fields():
         assert door["est_time_minutes"] is None
         assert door["priority_text"] is None
         assert door["client_supplied"] is False
+
+
+def test_test001_track1_engine_keeps_five_states_and_blocks_all_unmapped_commercial_lines(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", False)
+    parsed = parse_pdf_bytes(_test001_pdf())
+    failed, passed, no_access, not_inspected, excluded, _warnings = main.process_extracted_doors(parsed["doors"])
+
+    assert {d["door_id"] for d in passed} == {"D003", "D009"}
+    assert {d["door_id"] for d in no_access} == {"D004"}
+    assert {d["door_id"] for d in not_inspected} == {"D006"}
+    assert {d["door_id"] for d in excluded} == {"D010"}
+    assert {d["door_id"] for d in failed} == {"D001", "D002", "D005", "D007", "D008"}
+
+    by_id = {d["door_id"]: d for d in failed}
+    for door_id, door in by_id.items():
+        assert door["priority"] == "Not stated"
+        assert door["labour_mins"] is None
+        assert door["inferred_labour_mins"] is None
+        assert door["is_unmapped"] is True
+        assert door["materials"][0]["part_code"] == "UNMAPPED"
+        assert door["materials"][0]["part_needed"] == "UNMAPPED — spec required"
+        assert door["materials"][0]["qty"] is None
+        assert door["materials"][0]["unit_cost_gbp"] is None
+        assert door["materials"][0]["line_total_gbp"] is None
+    assert all("drop seal" not in m["part_needed"].lower() and "hinge" not in m["part_needed"].lower()
+               for m in by_id["D002"]["materials"])
+    assert all("lipping" not in m["part_needed"].lower()
+               for m in by_id["D007"]["materials"])
+    assert "possible asbestos-containing material" in excluded[0]["reason"].lower()
+    assert "do not disturb" not in " ".join(d["remedial_action"] for d in failed).lower()
+    assert main.ProcessJobRequest(job_id="fd_test001").hourly_rate is None
+    assert main.ProcessJobRequest(job_id="fd_test001").material_markup is None
+    assert main.ProcessJobRequest(job_id="fd_test001").vat_rate is None
+
+
+def test_test001_client_deliverables_are_static_white_label_and_preserve_all_statuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", False)
+    parsed = parse_pdf_bytes(_test001_pdf())
+    failed, passed, no_access, not_inspected, excluded, _warnings = main.process_extracted_doors(parsed["doors"])
+    all_records = failed + passed + no_access + not_inspected + excluded
+    building = {
+        "job_id": "TEST-001",
+        "estimate_date": "20 Dec 2026",
+        "building_name": parsed["site_name"],
+        "client_company": parsed["end_client_name"],
+        "estimate_reference_standard": parsed.get("survey_standard") or "Not stated",
+        "all_status_records": all_records,
+        "passed_count": len(passed),
+        "no_access_count": len(no_access),
+        "not_inspected_count": len(not_inspected),
+        "excluded_count": len(excluded),
+        "hold_no_rate": True,
+    }
+    xlsx = tmp_path / "TEST-001_CLIENT_TENDER_SCHEDULE_v1.xlsx"
+    pdf = tmp_path / "TEST-001_CLIENT_TENDER_PACK_v1.pdf"
+    generate_client_tender_schedule(building, str(xlsx))
+    building["output_sha256"] = hashlib.sha256(xlsx.read_bytes()).hexdigest()
+    generate_client_tender_pack_pdf(building, str(pdf))
+
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    ws = wb["Client_Tender_Schedule"]
+    assert all(cell.data_type != "f" for row in ws.iter_rows() for cell in row)
+    assert all(cell.hyperlink is None for row in ws.iter_rows() for cell in row)
+    text_values = [str(cell.value or "") for row in ws.iter_rows() for cell in row]
+    assert STAGE1_BOUNDARY_TEXT in text_values
+    assert "Indicative remedial action (for QS review)" in text_values
+    for expected_status in ("PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"):
+        assert expected_status in text_values
+    assert "D006" in text_values
+    assert "UNMAPPED — spec required" in text_values
+    assert not any("Unit Cost" in value or "Material Margin" in value for value in text_values)
+    wb.close()
+
+    reader = PdfReader(str(pdf))
+    pdf_text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
+    assert STAGE1_BOUNDARY_TEXT in pdf_text
+    assert "Indicative remedial action (for QS review)" in pdf_text
+    assert "NOT INSPECTED" in pdf_text and "NO ACCESS" in pdf_text and "EXCLUDED" in pdf_text
+    assert "UNMAPPED — spec required" in pdf_text
+    assert "profile_confirmed" not in pdf_text
+    assert "est_time_minutes" not in pdf_text
+    assert "priority_text" not in pdf_text
+    assert "https://tally.so/r/BEdLx4" not in pdf_text
+    assert reader.metadata is not None
+    assert reader.metadata.title == "Client Tender Pack — Stage 1 Desktop Estimating Aid"
+    assert reader.metadata.author == "UK Fire Door Estimating Desk"

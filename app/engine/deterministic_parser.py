@@ -54,7 +54,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     findings = str(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defect", "notes") or "").strip()
     status = _status(_first(record, "status", "door_status", "inspection_status"))
     if status == "unknown":
-        status = "not_inspected"
+        raise ValueError(f"Unsupported or missing inspection status for door {door_id or '[unknown]'}; manual review required.")
     hold_text = f"{findings} {record.get('required_works') or ''}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
         status = "excluded"

@@ -175,6 +175,6 @@ async def diagnostics(request: Request, _auth: None = __import__("fastapi").Depe
 
 @router.get("/api/v1/diag/llm")
 async def llm_diagnostics(request: Request, _auth: None = __import__("fastapi").Depends(require_internal_auth)):
-    return scrub({"deepseek_enabled": False, "nvidia_configured": bool(os.getenv("NVIDIA_API_KEY")),
+    return scrub({"production_ai_enabled": os.getenv("PRODUCTION_AI_ENABLED", "false").strip().lower() in {"true", "1", "yes"}, "deepseek_enabled": False,
                   "gemini_configured": bool(os.getenv("GEMINI_PAID_API_KEY") or os.getenv("GEMINI_BACKUP_API_KEYS")),
                   "llm_calls_during_diagnostic": 0})
