@@ -242,20 +242,59 @@ def test_006_unknown_sku_holds_quote_and_keeps_qty_and_price_blank():
     assert display_lines[0]["unit_cost_gbp"] in (None, "")
 
 
-def test_007_no_access_and_not_inspected_are_distinct_supported_statuses():
-    """Both statuses must survive canonical schema validation without aliasing."""
+def test_007_no_access_and_not_inspected_are_distinct_supported_statuses(tmp_path):
+    """Both statuses must remain distinct in schema, counts, Excel and PDF."""
+    problems = []
     payload = {
         "doors": [
             _door_record("STATUS-NA", "no_access"),
             _door_record("STATUS-NI", "not_inspected"),
         ]
     }
-    validated = main.validate_door_extraction(payload)
-    statuses = {row["door_id"]: row["status"] for row in validated["doors"]}
-    assert statuses == {
-        "STATUS-NA": "no_access",
-        "STATUS-NI": "not_inspected",
+    try:
+        validated = main.validate_door_extraction(payload)
+        statuses = {row["door_id"]: row["status"] for row in validated["doors"]}
+        if statuses != {"STATUS-NA": "no_access", "STATUS-NI": "not_inspected"}:
+            problems.append(f"Canonical status mismatch: {statuses}")
+    except ValueError as exc:
+        problems.append(f"Canonical schema rejected or collapsed NOT_INSPECTED: {exc}")
+
+    info = {
+        "building_name": "Status Separation Test",
+        "client_company": "Synthetic Client Ltd",
+        "contractor_company": "Synthetic Fire Doors Ltd",
+        "survey_date": "2026-12-21",
+        "survey_standard": "BS 8214:2026",
+        "standard_version": "BS 8214:2026",
+        "total_doors_surveyed": 2,
+        "passed_count": 0,
+        "no_access_count": 1,
+        "no_access_ids": ["STATUS-NA"],
+        "not_inspected_count": 1,
+        "not_inspected_ids": ["STATUS-NI"],
+        "excluded_count": 0,
     }
+    workbook_path = tmp_path / "status-separation.xlsx"
+    pdf_path = tmp_path / "status-separation.pdf"
+    generators.generate_excel_pack(info, [], str(workbook_path))
+    generators.generate_prework_pdf(info, [], str(pdf_path))
+
+    workbook = load_workbook(workbook_path, data_only=False)
+    workbook_text = "\n".join(
+        str(cell.value)
+        for sheet in workbook.worksheets
+        for row in sheet.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ).lower()
+    pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages).lower()
+
+    for label, text_value in (("Excel", workbook_text), ("PDF", pdf_text)):
+        if "no access" not in text_value or "status-na" not in text_value:
+            problems.append(f"{label} does not preserve the separate NO_ACCESS count/ID")
+        if "not inspected" not in text_value or "status-ni" not in text_value:
+            problems.append(f"{label} does not preserve the separate NOT_INSPECTED count/ID")
+    assert not problems, "; ".join(problems)
 
 
 def test_008_asbestos_aib_and_steel_door_scope_are_quarantined():
@@ -474,6 +513,51 @@ def test_014_provider_gate_and_http_302_do_not_create_duplicate_callback_drafts(
     elif main.PRODUCTION_AI_ENABLED is not False:
         problems.append("PRODUCTION_AI_ENABLED is not false in deterministic mode")
 
+    # Exercise the real routing function with fake provider entry points.
+    # Synthetic keys are never sent over the network; both calls are intercepted.
+    provider_calls = []
+
+    async def fake_nvidia(*_args, **_kwargs):
+        provider_calls.append("NVIDIA")
+        raise RuntimeError("synthetic provider failure")
+
+    async def fake_gemini(*_args, **_kwargs):
+        provider_calls.append("Gemini")
+        raise RuntimeError("synthetic provider failure")
+
+    monkeypatch.setattr(main, "NVIDIA_API_KEY", "SYNTHETIC-ONLY-NOT-A-REAL-KEY")
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["SYNTHETIC-ONLY-NOT-A-REAL-KEY"])
+    monkeypatch.setattr(main, "call_nvidia_json", fake_nvidia)
+    monkeypatch.setattr(main, "call_gemini_json", fake_gemini)
+    monkeypatch.setattr(main, "smart_extract_text_and_density", lambda *_: ("synthetic survey text", True))
+    monkeypatch.setattr(main, "count_scanned_pages", lambda *_: 0)
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(main.asyncio, "sleep", no_sleep)
+    try:
+        asyncio.run(
+            main.extract_chunk_with_gemini(
+                client=object(),
+                sem=asyncio.Semaphore(1),
+                start_page=1,
+                chunk_bytes=b"synthetic-only-pdf-bytes",
+                is_first_chunk=True,
+                job=None,
+            )
+        )
+    except Exception:
+        # A failed extraction is expected; any provider invocation while disabled is not.
+        pass
+    if provider_calls:
+        problems.append(
+            "External AI routing was attempted while PRODUCTION_AI_ENABLED=false: "
+            + ", ".join(provider_calls)
+        )
+    if main._deepseek_is_allowed(None) is not False:
+        problems.append("DeepSeek fallback is not hard-disabled")
+
     class RedirectResponse:
         status_code = 302
         text = "redirect"
@@ -490,10 +574,6 @@ def test_014_provider_gate_and_http_302_do_not_create_duplicate_callback_drafts(
             self.calls.append((url, kwargs))
             return RedirectResponse()
 
-    async def no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(main.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://callback.example.invalid/test")
     client = FakeClient()
     ok, status_code, _preview = asyncio.run(
