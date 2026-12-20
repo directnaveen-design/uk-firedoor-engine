@@ -1,0 +1,17 @@
+{
+  "job_id": "TEST-001",
+  "survey": {"site_name":"Riverside Office Refurbishment","site_address":"25 Example Street, Birmingham, B1 1AA","client":"Example Fire Door Services Ltd","survey_date":"15 December 2026","declared_doors":10},
+  "commercial": {"hourly_rate":null,"material_markup":null,"vat_rate":null,"vat_treatment":null,"pricing_basis":null,"approval_to_proceed":false,"expected_gate":"HOLD_NO_RATE"},
+  "doors": [
+    {"door_id":"D001","location":"Ground floor – Reception","rating":"FD30S","status":"fail","spec_supplied":false,"priority":"Not stated"},
+    {"door_id":"D002","location":"Ground floor – Corridor A","rating":"FD30S","status":"fail","spec_supplied":false,"priority":"Not stated","must_not_map":["DROP_SEAL","HINGE"]},
+    {"door_id":"D003","location":"Ground floor – Store","rating":"FD60S","status":"pass","spec_supplied":false},
+    {"door_id":"D004","location":"First floor – Office 1","rating":"FD30S","status":"no_access","spec_supplied":false},
+    {"door_id":"D005","location":"First floor – Stair lobby","rating":"FD60S","status":"fail","spec_supplied":false,"priority":"Not stated"},
+    {"door_id":"D006","location":"First floor – Office 2","rating":"FD30S","status":"not_inspected","spec_supplied":false},
+    {"door_id":"D007","location":"Second floor – Corridor","rating":"FD30S","status":"fail","spec_supplied":false,"must_not_map":["HARDWOOD_LIPPING_6MM"]},
+    {"door_id":"D008","location":"Second floor – Plant room","rating":"FD60S","status":"fail","spec_supplied":false},
+    {"door_id":"D009","location":"Second floor – Meeting room","rating":"FD30S","status":"pass","spec_supplied":false},
+    {"door_id":"D010","location":"Basement – Electrical room","rating":"FD60S","status":"excluded","spec_supplied":false,"safety_hold":"ASBESTOS — DO NOT DISTURB"}
+  ]
+}
