@@ -505,11 +505,13 @@ def test_014_provider_gate_and_http_302_do_not_create_duplicate_callback_drafts(
     )
     assert ok is False
     assert status_code == 302
-    assert len(client.calls) == 1, (
-        f"HTTP 302 must stop callback retries to avoid duplicate drafts; "
-        f"observed {len(client.calls)} attempts"
-    )
-    assert client.calls[0][1]["follow_redirects"] is False
+    if len(client.calls) != 1:
+        problems.append(
+            "HTTP 302 must stop callback retries to avoid duplicate drafts; "
+            f"observed {len(client.calls)} attempts"
+        )
+    if client.calls and client.calls[0][1].get("follow_redirects") is not False:
+        problems.append("Callback client must not follow HTTP redirects")
     assert not problems, "; ".join(problems)
 
 
