@@ -893,7 +893,7 @@ def _configure_ops_test_lifespan(monkeypatch):
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
     monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
-    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
 # v3 proactive ops and Telegram control tests
 def test_redact_ops_text_removes_deep_pii_and_credentials():
