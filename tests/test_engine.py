@@ -395,7 +395,7 @@ def test_fastapi_auth_and_corrupt_pdf_validation(monkeypatch):
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
     monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
-    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
     with TestClient(main.app) as client:
         response = client.post(
