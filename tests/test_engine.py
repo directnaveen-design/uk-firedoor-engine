@@ -15,7 +15,6 @@ import main
 @pytest.fixture(autouse=True)
 def _legacy_track2_mode_for_existing_regressions(monkeypatch):
     monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
-    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
 
 def _sample_info():
@@ -1287,10 +1286,18 @@ def test_telegram_egress_preserves_authorized_signed_storage_preview_urls(monkey
 def test_non_fail_statuses_do_not_emit_missing_priority_time_or_quantity_flags():
     result = main.validate_door_extraction({
         "doors": [
-            {"door_id": "D003", "status": "pass", "materials": []},
-            {"door_id": "D004", "status": "no_access", "materials": []},
-            {"door_id": "D006", "status": "not_inspected", "materials": []},
-            {"door_id": "D010", "status": "excluded", "materials": []},
+            {"door_id": "D003", "floor": "Ground floor - Store", "rating": "FD60S",
+             "status": "pass", "findings": "No defect recorded", "required_works": "No remedial action",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D004", "floor": "First floor - Office 1", "rating": "FD30S",
+             "status": "no_access", "findings": "Room unavailable", "required_works": "No access",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D006", "floor": "First floor - Office 2", "rating": "FD30S",
+             "status": "not_inspected", "findings": "Inspection not undertaken", "required_works": "Not inspected",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D010", "floor": "Basement - Electrical room", "rating": "FD60S",
+             "status": "excluded", "findings": "Possible asbestos; do not disturb", "required_works": "Safety hold",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
         ]
     })
     assert result["_review_reasons"] == []
