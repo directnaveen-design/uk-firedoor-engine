@@ -13,6 +13,7 @@ from generators import get_door_materials
 @pytest.fixture(autouse=True)
 def _legacy_track2_mode_for_existing_regressions(monkeypatch):
     monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
 FIXTURES = Path(__file__).parent / "golden_fixtures"
 def fixture(name):
