@@ -210,6 +210,12 @@ def test_test001_client_deliverables_are_static_white_label_and_preserve_all_sta
     assert reader.metadata is not None
     assert reader.metadata.title == "Client Tender Pack — Stage 1 Desktop Estimating Aid"
     assert reader.metadata.author == "UK Fire Door Estimating Desk"
+    audit = main.run_track1_client_output_audit(
+        str(xlsx), str(pdf), building, failed, excluded, {}, [], 1, 0
+    )
+    assert audit["integrity_pass"] is True
+    assert audit["quote_blocked"] is True
+    assert audit["excel_integrity"] is True and audit["pdf_integrity"] is True
 
 
 def test_track1_unknown_ops_triage_is_deterministic_and_does_not_call_ai(monkeypatch):
@@ -224,3 +230,32 @@ def test_track1_unknown_ops_triage_is_deterministic_and_does_not_call_ai(monkeyp
     result = asyncio.run(main._ops_triage_unknown(None, "A redacted test event"))
     assert result["tier"] == 1
     assert "deterministic Track 1" in result["cause"]
+
+
+def test_trial_client_files_are_watermarked_and_not_named_as_tender_pack(tmp_path):
+    building = {
+        "job_id": "TEST-TRIAL-001",
+        "estimate_date": "20 Dec 2026",
+        "building_name": "Synthetic test site",
+        "client_company": "Synthetic contractor",
+        "estimate_reference_standard": "Not stated",
+        "all_status_records": [
+            {"door_id": "D003", "floor": "Ground floor - Store", "rating": "FD60S",
+             "status": "pass", "findings": "No defect", "page": 1}
+        ],
+        "is_trial": True,
+    }
+    xlsx = tmp_path / "TEST-TRIAL-001_SAMPLE_PREVIEW_v1.xlsx"
+    pdf = tmp_path / "TEST-TRIAL-001_SAMPLE_PREVIEW_v1.pdf"
+    generate_client_tender_schedule(building, str(xlsx))
+    generate_client_tender_pack_pdf(building, str(pdf))
+
+    wb = openpyxl.load_workbook(xlsx, data_only=True)
+    values = [str(cell.value or "") for row in wb.active.iter_rows() for cell in row]
+    assert "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION" in values
+    wb.close()
+
+    text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages).split())
+    assert "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION" in text
+    assert "CLIENT_TENDER_PACK" not in xlsx.name
+    assert "CLIENT_TENDER_PACK" not in pdf.name

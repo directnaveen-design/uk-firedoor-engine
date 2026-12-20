@@ -1160,7 +1160,13 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
     ws.merge_cells("A2:J2")
     ws["A2"] = "CLIENT TENDER SCHEDULE — FOR CONTRACTOR QS REVIEW"
     ws["A2"].font = title
-    ws.append([])
+    ws.merge_cells("A3:J3")
+    if building_info.get("is_trial"):
+        ws["A3"] = "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION"
+        ws["A3"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+        ws["A3"].fill = PatternFill("solid", fgColor="B91C1C")
+        ws["A3"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[3].height = 26
     ws.append(["Job Ref", safe_excel_text(building_info.get("job_id"), "Not supplied"),
                "Estimate Date", safe_excel_text(building_info.get("estimate_date"), "Not supplied"),
                "Site", safe_excel_text(building_info.get("building_name"), "Not supplied"),
@@ -1211,12 +1217,12 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
             rec.get("source_page") or rec.get("page"),
             note,
         ])
-    for cell in ws[7]:
+    for cell in ws[6]:
         cell.font = header
         cell.fill = PatternFill("solid", fgColor="2C5282")
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = border
-    for row in ws.iter_rows(min_row=8, max_row=ws.max_row, min_col=1, max_col=10):
+    for row in ws.iter_rows(min_row=7, max_row=ws.max_row, min_col=1, max_col=10):
         for cell in row:
             cell.font = body
             cell.alignment = Alignment(vertical="top", wrap_text=True)
@@ -1229,8 +1235,8 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
     ws.cell(disclaimer_row, 1).font = Font(name="Calibri", size=9, italic=True, color="475569")
     ws.cell(disclaimer_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
     ws.row_dimensions[disclaimer_row].height = 60
-    ws.freeze_panes = "A8"
-    ws.auto_filter.ref = f"A7:J{max(7, disclaimer_row - 2)}"
+    ws.freeze_panes = "A7"
+    ws.auto_filter.ref = f"A6:J{max(6, disclaimer_row - 2)}"
     wb.properties.title = "Client Tender Schedule — Stage 1 Desktop Estimating Aid"
     wb.properties.creator = _brand_operator_name()
     wb.properties.subject = "Static client-safe schedule; contractor QS review required"
@@ -1305,4 +1311,17 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         topMargin=18, bottomMargin=62, title="Client Tender Pack — Stage 1 Desktop Estimating Aid",
         author=_brand_operator_name(), subject="Survey-derived tender preparation schedule",
     )
-    doc.build(flow, canvasmaker=_QRFooterCanvas)
+    def sample_watermark(canv, _doc):
+        if not building_info.get("is_trial"):
+            return
+        canv.saveState()
+        canv.setFillColor(colors.HexColor("#B91C1C"))
+        canv.setFillAlpha(0.17)
+        canv.setFont("Helvetica-Bold", 34)
+        page_width, page_height = landscape(A4)
+        canv.translate(page_width / 2, page_height / 2)
+        canv.rotate(34)
+        canv.drawCentredString(0, 0, "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION")
+        canv.restoreState()
+
+    doc.build(flow, onFirstPage=sample_watermark, onLaterPages=sample_watermark, canvasmaker=_QRFooterCanvas)

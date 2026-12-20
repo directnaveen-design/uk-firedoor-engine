@@ -1963,7 +1963,7 @@ def run_track1_client_output_audit(
         if actual_statuses != expected_statuses:
             excel_errors.append("Client schedule does not show all five distinct door statuses.")
         status_col = []
-        for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=8, min_col=4, max_col=4, values_only=True):
+        for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=4, max_col=4, values_only=True):
             if row[0] is not None and str(row[0]).upper() in expected_statuses:
                 status_col.append(str(row[0]).upper())
         actual_counts = {status: status_col.count(status) for status in expected_statuses}
@@ -2496,6 +2496,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "estimate_reference_standard": estimate_reference_standard,
                 "job_id": job.job_id,
                 "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
+                "is_trial": job.is_trial,
                 "total_doors_surveyed": total_surveyed,
                 "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
@@ -2535,13 +2536,15 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
             current_location = "Generating separate client-safe tender files."
             await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
-            xlsx_remote = f"{job.job_id}/{job.job_id}_CLIENT_TENDER_SCHEDULE_v1.xlsx"
-            pdf_remote = f"{job.job_id}/{job.job_id}_CLIENT_TENDER_PACK_v1.pdf"
+            xlsx_suffix = "SAMPLE_PREVIEW" if job.is_trial else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if job.is_trial else "CLIENT_TENDER_PACK"
+            xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
+            pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
 
             stage = "BUILD_EXCEL_AND_PDF"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
-                xlsx_local = os.path.join(tmpdir, f"{job.job_id}_CLIENT_TENDER_SCHEDULE_v1.xlsx")
-                pdf_local = os.path.join(tmpdir, f"{job.job_id}_CLIENT_TENDER_PACK_v1.pdf")
+                xlsx_local = os.path.join(tmpdir, f"{job.job_id}_{xlsx_suffix}_v1.xlsx")
+                pdf_local = os.path.join(tmpdir, f"{job.job_id}_{pdf_suffix}_v1.pdf")
                 current_location = "Building static client tender schedule."
                 await tracker.update(client, "📊 Building client-safe static tender schedule.", parse_mode=None)
                 await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
