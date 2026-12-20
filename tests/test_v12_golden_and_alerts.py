@@ -1,17 +1,18 @@
 import json
 from decimal import Decimal
 from pathlib import Path
+
 import catalog
 import main
 import pytest
+from app.ops import proactive_alerts as alerts
+from app.security.pii_scrubber import scrub_text
+from generators import get_door_materials
 
 
 @pytest.fixture(autouse=True)
 def _legacy_track2_mode_for_existing_regressions(monkeypatch):
     monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
-from app.ops import proactive_alerts as alerts
-from app.security.pii_scrubber import scrub_text
-from generators import get_door_materials
 
 FIXTURES = Path(__file__).parent / "golden_fixtures"
 def fixture(name):

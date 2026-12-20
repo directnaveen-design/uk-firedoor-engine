@@ -805,8 +805,8 @@ def test_validate_door_extraction_schema_and_nullable_review_flags():
     assert result["doors"][0]["status"] == "fail"
     assert any("floor missing" in reason.lower() for reason in result["_review_reasons"])
     assert any("rating missing" in reason.lower() for reason in result["_review_reasons"])
-    assert any("priority_text missing" in reason.lower() for reason in result["_review_reasons"])
-    assert any("est_time_minutes missing" in reason.lower() for reason in result["_review_reasons"])
+    assert any("priority not stated" in reason.lower() for reason in result["_review_reasons"])
+    assert any("labour time not stated" in reason.lower() for reason in result["_review_reasons"])
     assert any("quantity is zero" in reason.lower() for reason in result["_review_reasons"])
     assert any("unmapped material has no custom description" in reason.lower() for reason in result["_review_reasons"])
 
@@ -1281,3 +1281,15 @@ def test_telegram_egress_preserves_authorized_signed_storage_preview_urls(monkey
     assert "jane@example.co.uk" not in outbound["text"]
     assert buttons[1]["url"] != "https://evil.example/file?token=do-not-preserve"
     assert "do-not-preserve" not in buttons[1]["url"]
+
+
+def test_non_fail_statuses_do_not_emit_missing_priority_time_or_quantity_flags():
+    result = main.validate_door_extraction({
+        "doors": [
+            {"door_id": "D003", "status": "pass", "materials": []},
+            {"door_id": "D004", "status": "no_access", "materials": []},
+            {"door_id": "D006", "status": "not_inspected", "materials": []},
+            {"door_id": "D010", "status": "excluded", "materials": []},
+        ]
+    })
+    assert result["_review_reasons"] == []
