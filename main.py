@@ -1736,7 +1736,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             if client_supply_unverified and idx == 0:
                 processing_warnings.append(f"Door {single_id}: client_supplied=true lacked affirmative source wording — treated as contractor-supplied until verified.")
             if missing_categories and idx == 0:
-                processing_warnings.append(f"Door {single_id}: required materials missing for {', '.join(missing_categories)} — UNMAPPED £0 quote block applied.")
+                processing_warnings.append(f"Door {single_id}: required materials missing for {', '.join(missing_categories)} — unpriced UNMAPPED quote block applied.")
             if invalid_qty_flag:
                 processing_warnings.append(
                     f"Door {single_id}: malformed material entry or invalid/fractional quantity — "
