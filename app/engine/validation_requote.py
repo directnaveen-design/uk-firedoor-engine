@@ -75,10 +75,15 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     if "hourly_rate" in rates and "labour_rate_gbp" not in rates:
         rates["labour_rate_gbp"] = rates.pop("hourly_rate")
     rates.update({k: v for k, v in adjustments.items() if k == "labour_rate_gbp"})
+    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate")
+    missing_rates = [field for field in required_rate_fields if rates.get(field) in (None, "")]
+    if missing_rates:
+        return {"status": "HOLD_NO_RATE", "reason": "Approved contractor rates are missing",
+                "missing_rate_fields": missing_rates}
     parsed = validate_rates({
-        "labour_rate_gbp": rates.get("labour_rate_gbp", 55),
-        "material_markup": rates.get("material_markup", 0),
-        "vat_rate": rates.get("vat_rate", 0),
+        "labour_rate_gbp": rates["labour_rate_gbp"],
+        "material_markup": rates["material_markup"],
+        "vat_rate": rates["vat_rate"],
         "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee", 0)),
     })
     labour_rate = parsed["labour_rate_gbp"]
