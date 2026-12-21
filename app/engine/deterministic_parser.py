@@ -45,6 +45,22 @@ def _status(value: Any) -> str:
     return key or "unknown"
 
 
+def _status_column_value(value: Any) -> str:
+    """Read a known leading status token from a coordinate column.
+
+    PDF watermarks can overlap a table cell and append unrelated words to the
+    extracted line. Only a recognised status at the start is accepted; an
+    unknown leading value is preserved so _door still fails closed.
+    """
+    raw = re.sub(r"\\s+", " ", str(value or "").strip())
+    match = re.match(
+        r"^(not\\s+inspected|no\\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\\s+hold|hold|quarantined)(?:\\s|$)",
+        raw,
+        re.I,
+    )
+    return match.group(1) if match else raw
+
+
 def _is_door_id(value: Any) -> bool:
     candidate = str(value or "").strip()
     return bool(candidate and not _BLOCKED_DOOR_REF.match(candidate) and _DOOR_ID.fullmatch(candidate))
@@ -78,7 +94,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
         "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
-        "status": status, "findings": findings,
+        "status": _status_column_value(status), "findings": findings,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
         "est_time_minutes": minutes, "client_supplied": False, "materials": [], "page": page or 1,
