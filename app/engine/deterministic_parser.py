@@ -13,7 +13,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-_DOOR_ID = re.compile(r"^[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?$", re.I)
+_DOOR_ID = re.compile(r"^(?:[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?|[A-Z]{1,8}(?:[-_][A-Z0-9]{1,8}){2,3})$", re.I)
 _BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
 _STATUS = {
     "pass": "pass", "passed": "pass", "compliant": "pass",
@@ -120,13 +120,43 @@ def _header_kind(value: Any) -> str:
         "notes": "notes", "priority": "priority", "priority_text": "priority_text",
         "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
         "quantity": "quantity", "qty": "qty",
+        "level_location": "location", "observation_finding": "observation",
+        "proposed_contractor_action": "proposed_action",
+        "door_type_marking": "door_type", "size_as_recorded": "size_recorded",
     }
-    return aliases.get(key, key)
+    if key in aliases:
+        return aliases[key]
+    # Diagonal watermark fragments can be appended to an otherwise valid header.
+    for prefix in ("door_id", "door_ref", "door_reference", "door_no", "door_number",
+                   "status", "inspection_status", "survey_status", "outcome", "result"):
+        if key.startswith(prefix + "_"):
+            return aliases.get(prefix, prefix)
+    return key
 
 
 def _is_schedule_header(cells: list[Any]) -> bool:
     keys = {_header_kind(cell) for cell in cells}
     return bool(keys & _DOOR_HEADERS) and bool(keys & _STATUS_HEADERS)
+
+
+def _door_ids_in_cell(value: Any) -> list[str]:
+    """Return only complete, allowed Door IDs from a possibly stacked cell."""
+    found = []
+    for line in str(value or "").splitlines():
+        candidate = line.strip().strip("|")
+        if _is_door_id(candidate) and candidate not in found:
+            found.append(candidate)
+    return found
+
+
+def _status_tokens_in_cell(value: Any) -> list[str]:
+    """Extract recognised status tokens in document order, ignoring watermark fragments."""
+    raw = re.sub(r"\s+", " ", str(value or "").strip())
+    pattern = re.compile(
+        r"\b(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)\b",
+        re.I,
+    )
+    return [match.group(1) for match in pattern.finditer(raw)]
 
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
@@ -141,13 +171,35 @@ def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
             if not values or not any(v is not None and str(v).strip() for v in values):
                 continue
             row = {keys[i]: values[i] for i in range(min(len(keys), len(values))) if keys[i]}
-            door_id = _first(row, "door_id", "door_ref", "door_reference", "door_no", "door_number")
-            if not door_id or not _is_door_id(door_id):
+            id_key = next((key for key in ("door_id", "door_ref", "door_reference", "door_no", "door_number") if row.get(key)), None)
+            if not id_key:
                 continue
-            records.append(row)
+            door_ids = _door_ids_in_cell(row[id_key])
+            if not door_ids:
+                continue
+            status_key = next((key for key in ("status", "inspection_status", "survey_status", "outcome", "result") if key in row), None)
+            raw_status = row.get(status_key) if status_key else None
+            status_tokens = _status_tokens_in_cell(raw_status)
+            if len(door_ids) > 1:
+                if len(status_tokens) != len(door_ids):
+                    records.append({
+                        "__parser_review_reason__": (
+                            f"STACKED_ROW_ALIGNMENT_UNSAFE: {len(door_ids)} Door IDs but "
+                            f"{len(status_tokens)} recognised status values; row was not expanded."
+                        )
+                    })
+                    continue
+                for index, door_id in enumerate(door_ids):
+                    expanded = dict(row)
+                    expanded[id_key] = door_id
+                    expanded[status_key] = status_tokens[index]
+                    records.append(expanded)
+            else:
+                if status_key and len(status_tokens) == 1:
+                    row[status_key] = status_tokens[0]
+                records.append(row)
         return records
     return None
-
 
 def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     """Parse only explicitly headed Door Schedules; scanned/image pages fail closed to HOLD."""
