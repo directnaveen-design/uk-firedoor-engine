@@ -75,21 +75,25 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     if "hourly_rate" in rates and "labour_rate_gbp" not in rates:
         rates["labour_rate_gbp"] = rates.pop("hourly_rate")
     rates.update({k: v for k, v in adjustments.items() if k == "labour_rate_gbp"})
-    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate")
-    missing_rates = [field for field in required_rate_fields if rates.get(field) in (None, "")]
+    # Validate every supplied value before deciding whether the rate card is incomplete.
+    # This ensures a negative/NaN/Infinity value cannot be hidden by a different missing field.
+    supplied = {
+        "labour_rate_gbp": rates.get("labour_rate_gbp"),
+        "material_markup": rates.get("material_markup"),
+        "vat_rate": rates.get("vat_rate"),
+        "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee")),
+    }
+    supplied = {key: value for key, value in supplied.items() if value not in (None, "")}
+    parsed = validate_rates(supplied)
+    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate", "site_fee_gbp")
+    missing_rates = [field for field in required_rate_fields if rates.get(field, rates.get("site_fee") if field == "site_fee_gbp" else None) in (None, "")]
     if missing_rates:
         return {"status": "HOLD_NO_RATE", "reason": "Approved contractor rates are missing",
                 "missing_rate_fields": missing_rates}
-    parsed = validate_rates({
-        "labour_rate_gbp": rates["labour_rate_gbp"],
-        "material_markup": rates["material_markup"],
-        "vat_rate": rates["vat_rate"],
-        "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee", 0)),
-    })
     labour_rate = parsed["labour_rate_gbp"]
     markup = parsed.get("material_markup", Decimal("0"))
     vat_rate = parsed.get("vat_rate", Decimal("0"))
-    site_fee = parsed.get("site_fee_gbp", Decimal("0"))
+    site_fee = parsed["site_fee_gbp"]
     sku_overrides = adjustments.get("contractor_sku_overrides") or {}
     labour_minutes = 0
     material_base = Decimal("0.00")
