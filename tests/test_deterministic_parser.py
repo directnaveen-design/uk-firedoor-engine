@@ -237,3 +237,13 @@ def test_stacked_schedule_row_with_mismatched_status_count_is_held_not_guessed()
     assert result["quote_blocked"] is True
     assert any("STACKED_ROW_ALIGNMENT_UNSAFE" in reason for reason in result["_review_reasons"])
     assert any("ZERO_DOORS_DIAGNOSTIC" in reason for reason in result["_review_reasons"])
+
+
+def test_status_cell_watermark_fragments_are_normalised_only_within_one_edit():
+    from app.engine.deterministic_parser import _status_tokens_in_cell
+
+    assert _status_tokens_in_cell("NOT INSPAECTE D") == ["not inspected"]
+    assert _status_tokens_in_cell("AEXCLUDED") == ["excluded"]
+    assert _status_tokens_in_cell("EXCTLUDED") == ["excluded"]
+    assert _status_tokens_in_cell("NOT INSPECTED-D") == ["not inspected"]
+    assert _status_tokens_in_cell("Maybe") == []
