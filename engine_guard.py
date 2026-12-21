@@ -255,25 +255,31 @@ def apply_trial_cap(
     failed_doors: list,
     passed_doors: list,
     no_access_doors: list,
+    not_inspected_doors: list,
     excluded_doors: list,
     reasons: list[str],
     orig_pages: int,
-) -> tuple[list, list, list, list, list[str]]:
-    """Caps total doors to TRIAL_MAX_DOORS and prepends a trial notice to review reasons."""
-    total_found = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(excluded_doors)
+) -> tuple[list, list, list, list, list, list[str]]:
+    """Cap all five mutually exclusive states without collapsing NOT INSPECTED into NO ACCESS."""
+    total_found = (
+        len(failed_doors) + len(passed_doors) + len(no_access_doors)
+        + len(not_inspected_doors) + len(excluded_doors)
+    )
     capped_failed = failed_doors[:TRIAL_MAX_DOORS]
     rem = max(0, TRIAL_MAX_DOORS - len(capped_failed))
     capped_passed = passed_doors[:rem]
     rem = max(0, rem - len(capped_passed))
     capped_na = no_access_doors[:rem]
     rem = max(0, rem - len(capped_na))
+    capped_not_inspected = not_inspected_doors[:rem]
+    rem = max(0, rem - len(capped_not_inspected))
     capped_excl = excluded_doors[:rem]
 
     banner = (
         f"FREE TRIAL SAMPLE (Capped at {TRIAL_MAX_DOORS} doors / first {TRIAL_MAX_PAGES} of {orig_pages} pages; "
         f"{total_found} doors detected in sample window) — Upgrade to unlock full tender schedule."
     )
-    return capped_failed, capped_passed, capped_na, capped_excl, [banner] + list(reasons)
+    return capped_failed, capped_passed, capped_na, capped_not_inspected, capped_excl, [banner] + list(reasons)
 
 
 def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_labour_fn) -> bool:

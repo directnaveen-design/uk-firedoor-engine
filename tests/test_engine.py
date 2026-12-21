@@ -12,6 +12,12 @@ import generators
 import main
 
 
+@pytest.fixture(autouse=True)
+def _legacy_track2_mode_for_existing_regressions(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
+
+
 def _sample_info():
     return {
         "building_name": "Maida Vale Mansion Block B",
@@ -112,7 +118,7 @@ def test_safety_hold_reverse_traps_and_precedence():
         # Null part_code with custom_description MUST become UNMAPPED (never dropped)
         {"door_id": "D-08", "floor": "2", "rating": "FD60S", "status": "fail", "findings": "Broken X-ray glass", "required_works": "Replace glazing", "est_time_minutes": 90, "materials": [{"part_code": None, "qty": 1, "custom_description": "Lead-Lined Glazing 450x900mm"}]},
     ]
-    failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
     assert len(passed) == 0
     assert len(no_access) == 0
     assert {e["door_id"] for e in excluded} == {"D-01", "D-02"}
@@ -148,7 +154,8 @@ def test_job_id_and_rate_validation():
 
 
 def test_generator_p0_guards_and_zero_fail_survey(tmp_path):
-    # P0-03 & P0-04: is_unmapped=True with positive price MUST force £0; qty="TBD" MUST NOT drop item; NO_PARTS_REQ skipped
+    # Unmapped or unknown-quantity items remain present but never receive invented
+    # quantities or zero-price placeholders. NO_PARTS_REQ is intentionally omitted.
     mats = generators.get_door_materials({
         "door_id": "FD-99",
         "materials": [
@@ -158,7 +165,9 @@ def test_generator_p0_guards_and_zero_fail_survey(tmp_path):
         ],
     })
     assert len(mats) == 2
-    assert all(m["is_unmapped"] and m["unit_cost_gbp"] == 0.0 for m in mats)
+    assert all(m["is_unmapped"] for m in mats)
+    assert mats[0]["qty"] == 1 and mats[0]["unit_cost_gbp"] is None
+    assert mats[1]["qty"] is None and mats[1]["unit_cost_gbp"] is None
 
     # 100%-PASS survey (0 failed doors) MUST generate valid Excel & PDF without crashing
     pass_info = _sample_info()
@@ -175,7 +184,7 @@ def test_end_to_end_pipeline_contract(tmp_path):
         {"door_id": "D-01", "floor": "G", "rating": "FD30S", "status": "pass", "findings": "OK", "required_works": "None"},
         {"door_id": "D-02", "floor": "G", "rating": "FD30S", "status": "fail", "findings": "Missing smoke strip", "required_works": "Fit 3 lengths 15x4mm FD30S smoke strip", "est_time_minutes": 45, "materials": [{"part_code": "INTUM_STRIP_15X4_SMOKE_2100", "qty": 3}]},
     ]
-    failed, passed, no_access, excluded, warnings = main.process_extracted_doors(raw)
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
     info = _sample_info()
     info["passed_count"] = len(passed)
     info["passed_ids"] = [d["door_id"] for d in passed]
@@ -233,7 +242,7 @@ def test_upper_bounds_overlap_and_empty_materials():
         # Empty materials on failed door mentioning replacement MUST trigger UNMAPPED quote block
         {"door_id": "D-70", "floor": "1", "rating": "FD30S", "status": "fail", "findings": "Missing strip", "required_works": "Adjust door and replace missing intumescent strip", "est_time_minutes": 45, "materials": [], "page": 2},
     ]
-    failed, _, _, _, warnings = main.process_extracted_doors(raw)
+    failed, _, _, _, _, warnings = main.process_extracted_doors(raw)
     d50 = next(d for d in failed if d["door_id"] == "D-50")
     assert d50["has_est_time"] is False and 30 <= d50["labour_mins"] <= 600
     assert d50["is_unmapped"] is True
@@ -365,8 +374,9 @@ def test_single_material_fallback_never_drops_invalid_qty():
     })
     assert len(mats) == 1
     assert mats[0]["is_unmapped"] is True
-    assert mats[0]["qty"] == 1
-    assert mats[0]["unit_cost_gbp"] == 0.0
+    assert mats[0]["qty"] is None
+    assert mats[0]["unit_cost_gbp"] is None
+    assert mats[0]["is_unmapped"] is True
     assert generators.get_door_materials({"door_id": "FD-78", "materials": []}) == []
     assert generators.get_door_materials({
         "door_id": "FD-79",
@@ -389,7 +399,7 @@ def test_fastapi_auth_and_corrupt_pdf_validation(monkeypatch):
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
     monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
-    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
     with TestClient(main.app) as client:
         response = client.post(
@@ -448,16 +458,14 @@ def test_predraft_xray_and_telegram_html_split(tmp_path):
         assert message.count("<b>") == message.count("</b>")
 
 
-def test_callback_retry_recovers_on_second_attempt(monkeypatch):
+def test_callback_ambiguous_failure_is_not_retried_to_avoid_duplicate_drafts(monkeypatch):
     import asyncio
 
     calls = {"n": 0}
 
     def handler(request):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(503, text="Temporary unavailable")
-        return httpx.Response(200, json={"ok": True})
+        return httpx.Response(503, text="Temporary unavailable")
 
     async def run():
         transport = httpx.MockTransport(handler)
@@ -471,9 +479,9 @@ def test_callback_retry_recovers_on_second_attempt(monkeypatch):
             )
 
     ok, code, _preview = asyncio.run(run())
-    assert ok is True
-    assert code == 200
-    assert calls["n"] == 2
+    assert ok is False
+    assert code == 503
+    assert calls["n"] == 1
 
 
 def test_count_scanned_pages_handles_empty_and_scanned_pdfs():
@@ -518,7 +526,7 @@ def test_claim_job_processing_reclaims_stale_processing_lease(monkeypatch):
     assert "updated_at" in calls[1]
 
 
-def test_update_job_status_retries_without_missing_delivery_status_column(monkeypatch):
+def test_update_job_status_fails_closed_without_stripping_delivery_status(monkeypatch):
     import asyncio
 
     calls = []
@@ -526,25 +534,24 @@ def test_update_job_status_retries_without_missing_delivery_status_column(monkey
     def handler(request):
         import json as json_module
         calls.append(json_module.loads(request.content.decode("utf-8")))
-        if len(calls) == 1:
-            return httpx.Response(400, text='column "delivery_status" does not exist')
-        return httpx.Response(204)
+        return httpx.Response(400, text='column "delivery_status" does not exist')
 
     async def run():
         monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
         monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            await main.update_job_status(
-                client,
-                "fd_schema123",
-                {"status": "completed", "delivery_status": "delivered"},
-            )
+            with pytest.raises(httpx.HTTPStatusError):
+                await main.update_job_status(
+                    client,
+                    "fd_schema123",
+                    {"status": "completed", "delivery_status": "delivered"},
+                )
 
     asyncio.run(run())
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert calls[0]["status"] == "completed"
     assert calls[0]["delivery_status"] == "delivered"
-    assert "delivery_status" not in calls[1]
-    assert "updated_at" in calls[1]
+    assert "updated_at" in calls[0]
 
 
 
@@ -558,7 +565,7 @@ def test_negative_client_supply_and_labour_only_contradictions_block_materials()
     ])
     assert len(failed)==2
     assert all(d["is_unmapped"] for d in failed)
-    assert all(any(m["part_code"]=="UNMAPPED" and m["unit_cost_gbp"]==0 for m in d["materials"]) for d in failed)
+    assert all(any(m["part_code"]=="UNMAPPED" and m["unit_cost_gbp"] is None and m["qty"] is None for m in d["materials"]) for d in failed)
     assert any("affirmative source wording" in w for w in warnings)
 
 
@@ -715,18 +722,26 @@ def test_telegram_xray_redaction_removes_site_door_defect_text():
     assert all(x not in text for x in ("D-001","D-002","D-003","closer broken","Suspect ACM panel"))
 
 
-def test_callback_redirect_is_not_followed(monkeypatch):
+def test_callback_follows_apps_script_redirect_and_requires_json_ack(monkeypatch):
     import asyncio
     seen=[]
     def handler(request):
-        seen.append(request.url)
-        return httpx.Response(302,headers={"Location":"https://external.example/callback"},text="redirect")
+        seen.append((request.method, str(request.url)))
+        if request.method == "POST":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://script.googleusercontent.com/macros/echo?user_content_key=synthetic&lib=synthetic"},
+                text="redirect",
+            )
+        return httpx.Response(200, json={"ok": True, "draft_id": "draft-test-001"})
     async def run():
-        monkeypatch.setattr(main,"N8N_CALLBACK_URL","https://callback.example/endpoint")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler),follow_redirects=True) as client:
-            return await main.post_callback_with_retry(client,{"job_id":"fd_redirect1"},attempts=1)
-    ok,status,_preview=asyncio.run(run())
-    assert ok is False and status==302 and len(seen)==1
+        monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://callback.example/endpoint")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await main.post_callback_with_retry(client, {"job_id": "fd_redirect1"}, attempts=3)
+    ok, status, _preview = asyncio.run(run())
+    assert ok is True and status == 200
+    assert len(seen) == 2
+    assert seen[0][0] == "POST" and seen[1][0] == "GET"
 
 
 def test_survey_standard_default_is_not_misrepresented():
@@ -798,8 +813,8 @@ def test_validate_door_extraction_schema_and_nullable_review_flags():
     assert result["doors"][0]["status"] == "fail"
     assert any("floor missing" in reason.lower() for reason in result["_review_reasons"])
     assert any("rating missing" in reason.lower() for reason in result["_review_reasons"])
-    assert any("priority_text missing" in reason.lower() for reason in result["_review_reasons"])
-    assert any("est_time_minutes missing" in reason.lower() for reason in result["_review_reasons"])
+    assert any("priority not stated" in reason.lower() for reason in result["_review_reasons"])
+    assert any("labour time not stated" in reason.lower() for reason in result["_review_reasons"])
     assert any("quantity is zero" in reason.lower() for reason in result["_review_reasons"])
     assert any("unmapped material has no custom description" in reason.lower() for reason in result["_review_reasons"])
 
@@ -885,7 +900,7 @@ def _configure_ops_test_lifespan(monkeypatch):
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
     monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
-    monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
 # v3 proactive ops and Telegram control tests
 def test_redact_ops_text_removes_deep_pii_and_credentials():
@@ -1274,3 +1289,23 @@ def test_telegram_egress_preserves_authorized_signed_storage_preview_urls(monkey
     assert "jane@example.co.uk" not in outbound["text"]
     assert buttons[1]["url"] != "https://evil.example/file?token=do-not-preserve"
     assert "do-not-preserve" not in buttons[1]["url"]
+
+
+def test_non_fail_statuses_do_not_emit_missing_priority_time_or_quantity_flags():
+    result = main.validate_door_extraction({
+        "doors": [
+            {"door_id": "D003", "floor": "Ground floor - Store", "rating": "FD60S",
+             "status": "pass", "findings": "No defect recorded", "required_works": "No remedial action",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D004", "floor": "First floor - Office 1", "rating": "FD30S",
+             "status": "no_access", "findings": "Room unavailable", "required_works": "No access",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D006", "floor": "First floor - Office 2", "rating": "FD30S",
+             "status": "not_inspected", "findings": "Inspection not undertaken", "required_works": "Not inspected",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+            {"door_id": "D010", "floor": "Basement - Electrical room", "rating": "FD60S",
+             "status": "excluded", "findings": "Possible asbestos; do not disturb", "required_works": "Safety hold",
+             "client_supplied": False, "materials": [], "page": 1, "priority_text": None, "est_time_minutes": None},
+        ]
+    })
+    assert result["_review_reasons"] == []

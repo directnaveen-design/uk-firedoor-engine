@@ -1,11 +1,19 @@
 import json
 from decimal import Decimal
 from pathlib import Path
+
 import catalog
 import main
+import pytest
 from app.ops import proactive_alerts as alerts
 from app.security.pii_scrubber import scrub_text
 from generators import get_door_materials
+
+
+@pytest.fixture(autouse=True)
+def _legacy_track2_mode_for_existing_regressions(monkeypatch):
+    monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", True)
+    monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
 FIXTURES = Path(__file__).parent / "golden_fixtures"
 def fixture(name):
@@ -13,7 +21,7 @@ def fixture(name):
 
 def test_digital_standard_golden_uses_real_engine_and_decimal_catalog_totals():
     data=fixture("digital_standard_survey.json")
-    failed,passed,no_access,excluded,_=main.process_extracted_doors(data["doors"])
+    failed,passed,no_access,not_inspected,excluded,_=main.process_extracted_doors(data["doors"])
     assert {d["rating"] for d in failed} >= {"FD30S","FD60S"}
     assert len(passed)==1 and len(no_access)==1 and not excluded
     assert {d["door_id"] for d in failed}.isdisjoint({d["door_id"] for d in passed+no_access})
@@ -36,8 +44,8 @@ def test_unknown_hardware_is_unmapped_and_never_silently_zero_priced():
     assert len(failed)==1 and failed[0]["is_unmapped"] is True
     materials=get_door_materials(failed[0])
     assert len(materials)==1 and materials[0]["is_unmapped"] is True
-    assert "UNMAPPED" in materials[0]["part_needed"] and materials[0]["unit_cost_gbp"]==0.0
-    assert failed[0]["total_parts_gbp"]==0.0
+    assert "UNMAPPED" in materials[0]["part_needed"] and materials[0]["unit_cost_gbp"] is None
+    assert failed[0]["total_parts_gbp"] is None
     assert "Manual Trade Quote Required" in materials[0]["part_needed"]
 
 def test_adversarial_prompt_injection_cannot_override_catalog_and_pii_is_scrubbed():

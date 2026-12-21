@@ -75,16 +75,25 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     if "hourly_rate" in rates and "labour_rate_gbp" not in rates:
         rates["labour_rate_gbp"] = rates.pop("hourly_rate")
     rates.update({k: v for k, v in adjustments.items() if k == "labour_rate_gbp"})
-    parsed = validate_rates({
-        "labour_rate_gbp": rates.get("labour_rate_gbp", 55),
-        "material_markup": rates.get("material_markup", 0),
-        "vat_rate": rates.get("vat_rate", 0),
-        "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee", 0)),
-    })
+    # Validate every supplied value before deciding whether the rate card is incomplete.
+    # This ensures a negative/NaN/Infinity value cannot be hidden by a different missing field.
+    supplied = {
+        "labour_rate_gbp": rates.get("labour_rate_gbp"),
+        "material_markup": rates.get("material_markup"),
+        "vat_rate": rates.get("vat_rate"),
+        "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee")),
+    }
+    supplied = {key: value for key, value in supplied.items() if value not in (None, "")}
+    parsed = validate_rates(supplied)
+    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate", "site_fee_gbp")
+    missing_rates = [field for field in required_rate_fields if rates.get(field, rates.get("site_fee") if field == "site_fee_gbp" else None) in (None, "")]
+    if missing_rates:
+        return {"status": "HOLD_NO_RATE", "reason": "Approved contractor rates are missing",
+                "missing_rate_fields": missing_rates}
     labour_rate = parsed["labour_rate_gbp"]
     markup = parsed.get("material_markup", Decimal("0"))
     vat_rate = parsed.get("vat_rate", Decimal("0"))
-    site_fee = parsed.get("site_fee_gbp", Decimal("0"))
+    site_fee = parsed["site_fee_gbp"]
     sku_overrides = adjustments.get("contractor_sku_overrides") or {}
     labour_minutes = 0
     material_base = Decimal("0.00")
@@ -97,12 +106,32 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         for material in materials:
             code = str(material.get("part_code") or "")
             if material.get("is_unmapped") or code.upper() == "UNMAPPED":
-                return {"status": "HOLD_UNMAPPED", "reason": "Unmapped material prevents quote release"}
-            qty = int(material.get("qty", 1))
-            if qty < 0:
-                raise ValueError("Material quantity must be non-negative")
+                return {"status": "HOLD_UNMAPPED", "quote_blocked": True, "reason": "Unmapped material prevents quote release"}
+            raw_qty = material.get("qty")
+            try:
+                qty_decimal = Decimal(str(raw_qty))
+            except (InvalidOperation, ValueError, TypeError):
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material quantity is missing or invalid; manual specification review is required",
+                }
+            if not qty_decimal.is_finite() or qty_decimal <= 0 or qty_decimal != qty_decimal.to_integral_value():
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material quantity is missing or invalid; manual specification review is required",
+                }
+            qty = int(qty_decimal)
+            raw_unit_cost = material.get("unit_cost_gbp", material.get("unit_price_gbp"))
+            if raw_unit_cost is None or raw_unit_cost == "":
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material unit cost is missing; approved trade pricing is required",
+                }
             sku = sku_overrides.get(code, code)
-            unit = money(material.get("unit_cost_gbp", material.get("unit_price_gbp", 0)))
+            unit = money(raw_unit_cost)
             line = (unit * qty).quantize(MONEY, rounding=ROUND_HALF_UP)
             material_base += line
             lines.append({"door_id": door_id, "part_code": sku, "qty": qty,

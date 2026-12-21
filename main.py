@@ -28,7 +28,9 @@ import sentry_sdk
 from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
-from generators import generate_excel_pack, generate_prework_pdf
+from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prework_pdf,
+                         generate_client_tender_schedule, generate_client_tender_pack_pdf)
+from app.engine.deterministic_parser import parse_source_bytes
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
 from app.engine.api import router as engine_hardening_router
@@ -36,7 +38,7 @@ from app.ops.intelligence import (parse_command as ops_parse_command, resolve_sc
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
     CHUNK_CONCURRENCY,
-    MAX_NVIDIA_MODELS,
+    MAX_NVIDIA_MODELS,  # Retained for dormant Track 2 NVIDIA adapter; never called in the active chain.
     compute_pdf_sha256,
     count_scanned_pages,
     apply_trial_cap,
@@ -67,6 +69,7 @@ GEMINI_API_KEYS = list(dict.fromkeys(
     k for k in ([GEMINI_PAID_API_KEY] + _extra_gemini_numbered + _extra_gemini_csv) if k
 ))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+PRODUCTION_AI_ENABLED = os.getenv("PRODUCTION_AI_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
 DEEPSEEK_ENABLED = os.getenv("DEEPSEEK_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
 DEEPSEEK_API_KEYS = []
@@ -141,8 +144,8 @@ def validate_runtime_config():
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
     if len(WEBHOOK_SECRET) < 32:
         raise RuntimeError("WEBHOOK_SECRET / INTERNAL_WEBHOOK_SECRET must be at least 32 characters long.")
-    if not NVIDIA_API_KEY and not GEMINI_API_KEYS:
-        raise RuntimeError("At least one approved AI provider key (NVIDIA_API_KEY or Gemini API key) must be configured.")
+    if PRODUCTION_AI_ENABLED and not GEMINI_API_KEYS:
+        raise RuntimeError("PRODUCTION_AI_ENABLED=true requires an approved Gemini API key.")
 
 
 @asynccontextmanager
@@ -165,16 +168,24 @@ app.include_router(engine_hardening_router)
 
 class ProcessJobRequest(BaseModel):
     job_id: str = Field(..., max_length=70)
+    customer_id: str | None = Field(default=None, max_length=128)
+    profile_version: str | None = Field(default=None, max_length=100)
+    pricing_basis: Literal["ELEMENTAL_BUILDUP", "COMPOSITE_SOR"] | None = None
+    standard_version: str | None = Field(default=None, max_length=100)
+    source_format: Literal["pdf", "csv", "xlsx"] = "pdf"
+    vat_treatment: str | None = Field(default=None, max_length=40)
+    cis_mentioned: bool = False
+    include_internal_qs: bool = False
+    include_bom_joiner: bool = False
+    is_test: bool = False
     gmail_thread_id: str = Field(default="", max_length=256)
     sender_email: str = Field(default="", max_length=320)
     client_name: str = Field(default="UK Fire Contractor", max_length=200)
     building_name: str = Field(default="Commercial Site", max_length=240)
-    hourly_rate: float = 55.0
-    material_markup: float = 0.15
-    site_fee: float = 0.0
-    vat_rate: float = 0.20
-    standard_version: str = Field(default="BS 8214:2026", max_length=100)
-    raw_pdf_path: str = Field(default="", max_length=512)
+    hourly_rate: float | None = None
+    material_markup: float | None = None
+    site_fee: float | None = None
+    vat_rate: float | None = None
     email_text: str = Field(default="", max_length=12000)
     is_trial: bool = False
     deepseek_data_consent: bool = False
@@ -189,25 +200,33 @@ class ProcessJobRequest(BaseModel):
         return cleaned
 
     @_field_validator("hourly_rate")
-    def check_hourly_rate(cls, v: float) -> float:
+    def check_hourly_rate(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
         if not math.isfinite(v) or v <= 0 or v > 500:
             raise ValueError("hourly_rate must be finite and within (0, 500]")
         return float(v)
 
     @_field_validator("material_markup")
-    def check_markup(cls, v: float) -> float:
+    def check_markup(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
         if not math.isfinite(v) or v < 0 or v > 1.0:
             raise ValueError("material_markup must be finite and within [0, 1.0]")
         return float(v)
 
     @_field_validator("vat_rate")
-    def check_vat(cls, v: float) -> float:
+    def check_vat(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
         if not math.isfinite(v) or v < 0 or v > 0.50:
             raise ValueError("vat_rate must be finite and within [0, 0.50]")
         return float(v)
 
     @_field_validator("site_fee")
-    def check_site_fee(cls, v: float) -> float:
+    def check_site_fee(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
         if not math.isfinite(v) or v < 0 or v > 50000:
             raise ValueError("site_fee must be finite and within [0, 50000]")
         return float(v)
@@ -526,10 +545,15 @@ async def _iter_file_chunks(file_obj, chunk_size: int = 65536):
 
 def safe_error_summary(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"{type(exc).__name__}: HTTP {exc.response.status_code}"
-    if isinstance(exc, ValueError) and str(exc).startswith(("ZeroDoorsError:", "PDFValidationError:", "ScannedPDFError:")):
-        return redact_sensitive(str(exc))[:250]
-    return f"{type(exc).__name__}: {redact_sensitive(str(exc))[:200]}"
+        return f"HTTPStatusError: HTTP {exc.response.status_code}"
+    raw = redact_sensitive(str(exc or "")).strip()
+    # Avoid RuntimeError: RuntimeError: ... when an exception embeds its own type prefix.
+    prefix = f"{type(exc).__name__}:"
+    while raw.lower().startswith(prefix.lower()):
+        raw = raw[len(prefix):].strip()
+    if isinstance(exc, ValueError) and raw.startswith(("ZeroDoorsError:", "PDFValidationError:", "ScannedPDFError:", "SurveyValidationError:")):
+        return raw[:250]
+    return f"{type(exc).__name__}: {raw[:200]}"
 
 
 async def post_callback_with_retry(
@@ -538,33 +562,49 @@ async def post_callback_with_retry(
     attempts: int = 3,
     timeout: float = 60.0,
 ) -> tuple[bool, int, str]:
-    """Retry callbacks without following redirects; only explicit {ok:true} confirms delivery."""
-    attempts = max(1, min(int(attempts), 5))
+    """Send one POST and, only for a validated Apps Script 302, one GET acknowledgement."""
+    del attempts  # A callback is at-most-once; never repeat the POST on ambiguous outcomes.
+    payload = dict(payload or {})
+    if not payload.get("idempotency_key"):
+        event_key = f"{payload.get('job_id', '')}|{payload.get('event_type', '')}|{payload.get('pdf_path', '')}|{payload.get('xlsx_path', '')}"
+        payload["idempotency_key"] = hashlib.sha256(event_key.encode("utf-8")).hexdigest()
     last_code = 0
     last_preview = ""
-    for index in range(attempts):
-        try:
-            response = await client.post(
-                N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=False
-            )
+    try:
+        response = await client.post(
+            N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=False
+        )
+        last_code = response.status_code
+        last_preview = redact_sensitive((response.text or "").strip())[:300]
+        if response.status_code == 302:
+            location = response.headers.get("location", "")
+            try:
+                target = urlsplit(location)
+                valid_target = (
+                    target.scheme.lower() == "https"
+                    and target.hostname is not None
+                    and target.hostname.lower() == "script.googleusercontent.com"
+                    and target.port in (None, 443)
+                    and target.username is None
+                    and target.password is None
+                    and bool(target.path)
+                )
+            except ValueError:
+                valid_target = False
+            if not valid_target:
+                return False, last_code, "callback_unconfirmed: redirect target rejected"
+            response = await client.get(location, timeout=timeout, follow_redirects=False)
             last_code = response.status_code
             last_preview = redact_sensitive((response.text or "").strip())[:300]
-            if response.status_code < 400:
-                try:
-                    data = response.json()
-                    if isinstance(data, dict) and data.get("ok") is True:
-                        return True, last_code, last_preview
-                except (ValueError, json.JSONDecodeError):
-                    pass
-            if 400 <= response.status_code < 500 and response.status_code != 429:
-                return False, last_code, last_preview
-        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
-            last_code = 0
-            last_preview = safe_error_summary(exc)[:300]
-        if index < attempts - 1:
-            await asyncio.sleep(3 * (index + 1))
-    return False, last_code, last_preview
-
+        if response.status_code < 200 or response.status_code >= 300:
+            return False, last_code, last_preview
+        try:
+            data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            return False, last_code, last_preview
+        return (True, last_code, last_preview) if isinstance(data, dict) and data.get("ok") is True else (False, last_code, last_preview)
+    except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+        return False, 0, safe_error_summary(exc)[:300]
 
 async def _record_delivery_success_nonfatal(client: httpx.AsyncClient, job_id: str) -> bool:
     """Record success best-effort; a later DB failure can never reverse confirmed delivery."""
@@ -592,6 +632,8 @@ async def deliver_success_callback(
     """Set the success latch immediately after callback confirmation and before DB logging."""
     success_payload = dict(payload)
     success_payload["event_type"] = "delivery_success"
+    key_material = f"{success_payload.get('job_id', '')}|delivery_success|{success_payload.get('pdf_path', '')}|{success_payload.get('xlsx_path', '')}"
+    success_payload["idempotency_key"] = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
     ok, code, preview = await post_callback_with_retry(
         client, success_payload, attempts=attempts, timeout=timeout
     )
@@ -656,20 +698,6 @@ async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dic
         json=body,
         timeout=30.0,
     )
-    if (
-        response.status_code == 400
-        and "delivery_status" in body
-        and "delivery_status" in (response.text or "").lower()
-    ):
-        # Optional column migration may not yet have been applied in Supabase.
-        body.pop("delivery_status", None)
-        response = await client.patch(
-            f"{SUPABASE_URL}/rest/v1/compliance_jobs",
-            params={"job_id": f"eq.{job_id}"},
-            headers=sb_headers(),
-            json=body,
-            timeout=30.0,
-        )
     response.raise_for_status()
 
 
@@ -776,7 +804,7 @@ def parse_llm_json(raw_text: str) -> dict:
     return parsed
 
 
-DoorStatus = Literal["pass", "fail", "no_access", "excluded"]
+DoorStatus = Literal["pass", "fail", "no_access", "not_inspected", "excluded"]
 
 
 class MaterialLine(BaseModel):
@@ -829,14 +857,20 @@ def validate_door_extraction(parsed: dict) -> dict:
         door_id = (door.get("door_id") or "").strip()
         if not door_id or door_id.lower() in {"unknown", "n/a"}:
             review_reasons.append(f"Door record {index}: missing/unknown door_id.")
-        for field in ("floor", "rating", "priority_text", "est_time_minutes"):
+        required_fields = ("floor", "rating") if door.get("status") == "fail" else ()
+        for field in required_fields:
             if door.get(field) is None:
                 review_reasons.append(f"Door {door_id or index}: {field} missing; manual review required.")
-        for material in door.get("materials") or []:
-            if material.get("qty") == 0:
-                review_reasons.append(f"Door {door_id or index}: material quantity is zero.")
-            if str(material.get("part_code") or "").upper() == "UNMAPPED" and not (material.get("custom_description") or "").strip():
-                review_reasons.append(f"Door {door_id or index}: UNMAPPED material has no custom description.")
+        if door.get("status") == "fail":
+            if door.get("priority_text") is None:
+                review_reasons.append(f"Door {door_id or index}: priority not stated; manual review required.")
+            if door.get("est_time_minutes") is None:
+                review_reasons.append(f"Door {door_id or index}: labour time not stated; verify separately.")
+            for material in door.get("materials") or []:
+                if material.get("qty") == 0:
+                    review_reasons.append(f"Door {door_id or index}: material quantity is zero.")
+                if str(material.get("part_code") or "").upper() == "UNMAPPED" and not (material.get("custom_description") or "").strip():
+                    review_reasons.append(f"Door {door_id or index}: UNMAPPED material has no custom description.")
     result["_review_reasons"] = list(dict.fromkeys(review_reasons))
     return result
 
@@ -1006,7 +1040,7 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
     """Parse untrusted email pricing hints locally; request/profile values remain authoritative."""
     defaults = {"hourly_rate": job.hourly_rate, "material_markup": job.material_markup,
                 "setup_fee_gbp": job.site_fee, "site_fee_gbp": job.site_fee,
-                "certification_fee_gbp": 0.0, "vat_rate": job.vat_rate}
+                "certification_fee_gbp": None, "vat_rate": job.vat_rate}
     safe_note = str(job.email_text or "")[:12000].replace("<", "&lt;").replace(">", "&gt;")
     wrapped_note = f"<untrusted_contractor_note>{safe_note}</untrusted_contractor_note>"
     suggestions, _ = parse_email_rates_local(wrapped_note, defaults)
@@ -1014,12 +1048,12 @@ async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJ
     hints = {key: suggestions.get(key) for key in ("hourly_rate", "material_markup", "site_fee_gbp", "certification_fee_gbp", "vat_rate") if key in detected}
     applied = {"hourly_rate": job.hourly_rate, "material_markup": job.material_markup,
                "site_fee_gbp": job.site_fee, "setup_fee_gbp": job.site_fee,
-               "certification_fee_gbp": 0.0, "vat_rate": job.vat_rate,
+               "certification_fee_gbp": None, "vat_rate": job.vat_rate,
                "email_rate_suggestions": hints}
     mismatches = []
     for key, value in (("hourly_rate", job.hourly_rate), ("material_markup", job.material_markup),
                        ("site_fee_gbp", job.site_fee), ("vat_rate", job.vat_rate)):
-        if key in hints and not math.isclose(float(hints[key]), float(value), rel_tol=0.0, abs_tol=0.005):
+        if value is not None and key in hints and not math.isclose(float(hints[key]), float(value), rel_tol=0.0, abs_tol=0.005):
             mismatches.append(key)
     if float(hints.get("certification_fee_gbp") or 0) > 0:
         mismatches.append("certification_fee_gbp")
@@ -1040,6 +1074,8 @@ async def extract_chunk_with_gemini(
     chunk_number: int = 1,
     provider_trace: list[str] | None = None,
 ) -> tuple[dict, str]:
+    if not PRODUCTION_AI_ENABLED:
+        raise RuntimeError("PRODUCTION_AI_DISABLED: deterministic Track 1 must not call external AI providers")
     catalog_text = catalog_prompt_summary()
     job_level_rule = (
         "Also extract job-level metadata from the header/cover: "
@@ -1071,7 +1107,7 @@ async def extract_chunk_with_gemini(
         "Return strict JSON:\n"
         '{"end_client_name": "...", "contractor_company": "...", "site_name": "...", "site_address": "...", '
         '"survey_date": "...", "survey_standard": "... or null", "total_doors_declared": <int or null>, '
-        '"doors": [{"door_id": "...", "floor": "...", "rating": "...", "status": "pass|fail|no_access|excluded", '
+        '"doors": [{"door_id": "...", "floor": "...", "rating": "...", "status": "pass|fail|no_access|not_inspected|excluded", '
         '"findings": "...", "required_works": "...", "priority_text": "... or null", '
         '"est_time_minutes": <int or null>, "client_supplied": false, '
         '"materials": [{"part_code": "...", "qty": <int>, "custom_description": "... or null"}], "page": <int>}]}'
@@ -1080,30 +1116,7 @@ async def extract_chunk_with_gemini(
     async with sem:
         chunk_text, sufficient_density = await asyncio.to_thread(smart_extract_text_and_density, chunk_bytes, start_page)
         chunk_has_scanned_pages = await asyncio.to_thread(count_scanned_pages, chunk_bytes) > 0
-        nvidia_transient = False
         chunk_label = f"Chunk {chunk_number} (page {start_page})"
-        if NVIDIA_API_KEY and sufficient_density and not chunk_has_scanned_pages:
-            started = time.perf_counter()
-            try:
-                parsed, provider = await call_nvidia_json(
-                    client,
-                    f"{prompt}\n\n<DATA>\n{re.sub(r'</?DATA>', '[DATA]', chunk_text, flags=re.IGNORECASE)}\n</DATA>",
-                    timeout=180.0,
-                )
-                elapsed = time.perf_counter() - started
-                if provider_trace is not None:
-                    provider_trace.append(f"{chunk_label}: {provider} ({elapsed:.1f}s).")
-                return parsed, f"{provider} ({elapsed:.1f}s)"
-            except Exception as nvidia_exc:
-                nvidia_transient = _is_transient_provider_failure(nvidia_exc)
-                if provider_trace is not None:
-                    provider_trace.append(f"{chunk_label}: NVIDIA → {_format_provider_failure(nvidia_exc)}.")
-                sentry_breadcrumb(
-                    f"NVIDIA tier failed for {chunk_label}",
-                    category="ai.failover",
-                    level="warning" if nvidia_transient else "error",
-                    data={"provider": "NVIDIA", "chunk": chunk_number, "start_page": start_page, "transient": nvidia_transient},
-                )
 
         gemini_exc = None
         if GEMINI_API_KEYS:
@@ -1140,7 +1153,7 @@ async def extract_chunk_with_gemini(
         if (
             sufficient_density
             and not chunk_has_scanned_pages
-            and nvidia_transient
+            and False  # DeepSeek is locked off; retained as a disabled Track 2 module.
             and gemini_exc is not None
             and _is_transient_provider_failure(gemini_exc)
             and _deepseek_is_allowed(job)
@@ -1160,9 +1173,7 @@ async def extract_chunk_with_gemini(
 
         if gemini_exc is not None:
             raise gemini_exc
-        if sufficient_density and not NVIDIA_API_KEY:
-            raise ValueError("Text-rich PDF chunk has no configured primary NVIDIA provider.")
-        raise ValueError("ScannedPDFError: Insufficient selectable text in PDF chunk and no Gemini vision key configured.")
+        raise ValueError("ScannedPDFError: Insufficient selectable text in PDF chunk and no Gemini API key configured.")
 
 def parse_strict_bool(val, default: bool = False) -> bool:
     if isinstance(val, bool):
@@ -1221,6 +1232,8 @@ def normalize_status(raw_status: str) -> str:
         return "excluded"
     if s in ("no_access", "noaccess", "unable_to_access", "locked_no_access"):
         return "no_access"
+    if s in ("not_inspected", "notinspected", "not_checked", "inspection_not_done"):
+        return "not_inspected"
     if s in ("pass", "passed", "compliant", "ok"):
         return "pass"
     return "fail"
@@ -1338,7 +1351,7 @@ def is_excluded_door(status: str, findings: str, req_works: str) -> tuple[bool, 
     combined = f"{findings} {req_works}".lower()
     # Unconditional safety / quarantine holds (always excluded regardless of carpentry notes)
     if re.search(
-        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantine|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned)\b",
+        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantine|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned|steel\s+door(?:s)?(?:\s+(?:only|replacement|leaf))?)\b",
         combined,
     ):
         return True, False
@@ -1384,7 +1397,7 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
         for index, item in enumerate(raw_mats, 1):
             if not isinstance(item, dict):
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":1,"custom_description":f"Malformed material entry {index} — not a part object"})
+                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Malformed material entry {index} — not a part object"})
                 continue
             desc = str(item.get("custom_description") or item.get("part_needed") or "").strip()
             code = str(item.get("part_code") or "").strip().upper()
@@ -1392,19 +1405,19 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                 code = "UNMAPPED"
             if not code and not desc:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":1,"custom_description":f"Malformed material entry {index} — missing code and description"})
+                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Malformed material entry {index} — missing code and description"})
                 continue
             if code == "NO_PARTS_REQ":
                 continue
             qty, bad = parse_strict_positive_int(item.get("qty"))
             if bad or qty is None:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":1,"custom_description":f"Invalid quantity for {desc or code}"})
+                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Invalid quantity for {desc or code}"})
             else:
                 items.append({"part_code":code,"qty":qty,"custom_description":desc})
     elif raw_mats is not None and not isinstance(raw_mats, list):
         invalid_qty = True
-        items.append({"part_code":"UNMAPPED","qty":1,"custom_description":"Malformed materials field — expected list"})
+        items.append({"part_code":"UNMAPPED","qty":None,"custom_description":"Malformed materials field — expected list"})
     elif d.get("part_code") or d.get("part_needed"):
         code = str(d.get("part_code") or "").strip().upper()
         desc = str(d.get("custom_description") or d.get("part_needed") or "").strip()
@@ -1414,7 +1427,7 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
         if code and code != "NO_PARTS_REQ":
             if bad or qty is None:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":1,"custom_description":f"Invalid quantity for {desc or code}"})
+                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Invalid quantity for {desc or code}"})
             else:
                 items.append({"part_code":code,"qty":qty,"custom_description":desc})
     doorsets=[item for item in items if item["part_code"] in DOORSET_CODES]
@@ -1527,11 +1540,12 @@ def estimate_standard_labour_mins(mats: list[dict]) -> int:
     return max(30, min(total, 600))
 
 
-def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, list[str]]:
+def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, list, list[str]]:
     seen_keys = set()
     seen_door_page = {}  # (norm_id, norm_floor, page) -> failed door record (None = pass/no_access/excluded)
     passed_doors = []
     no_access_doors = []
+    not_inspected_doors = []
     excluded_doors = []
     failed_doors = []
     processing_warnings = []
@@ -1568,7 +1582,11 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         findings = str(d.get("findings") or "").strip() or "Unspecified finding"
         req_works = str(d.get("required_works") or "").strip() or findings
         raw_prio = str(d.get("priority_text") or "").strip()
-        prio, prio_note = map_priority_deterministic(raw_prio, findings, req_works)
+        prio, prio_note = (
+            (raw_prio or "Not stated", "")
+            if not PRODUCTION_AI_ENABLED
+            else map_priority_deterministic(raw_prio, findings, req_works)
+        )
         client_claimed = parse_strict_bool(d.get("client_supplied"), False)
         affirmative_client_supply = _has_affirmative_client_supply(findings, req_works)
         client_supplied = client_claimed and affirmative_client_supply
@@ -1580,17 +1598,34 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         raw_materials, invalid_qty_flag, cs_conflict_flag = normalize_raw_materials(d, client_supplied)
         if cs_conflict_flag:
             client_supplied = False
-        missing_categories = [] if client_supplied else _missing_required_material_categories(req_works, raw_materials)
+        missing_categories = (
+            [] if (client_supplied or not PRODUCTION_AI_ENABLED)
+            else _missing_required_material_categories(req_works, raw_materials)
+        )
         for category in missing_categories:
-            raw_materials.append({"part_code":"UNMAPPED","qty":1,"custom_description":f"Missing required {category} material specification"})
+            raw_materials.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Missing required {category} material specification"})
 
         per_door_mats: list[list[dict]] = [[] for _ in range(count)]
         qty_split_warn = False
         for rm in raw_materials:
+            code = rm["part_code"]
+            if rm.get("qty") is None:
+                # Preserve the unresolved line on every expanded door without
+                # fabricating a quantity or price to make the schedule look complete.
+                for idx in range(count):
+                    per_door_mats[idx].append({
+                        "part_code": "UNMAPPED",
+                        "part_needed": f"UNMAPPED: {rm.get('custom_description') or 'Specification / quantity required'}",
+                        "unit": "Item",
+                        "qty": None,
+                        "unit_cost_gbp": None,
+                        "line_total_gbp": None,
+                        "is_unmapped": True,
+                    })
+                continue
             q_dist, split_warn = distribute_qty(rm["qty"], count)
             if split_warn:
                 qty_split_warn = True
-            code = rm["part_code"]
             for idx in range(count):
                 if q_dist[idx] <= 0:
                     continue
@@ -1614,8 +1649,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_needed": f"UNMAPPED: {custom_desc}",
                         "unit": "Item",
                         "qty": q_dist[idx],
-                        "unit_cost_gbp": 0.0,
-                        "line_total_gbp": 0.0,
+                        "unit_cost_gbp": None,
+                        "line_total_gbp": None,
                         "is_unmapped": True,
                     })
 
@@ -1626,7 +1661,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             page_key = (norm_key(single_id), norm_key(floor), page_num)
             if not single_id.startswith("Unknown-") and page_key in seen_door_page:
                 existing_failed = seen_door_page[page_key]
-                would_be_failed = (not excluded_flag) and status not in ("pass", "no_access")
+                would_be_failed = (not excluded_flag) and status not in ("pass", "no_access", "not_inspected")
                 if existing_failed is not None and would_be_failed:
                     est_m_new = mins_per_door[idx]
                     has_time_new = est_m_new is not None and est_m_new > 0
@@ -1635,7 +1670,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "remedial_action": req_works,
                         "materials": per_door_mats[idx],
                         "has_est_time": has_time_new,
-                        "labour_mins": est_m_new if has_time_new else estimate_standard_labour_mins(per_door_mats[idx]),
+                        "labour_mins": est_m_new if has_time_new else (None if not PRODUCTION_AI_ENABLED else estimate_standard_labour_mins(per_door_mats[idx])),
                     }
                     if merge_same_page_failed_door(existing_failed, new_candidate, estimate_standard_labour_mins):
                         # New distinct materials/findings merged into the existing record
@@ -1659,6 +1694,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "floor": floor,
                     "rating": rating,
                     "reason": f"{findings} — {req_works}".strip(" —"),
+                    "status": "excluded",
                     "page": page_num,
                 })
                 seen_door_page[page_key] = None
@@ -1669,7 +1705,15 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "floor": floor,
                     "rating": rating,
                     "findings": findings,
+                    "status": "no_access",
                     "page": page_num,
+                })
+                seen_door_page[page_key] = None
+                continue
+            if status == "not_inspected":
+                not_inspected_doors.append({
+                    "door_id": single_id, "floor": floor, "rating": rating,
+                    "findings": findings, "status": "not_inspected", "page": page_num,
                 })
                 seen_door_page[page_key] = None
                 continue
@@ -1678,6 +1722,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "door_id": single_id,
                     "floor": floor,
                     "rating": rating,
+                    "status": "pass",
                     "page": page_num,
                 })
                 seen_door_page[page_key] = None
@@ -1691,18 +1736,12 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             if client_supply_unverified and idx == 0:
                 processing_warnings.append(f"Door {single_id}: client_supplied=true lacked affirmative source wording — treated as contractor-supplied until verified.")
             if missing_categories and idx == 0:
-                processing_warnings.append(f"Door {single_id}: required materials missing for {', '.join(missing_categories)} — UNMAPPED £0 quote block applied.")
+                processing_warnings.append(f"Door {single_id}: required materials missing for {', '.join(missing_categories)} — unpriced UNMAPPED quote block applied.")
             if invalid_qty_flag:
-                processing_warnings.append(f"Door {single_id}: malformed material entry or invalid/fractional quantity — blocking UNMAPPED row added.")
-                mats.append({
-                    "part_code": "UNMAPPED",
-                    "part_needed": "UNMAPPED: Invalid/Fractional Quantity Item",
-                    "unit": "Item",
-                    "qty": 1,
-                    "unit_cost_gbp": 0.0,
-                    "line_total_gbp": 0.0,
-                    "is_unmapped": True,
-                })
+                processing_warnings.append(
+                    f"Door {single_id}: malformed material entry or invalid/fractional quantity — "
+                    "blocking UNMAPPED row retained with quantity and price unstated."
+                )
             if qty_split_warn:
                 if idx == 0:
                     processing_warnings.append(f"Grouped doors ({raw_id}): total material qty < door count — verify per-door vs shared qty.")
@@ -1711,9 +1750,9 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_code": "UNMAPPED",
                         "part_needed": f"UNMAPPED: Verify per-door qty from group ({raw_id})",
                         "unit": "Item",
-                        "qty": 1,
-                        "unit_cost_gbp": 0.0,
-                        "line_total_gbp": 0.0,
+                        "qty": None,
+                        "unit_cost_gbp": None,
+                        "line_total_gbp": None,
                         "is_unmapped": True,
                     })
 
@@ -1722,16 +1761,16 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 processing_warnings.append(f"Door {single_id}: failed door has no extracted materials — verify if parts are required.")
                 mats.append({
                     "part_code": "UNMAPPED",
-                    "part_needed": "UNMAPPED: Missing Material Specification — Estimator Verification Required",
+                    "part_needed": "UNMAPPED — spec required",
                     "unit": "Item",
-                    "qty": 1,
-                    "unit_cost_gbp": 0.0,
-                    "line_total_gbp": 0.0,
+                    "qty": None,
+                    "unit_cost_gbp": None,
+                    "line_total_gbp": None,
                     "is_unmapped": True,
                 })
 
             door_has_unmapped = any(m["is_unmapped"] for m in mats)
-            total_parts_gbp = round(sum(m["line_total_gbp"] for m in mats), 2)
+            total_parts_gbp = None if door_has_unmapped else round(sum(float(m.get("line_total_gbp") or 0) for m in mats), 2)
 
             if client_supplied or not mats:
                 primary_code = "NO_PARTS_REQ"
@@ -1745,12 +1784,15 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 primary_desc = primary["part_needed"]
                 primary_qty = primary["qty"]
                 primary_unit_cost = primary["unit_cost_gbp"]
-                materials_summary = "; ".join(f"{m['qty']}x {m['part_needed']}" for m in mats)
+                materials_summary = "; ".join(
+                    f"{m['qty']}x {m['part_needed']}" if m.get("qty") is not None else str(m["part_needed"])
+                    for m in mats
+                )
 
             est_m = mins_per_door[idx]
             has_explicit_time = est_m is not None and est_m > 0
             if not has_explicit_time:
-                est_m = estimate_standard_labour_mins(mats)
+                est_m = None if not PRODUCTION_AI_ENABLED else estimate_standard_labour_mins(mats)
             labour_manual_review = any(
                 bool(PARTS_CATALOG.get(str(material.get("part_code") or "").upper(), {}).get("labour_review_required"))
                 for material in mats
@@ -1758,13 +1800,14 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             if labour_manual_review and idx == 0:
                 processing_warnings.append(f"Door {single_id}: catalogue item requires manual labour-time confirmation before quote approval.")
             remedial_base = f"[Per-Door Split — fit ONLY quantities in Proposed Materials] {req_works}" if count > 1 else req_works
-            notes = [n for n in (prio_note, "" if has_explicit_time else "std UK labour est.", "manual labour time required" if labour_manual_review else "") if n]
+            notes = [n for n in (prio_note, "" if has_explicit_time else ("labour time not supplied" if not PRODUCTION_AI_ENABLED else "std UK labour est."), "manual labour time required" if labour_manual_review else "") if n]
             remedial_display = f"{remedial_base} ({'; '.join(notes)})" if notes else remedial_base
 
             new_failed_record = {
                 "door_id": single_id,
                 "floor": floor,
                 "rating": rating,
+                "status": "fail",
                 "defect": findings,
                 "remedial_action": remedial_display,
                 "part_code": primary_code,
@@ -1775,6 +1818,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 "materials_summary": materials_summary,
                 "total_parts_gbp": total_parts_gbp,
                 "labour_mins": est_m,
+                "inferred_labour_mins": None,
                 "has_est_time": has_explicit_time,
                 "labour_manual_review": labour_manual_review,
                 "is_unmapped": door_has_unmapped,
@@ -1785,7 +1829,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             failed_doors.append(new_failed_record)
             seen_door_page[page_key] = new_failed_record
 
-    return failed_doors, passed_doors, no_access_doors, excluded_doors, processing_warnings
+    return failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, processing_warnings
 
 
 def resolve_standard_label(survey_std: str | None, fallback_std: str | None = None) -> str:
@@ -1881,6 +1925,120 @@ def sanitize_telegram_xray_details(details):
         elif "AI PROVIDER / SPEED TRAIL:" in upper:
             safe.append("AI provider trail recorded in secured job artefacts.")
     return list(dict.fromkeys(safe)) or ["Door-level survey details remain in secured job artefacts; no raw door or defect PII is sent to Telegram."]
+
+
+
+def run_track1_client_output_audit(
+    xlsx_path: str,
+    pdf_path: str,
+    building_info: dict,
+    failed_doors: list,
+    excluded_doors: list,
+    commercial: dict,
+    provider_trail: list,
+    total_pages: int,
+    scanned_pages: int,
+) -> dict:
+    """Independent static-file audit for Track 1. No network or AI dependency."""
+    details: list[str] = []
+    excel_errors: list[str] = []
+    pdf_errors: list[str] = []
+    expected_statuses = {"PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"}
+    counts = {
+        "PASS": int(building_info.get("passed_count") or 0),
+        "FAIL": len(failed_doors),
+        "NO ACCESS": int(building_info.get("no_access_count") or 0),
+        "NOT INSPECTED": int(building_info.get("not_inspected_count") or 0),
+        "EXCLUDED": len(excluded_doors),
+    }
+    try:
+        workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
+        if workbook.sheetnames != ["Client_Tender_Schedule"]:
+            excel_errors.append("Client workbook is not a single-sheet client schedule.")
+        for sheet in workbook.worksheets:
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.data_type == "f":
+                        excel_errors.append(f"Client workbook contains a formula at {sheet.title}!{cell.coordinate}.")
+                    if getattr(cell, "hyperlink", None):
+                        excel_errors.append(f"Client workbook contains an external hyperlink at {cell.coordinate}.")
+        values = [str(cell.value or "") for sheet in workbook.worksheets for row in sheet.iter_rows() for cell in row]
+        joined = "\n".join(values)
+        if "Indicative remedial action (for QS review)" not in joined:
+            excel_errors.append("Client schedule remedial action header is missing.")
+        if STAGE1_BOUNDARY_TEXT not in joined:
+            excel_errors.append("Exact Stage 1 boundary wording is missing from client schedule.")
+        if "https://tally.so/r/BEdLx4" in joined:
+            excel_errors.append("Forbidden Tally link found in client schedule.")
+        actual_statuses = {str(v).upper() for v in values} & expected_statuses
+        if actual_statuses != expected_statuses:
+            excel_errors.append("Client schedule does not show all five distinct door statuses.")
+        status_col = []
+        for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=4, max_col=4, values_only=True):
+            if row[0] is not None and str(row[0]).upper() in expected_statuses:
+                status_col.append(str(row[0]).upper())
+        actual_counts = {status: status_col.count(status) for status in expected_statuses}
+        for status, expected_count in counts.items():
+            if actual_counts.get(status, 0) != expected_count:
+                excel_errors.append(f"Client schedule count mismatch for {status}: expected {expected_count}, actual {actual_counts.get(status, 0)}.")
+        workbook.close()
+    except Exception as exc:
+        excel_errors.append(f"Client workbook open/inspection failed: {type(exc).__name__}")
+    try:
+        reader = PdfReader(pdf_path)
+        if not reader.pages:
+            pdf_errors.append("Client PDF contains no pages.")
+        pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        normalized = " ".join(pdf_text.split())
+        if " ".join(STAGE1_BOUNDARY_TEXT.split()) not in normalized:
+            pdf_errors.append("Exact Stage 1 boundary wording is missing from PDF footer.")
+        if "Indicative remedial action (for QS review)" not in pdf_text:
+            pdf_errors.append("Client PDF remedial action header is missing.")
+        if "https://tally.so/r/BEdLx4" in pdf_text:
+            pdf_errors.append("Forbidden Tally link found in PDF.")
+        for internal_field in ("profile_confirmed", "est_time_minutes", "priority_text"):
+            if internal_field in pdf_text:
+                pdf_errors.append(f"Internal field name leaked into client PDF: {internal_field}.")
+        if reader.metadata is None or not reader.metadata.title or not reader.metadata.author:
+            pdf_errors.append("Client PDF metadata Title/Author is missing.")
+    except Exception as exc:
+        pdf_errors.append(f"Client PDF open/inspection failed: {type(exc).__name__}")
+    integrity_pass = not excel_errors and not pdf_errors
+    hold_no_rate = bool(building_info.get("hold_no_rate"))
+    unmapped_count = sum(1 for door in failed_doors if door.get("is_unmapped"))
+    quote_blocked = hold_no_rate or unmapped_count > 0
+    review_reasons = []
+    if hold_no_rate:
+        review_reasons.append("No approved contractor rate profile supplied; quote held.")
+    if unmapped_count:
+        review_reasons.append(f"{unmapped_count} failed door(s) need a written specification before catalogue mapping.")
+    if excluded_doors:
+        review_reasons.append(f"{len(excluded_doors)} safety / excluded door(s) remain quarantined.")
+    if not integrity_pass:
+        review_reasons.extend(excel_errors + pdf_errors)
+    review_reasons = list(dict.fromkeys(review_reasons))[:10]
+    details.extend([
+        f"TRACK 1 FILE INTEGRITY: {'PASS' if integrity_pass else 'FAIL'} (XLSX {'PASS' if not excel_errors else 'FAIL'}; PDF {'PASS' if not pdf_errors else 'FAIL'}).",
+        f"DOOR STATUS COUNTS: PASS {counts['PASS']} | FAIL {counts['FAIL']} | NO ACCESS {counts['NO ACCESS']} | NOT INSPECTED {counts['NOT INSPECTED']} | EXCLUDED {counts['EXCLUDED']}.",
+        f"QUOTE GATE: {'HOLD_NO_RATE' if hold_no_rate else ('QUOTE BLOCKED' if quote_blocked else 'RATE PROFILE PRESENT')}.",
+        f"UNMAPPED SPECIFICATION LINES: {unmapped_count}.",
+    ])
+    details.extend(f"OUTPUT CHECK FAILURE: {item}" for item in (excel_errors + pdf_errors)[:6])
+    details = details[:10]
+    return {
+        "risk": "🔴 OUTPUT INTEGRITY HOLD" if not integrity_pass else ("🔴 QUOTE BLOCKED" if quote_blocked else "🟢 CLEAN"),
+        "integrity_pass": integrity_pass,
+        "excel_integrity": not excel_errors,
+        "pdf_integrity": not pdf_errors,
+        "quote_blocked": quote_blocked,
+        "needs_review": bool(review_reasons) or not integrity_pass,
+        "review_reasons": review_reasons,
+        "unmapped_count": unmapped_count,
+        "wpu": int(total_pages) + int(scanned_pages),
+        "planned_slots": 1,
+        "hybrid_multiplier": 1.0 if total_pages else 0.0,
+        "details": details,
+    }
 
 
 def run_predraft_xray_audit(
@@ -2113,7 +2271,7 @@ def _plain_failure_cause(exc: Exception, stage: str) -> str:
         return "Apps Script did not confirm draft creation; check its execution log before retrying to avoid duplicate drafts."
     if isinstance(exc, httpx.HTTPStatusError):
         return f"A remote service returned HTTP {exc.response.status_code} during {stage}; inspect the service log and retry only after checking job status."
-    return f"{type(exc).__name__} occurred during {stage}: {safe_error_summary(exc)}"
+    return f"{safe_error_summary(exc)} (stage: {stage})"
 
 
 
@@ -2147,10 +2305,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 parse_mode="HTML",
             )
             sentry_breadcrumb("Job claimed for processing", category="pipeline")
-            stage = "DOWNLOAD_PDF"
-            current_location = f"Downloading raw-surveys/{job.job_id}/survey.pdf."
-            # Server-derived storage path strictly bound to validated job_id (streamed with size cap)
-            server_pdf_path = f"{job.job_id}/survey.pdf"
+            stage = "DOWNLOAD_SURVEY"
+            current_location = f"Downloading raw-surveys/{job.job_id}/survey.{job.source_format}."
+            # Server-derived storage path strictly bound to validated job_id and enumerated format.
+            server_pdf_path = f"{job.job_id}/survey.{job.source_format}"
             downloaded_bytes = 0
             pdf_hasher = hashlib.sha256()
             with tempfile.TemporaryFile(mode="w+b") as download_file:
@@ -2163,63 +2321,110 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     dl_resp.raise_for_status()
                     content_length = dl_resp.headers.get("content-length")
                     if content_length and content_length.isdigit() and int(content_length) > MAX_PDF_BYTES:
-                        raise ValueError(f"PDFValidationError: PDF exceeds {MAX_PDF_BYTES} byte limit.")
+                        raise ValueError(f"SurveyValidationError: survey exceeds {MAX_PDF_BYTES} byte limit.")
                     async for piece in dl_resp.aiter_bytes(chunk_size=65536):
                         downloaded_bytes += len(piece)
                         if downloaded_bytes > MAX_PDF_BYTES:
-                            raise ValueError(f"PDFValidationError: PDF exceeds {MAX_PDF_BYTES} byte limit.")
+                            raise ValueError(f"SurveyValidationError: survey exceeds {MAX_PDF_BYTES} byte limit.")
                         pdf_hasher.update(piece)
                         download_file.write(piece)
                 download_file.flush()
                 download_file.seek(0)
                 pdf_bytes = download_file.read()
             pdf_sha256 = pdf_hasher.hexdigest()
-            current_location = "PDF downloaded; preparing trial slice and page-density counts."
+            current_location = "Survey downloaded; checking format and preparing local parse."
             await tracker.update(client, f"⬇️ <b>PDF Downloaded</b>\\nSize: {downloaded_bytes} bytes\\nStatus: parsing email rates", parse_mode="HTML")
 
             stage = "PARSE_EMAIL_RATES"
             commercial, commercial_warnings = await extract_commercial_from_email(client, job, provider_trail)
-            if job.is_trial:
+            if (job.is_trial or job.is_test) and job.source_format != "pdf":
+                raise ValueError("Trial source format must be PDF until CSV/XLSX sample-entitlement handling is tested.")
+            if (job.is_trial or job.is_test):
                 stage = "TRIAL_SLICE"
                 pdf_bytes, trial_orig_pages = await asyncio.to_thread(slice_pdf_for_trial, pdf_bytes)
             else:
                 trial_orig_pages = 0
-            total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
-            scanned_pdf_pages = await asyncio.to_thread(count_scanned_pages, pdf_bytes)
-            audit_total_pages = total_pages
+
+            if job.source_format == "pdf":
+                total_pages = len(PdfReader(io.BytesIO(pdf_bytes)).pages)
+                scanned_pdf_pages = await asyncio.to_thread(count_scanned_pages, pdf_bytes)
+                audit_total_pages = total_pages
+                if not PRODUCTION_AI_ENABLED and total_pages > 0 and scanned_pdf_pages >= total_pages:
+                    manual_hold = {
+                        "status": "completed",
+                        "delivery_status": "held",
+                        "release_state": "HOLD_TIER_B_MANUAL",
+                        "quote_blocked": True,
+                        "needs_review": True,
+                        "total_surveyed": 0,
+                        "failed_count": 0,
+                        "passed_count": 0,
+                        "no_access_count": 0,
+                        "not_inspected_count": 0,
+                        "excluded_count": 0,
+                        "xlsx_path": None,
+                        "pdf_path": None,
+                        "output_pdf_sha256": None,
+                        "output_xlsx_sha256": None,
+                        "error_message": "Scanned/image-only PDF cannot be deterministically extracted in Track 1; manual review required.",
+                    }
+                    await update_job_status(client, job.job_id, manual_hold)
+                    _schedule_ops_alert(
+                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="TIER_B_MANUAL_HOLD", severity="WARN",
+                        summary="Scanned/image-only survey held for manual review; no AI provider call or client draft was attempted.",
+                    )
+                    await tracker.append_status(client, "HOLD_TIER_B_MANUAL — scanned/image-only PDF requires manual review; no client draft created.")
+                    return
+                if PRODUCTION_AI_ENABLED:
+                    total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
+                else:
+                    chunks = [(1, pdf_bytes)]
+            else:
+                total_pages = 0
+                scanned_pdf_pages = 0
+                audit_total_pages = 0
+                chunks = [(1, pdf_bytes)]
             chunk_count = len(chunks)
+
+            deterministic_track1 = (not PRODUCTION_AI_ENABLED) or job.source_format in {"csv", "xlsx"}
+            if deterministic_track1:
+                stage = "DETERMINISTIC_EXTRACTION"
+                current_location = f"Parsing {job.source_format.upper()} locally; no external AI calls."
+                await tracker.update(client, f"🧾 Deterministic {job.source_format.upper()} parsing — external AI disabled.", parse_mode=None)
+                parsed_local = await asyncio.to_thread(parse_source_bytes, pdf_bytes, job.source_format)
+                raw_chunk_outputs = [(parsed_local, f"Deterministic {job.source_format.upper()} parser")]
+            else:
+                stage = "AI_EXTRACTION"
+                current_location = f"Chunk 1 of {chunk_count}; preparing Gemini extraction."
+                await tracker.update(
+                    client,
+                    f"🧠 <b>AI Extraction Started</b>\\nChunks: {chunk_count}\\nProvider: Gemini (NVIDIA removed; DeepSeek locked off)\\nStatus: extracting",
+                    parse_mode="HTML",
+                )
+                sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
+                chunk_progress = {"completed": 0}
+                progress_lock = asyncio.Lock()
+
+                async def extract_one_chunk(index: int, start_page: int, chunk_bytes: bytes, first_chunk_flag: bool):
+                    try:
+                        return await extract_chunk_with_gemini(
+                            client, sem, start_page, chunk_bytes, first_chunk_flag, job, index + 1, provider_trail
+                        )
+                    finally:
+                        async with progress_lock:
+                            chunk_progress["completed"] += 1
+                            await tracker.update(
+                                client,
+                                f"🧠 AI extraction: {chunk_progress['completed']}/{chunk_count} chunks complete.",
+                                parse_mode=None,
+                            )
+
+                raw_chunk_outputs = await run_chunks_with_pacing([
+                    (lambda idx=idx, sp=start_p, cb=c_bytes, first=(idx == 0): extract_one_chunk(idx, sp, cb, first))
+                    for idx, (start_p, c_bytes) in enumerate(chunks)
+                ])
             del pdf_bytes
             gc.collect()
-
-            stage = "AI_EXTRACTION"
-            current_location = f"Chunk 1 of {chunk_count}; preparing provider extraction."
-            await tracker.update(
-                client,
-                f"🧠 <b>AI Extraction Started</b>\\nChunks: {chunk_count}\\nOrder: NVIDIA → Gemini → consent-gated DeepSeek (text only)\\nStatus: extracting",
-                parse_mode="HTML",
-            )
-            sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
-            chunk_progress = {"completed": 0}
-            progress_lock = asyncio.Lock()
-
-            async def extract_one_chunk(index: int, start_page: int, chunk_bytes: bytes, first_chunk_flag: bool):
-                try:
-                    return await extract_chunk_with_gemini(
-                        client, sem, start_page, chunk_bytes, first_chunk_flag, job, index + 1, provider_trail
-                    )
-                finally:
-                    async with progress_lock:
-                        chunk_progress["completed"] += 1
-                        await tracker.update(
-                            client,
-                            f"🧠 AI extraction: {chunk_progress['completed']}/{chunk_count} chunks complete.",
-                            parse_mode=None,
-                        )
-
-            raw_chunk_outputs = await run_chunks_with_pacing([
-                (lambda idx=idx, sp=start_p, cb=c_bytes, first=(idx == 0): extract_one_chunk(idx, sp, cb, first))
-                for idx, (start_p, c_bytes) in enumerate(chunks)
-            ])
 
             chunk_results = []
             chunk_review_reasons = []
@@ -2249,7 +2454,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             display_date = extracted_survey_date or report_generated_at
             total_doors_declared = safe_int(first_chunk.get("total_doors_declared"), None)
             survey_standard = resolve_standard_label(first_chunk.get("survey_standard"))
-            estimate_reference_standard = str(job.standard_version or "BS 8214:2026").strip() or "BS 8214:2026"
+            estimate_reference_standard = str(job.standard_version or first_chunk.get("survey_standard") or "").strip() or "Not stated"
             effective_standard = estimate_reference_standard
 
             all_raw_doors = []
@@ -2266,12 +2471,12 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             if chunk_errors:
                 current_location = "; ".join(chunk_errors)
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
-            failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
-            if job.is_trial:
-                failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings = apply_trial_cap(
-                    failed_doors, passed_doors, no_access_doors, excluded_doors, proc_warnings, trial_orig_pages
+            failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
+            if (job.is_trial or job.is_test):
+                failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = apply_trial_cap(
+                    failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings, trial_orig_pages
                 )
-            total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(excluded_doors)
+            total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(not_inspected_doors) + len(excluded_doors)
 
             if total_surveyed == 0:
                 raise ValueError("ZeroDoorsError: No fire door inspection records were found in the uploaded PDF.")
@@ -2281,7 +2486,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors)}")
 
             unmapped_door_ids = [d["door_id"] for d in failed_doors if d["is_unmapped"]]
-            all_extracted_records = failed_doors + passed_doors + no_access_doors + excluded_doors
+            all_extracted_records = failed_doors + passed_doors + no_access_doors + not_inspected_doors + excluded_doors
             unknown_id_doors = [
                 str(d.get("door_id") or "Unknown") for d in all_extracted_records
                 if str(d.get("door_id") or "").strip().lower().startswith("unknown")
@@ -2307,12 +2512,12 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
             needs_review, reasons = shared_review_decision(
-                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=job.is_trial,
+                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(job.is_trial or job.is_test),
                 rates_source=job.rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
 
-            total_labour_hrs = round(sum(d["labour_mins"] for d in failed_doors) / 60.0, 2)
+            total_labour_hrs = round(sum(float(d.get("labour_mins") or 0) for d in failed_doors) / 60.0, 2)
             total_base_mat = round(sum(d["total_parts_gbp"] for d in failed_doors), 2)
 
             b_info = {
@@ -2323,14 +2528,23 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "report_generated_at": report_generated_at,
                 "standard_version": effective_standard,
                 "survey_standard": survey_standard,
+                "pricing_basis": job.pricing_basis,
+                "hold_no_rate": (job.rates_source != "profile_confirmed" or not all(value is not None for value in (job.hourly_rate, job.material_markup, job.vat_rate))),
                 "estimate_reference_standard": estimate_reference_standard,
+                "job_id": job.job_id,
+                "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
+                "is_trial": (job.is_trial or job.is_test),
                 "total_doors_surveyed": total_surveyed,
                 "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
                 "passed_ids": [d["door_id"] for d in passed_doors],
                 "no_access_count": len(no_access_doors),
+                "not_inspected_count": len(not_inspected_doors),
+                "not_inspected_ids": [d["door_id"] for d in not_inspected_doors],
                 "excluded_count": len(excluded_doors),
                 "no_access_ids": [d["door_id"] for d in no_access_doors],
+                "not_inspected_doors": not_inspected_doors,
+                "all_status_records": failed_doors + passed_doors + no_access_doors + not_inspected_doors + excluded_doors,
                 "excluded_doors": excluded_doors,
                 "unmapped_door_ids": unmapped_door_ids,
                 "needs_review": needs_review,
@@ -2340,6 +2554,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "setup_fee_gbp": commercial["setup_fee_gbp"],
                 "site_fee": commercial["setup_fee_gbp"],
                 "vat_rate": commercial["vat_rate"],
+                "vat_treatment": job.vat_treatment,
+                "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
             }
 
@@ -2356,43 +2572,38 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             gc.collect()
 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
-            current_location = "Generating Excel workbook and Stage 1 PDF."
-            await tracker.update(client, "🧰 Generating Excel workbook and Stage 1 PDF.", parse_mode=None)
-            xlsx_remote = f"{job.job_id}/UK_FireDoor_Compliance_Pack.xlsx"
-            pdf_remote = f"{job.job_id}/UK_FireDoor_PreWork_Report.pdf"
+            current_location = "Generating separate client-safe tender files."
+            await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
+            xlsx_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_PACK"
+            xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
+            pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
 
             stage = "BUILD_EXCEL_AND_PDF"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
-                xlsx_local = os.path.join(tmpdir, f"{job.job_id}.xlsx")
-                pdf_local = os.path.join(tmpdir, f"{job.job_id}.pdf")
-                current_location = "Building Excel estimate workbook."
-                await tracker.update(client, "🧮 Building the Excel estimate workbook.", parse_mode=None)
-                await asyncio.to_thread(generate_excel_pack, b_info, failed_doors, xlsx_local)
+                xlsx_local = os.path.join(tmpdir, f"{job.job_id}_{xlsx_suffix}_v1.xlsx")
+                pdf_local = os.path.join(tmpdir, f"{job.job_id}_{pdf_suffix}_v1.pdf")
+                current_location = "Building static client tender schedule."
+                await tracker.update(client, "📊 Building client-safe static tender schedule.", parse_mode=None)
+                await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                with open(xlsx_local, "rb") as schedule_file:
+                    b_info["output_sha256"] = hashlib.sha256(schedule_file.read()).hexdigest()
 
                 stage = "BUILD_PDF"
-                current_location = "Building Stage 1 pre-work PDF."
-                await tracker.update(client, "📑 Building the Stage 1 pre-work PDF.", parse_mode=None)
-                await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local)
+                current_location = "Building white-label Stage 1 client tender PDF."
+                await tracker.update(client, "📑 Building white-label client tender PDF.", parse_mode=None)
+                await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                with open(pdf_local, "rb") as tender_pdf:
+                    b_info["output_pdf_sha256"] = hashlib.sha256(tender_pdf.read()).hexdigest()
+                with open(xlsx_local, "rb") as tender_xlsx:
+                    b_info["output_xlsx_sha256"] = hashlib.sha256(tender_xlsx.read()).hexdigest()
 
                 stage = "PREDRAFT_XRAY_AUDIT"
-                current_location = "Inspecting generated XLSX formulas/protection and PDF integrity before upload or Gmail callback."
-                await tracker.update(client, "🩻 Running pre-draft X-Ray: every failed door, material, workbook guard and PDF.", parse_mode=None)
+                current_location = "Checking client schedule and PDF output integrity."
+                await tracker.update(client, "🩻 Verifying static client files, statuses, disclaimer, metadata and QR.", parse_mode=None)
                 xray_result = await asyncio.to_thread(
-                    run_predraft_xray_audit,
-                    xlsx_local,
-                    pdf_local,
-                    audit_total_pages,
-                    scanned_pdf_pages,
-                    total_doors_declared,
-                    total_surveyed,
-                    failed_doors,
-                    excluded_doors,
-                    reasons,
-                    commercial,
-                    provider_trail,
-                    job.rates_source,
-                    job.needs_review_hint,
-                    commercial.get("email_rate_mismatch", False),
+                    run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors,
+                    commercial, provider_trail, audit_total_pages, scanned_pdf_pages,
                 )
                 needs_review = xray_result["needs_review"]
                 reasons = list(xray_result["review_reasons"])
@@ -2475,23 +2686,42 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 await tracker.publish_xray(client, xray_summary, xray_result["details"], reply_markup=preview_keyboard)
 
             stage = "UPDATE_DB_COMPLETED"
+            quote_blocked = bool(b_info.get("hold_no_rate") or xray_result.get("quote_blocked") or unmapped_door_ids)
+            delivery_hold = bool(quote_blocked or excluded_doors or needs_review)
+            release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
+            completion_contract = {
+                "release_state": release_state,
+                "quote_blocked": quote_blocked,
+                "needs_review": bool(needs_review),
+                "total_surveyed": int(total_surveyed),
+                "failed_count": len(failed_doors),
+                "passed_count": len(passed_doors),
+                "no_access_count": len(no_access_doors),
+                "not_inspected_count": len(not_inspected_doors),
+                "excluded_count": len(excluded_doors),
+                "xlsx_path": xlsx_remote,
+                "pdf_path": pdf_remote,
+                "output_pdf_sha256": b_info.get("output_pdf_sha256"),
+                "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
+            }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
-                "delivery_status": "pending_callback",
+                "delivery_status": "held" if delivery_hold else "pending_callback",
                 "xlsx_url": xlsx_remote,
                 "pdf_url": pdf_remote,
                 "extracted_doors_json": failed_doors,
+                **completion_contract,
             })
 
             stage = "APPS_SCRIPT_CALLBACK"
-            current_location = "Calling Apps Script to create a Gmail draft after X-Ray publication."
-            await tracker.append_status(client, "X-Ray complete — preparing the Gmail draft callback.")
+            current_location = "Checking delivery hold before any Gmail draft callback."
+            await tracker.append_status(client, "X-Ray complete — checking HOLD / QUOTE BLOCKED before any draft callback.")
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
                 "event_type": "delivery_success",
                 "status": "completed",
-                "delivery_status": "pending_callback",
+                "delivery_status": "held" if delivery_hold else "pending_callback",
                 "gmail_thread_id": job.gmail_thread_id,
                 "sender_email": job.sender_email,
                 "client_name": end_client_name,
@@ -2500,12 +2730,15 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "survey_standard": survey_standard,
                 "estimate_reference_standard": estimate_reference_standard,
                 "pdf_sha256": pdf_sha256,
+                "output_sha256": b_info.get("output_sha256"),
+                **completion_contract,
                 "total_pages": total_pages,
                 "scanned_pages": scanned_pdf_pages,
                 "total_surveyed": total_surveyed,
                 "failed_count": len(failed_doors),
                 "passed_count": len(passed_doors),
                 "no_access_count": len(no_access_doors),
+                "not_inspected_count": len(not_inspected_doors),
                 "excluded_count": len(excluded_doors),
                 "unmapped_door_ids": unmapped_door_ids,
                 "needs_review": needs_review,
@@ -2515,22 +2748,42 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
-            cb_ok, cb_code, cb_preview = await deliver_success_callback(
-                client, callback_payload, attempts=3, timeout=60.0, delivery_state=delivery_state
-            )
-            if cb_ok:
-                callback_confirmed = True
-
-            if not cb_ok:
-                _schedule_ops_alert("DRAFT_CREATION_FAILED", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="CRITICAL", summary=f"Apps Script callback failed with HTTP {cb_code}.")
+            if delivery_hold:
+                hold_summary = "HOLD_NO_RATE" if b_info.get("hold_no_rate") else "QUOTE_BLOCKED_OR_QA_HOLD"
+                _schedule_ops_alert(
+                    "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="PRE_DELIVERY_HOLD", severity="WARN",
+                    summary=f"{hold_summary}; no normal client-ready Gmail draft was requested.",
+                )
                 await update_job_status(client, job.job_id, {
-                    "delivery_status": "callback_failed",
-                    "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
+                    "delivery_status": "held",
+                    "error_message": f"[INTERNAL HOLD — DO NOT SEND TO CLIENT] {hold_summary}"[:500],
                 })
-                gmail_draft_status = f"Status: Gmail Draft Not Confirmed — callback failed after 3 attempts (HTTP {cb_code})"
+                gmail_draft_status = f"Status: INTERNAL HOLD — DO NOT SEND TO CLIENT ({hold_summary})"
             else:
-                _schedule_ops_alert("DRAFT_READY", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="INFO", summary="Gmail draft creation callback confirmed.")
-                gmail_draft_status = "Status: Gmail Draft Ready for QA"
+                # At-most-once callback POST. Receiver-side Gmail draft idempotency requires
+                # the Apps Script deployment to persist the idempotency_key.
+                callback_payload["auto_send_enabled"] = False
+                callback_payload["delivery_mode"] = "DRAFT_ONLY"
+                cb_ok, cb_code, cb_preview = await deliver_success_callback(
+                    client, callback_payload, attempts=1, timeout=60.0, delivery_state=delivery_state
+                )
+                if cb_ok:
+                    callback_confirmed = True
+                    _schedule_ops_alert("DRAFT_READY", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="INFO", summary="Gmail draft creation callback confirmed.")
+                    gmail_draft_status = "Status: Gmail Draft Ready for QA"
+                else:
+                    definitive_rejection = 400 <= cb_code < 500 and cb_code not in {408, 409, 425, 429}
+                    alert_code = "DRAFT_CREATION_FAILED" if definitive_rejection else "CALLBACK_UNCONFIRMED"
+                    alert_severity = "CRITICAL" if definitive_rejection else "WARN"
+                    _schedule_ops_alert(
+                        alert_code, job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity=alert_severity,
+                        summary=f"Apps Script callback was {'rejected' if definitive_rejection else 'not confirmed'} (HTTP {cb_code}); no automatic retry to prevent duplicate drafts.",
+                    )
+                    await update_job_status(client, job.job_id, {
+                        "delivery_status": "callback_failed" if definitive_rejection else "callback_unconfirmed",
+                        "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
+                    })
+                    gmail_draft_status = f"Status: Gmail Draft {'Rejected' if definitive_rejection else 'Unconfirmed'} — single callback attempt (HTTP {cb_code})"
 
             await tracker.append_status(client, gmail_draft_status)
             if not cb_ok:
@@ -2562,7 +2815,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             err_msg = safe_error_summary(exc)
             _schedule_ops_alert(
                 "ENGINE_PIPELINE_CRASH", job_id=job.job_id, stage=stage, severity="CRITICAL",
-                summary=f"{type(exc).__name__}: {err_msg}; location={current_location}; provider_trail={' ; '.join(provider_trail[-8:])}",
+                summary=f"{err_msg}; location={current_location}; provider_trail={' ; '.join(provider_trail[-8:])}",
             )
             sentry_capture_exception(exc, stage=stage)
             sentry_breadcrumb(
@@ -2918,6 +3171,30 @@ async def _ops_gemini_triage(client: httpx.AsyncClient, redacted_text: str) -> d
     return {k: _redact_ops_text(parsed.get(k, ""))[:1200] for k in ("cause", "owner_action", "client_holding_note")} | {"tier": 3}
 
 
+
+async def _ops_triage_unknown(client: httpx.AsyncClient | None, redacted_prompt: str) -> dict:
+    """Track 1 deterministic alert triage; Track 2 LLM triage is explicit opt-in only."""
+    if not PRODUCTION_AI_ENABLED:
+        return {
+            "cause": "Unclassified operational event; deterministic Track 1 triage is active.",
+            "owner_action": "Inspect the secured job record and application logs. Verify the existing delivery state before retrying.",
+            "client_holding_note": _OPS_HOLDING_NOTE,
+            "tier": 1,
+        }
+    try:
+        return await _ops_openrouter_triage(client, redacted_prompt)
+    except Exception:
+        try:
+            return await _ops_gemini_triage(client, redacted_prompt)
+        except Exception:
+            return {
+                "cause": _redact_ops_text(redacted_prompt) or "Unclassified pipeline failure.",
+                "owner_action": "Inspect the secured job record and application logs. Verify delivery state before retrying.",
+                "client_holding_note": _OPS_HOLDING_NOTE,
+                "tier": 3,
+            }
+
+
 async def _send_ops_telegram(client: httpx.AsyncClient, event: dict, triage: dict):
     job_id = str(event.get("job_id") or "")[:64]
     event_code = str(event.get("event_code") or "OPS_ALERT")[:32]
@@ -2991,18 +3268,7 @@ async def emit_proactive_ops_alert(
                     f"Severity: {event['severity']}\\nJob: {event['job_id'] or 'unknown'}\\n"
                     f"Operational summary: {safe_summary}"
                 )
-                try:
-                    triage = await _ops_openrouter_triage(client, redacted_prompt)
-                except Exception:
-                    try:
-                        triage = await _ops_gemini_triage(client, redacted_prompt)
-                    except Exception:
-                        triage = {
-                            "cause": safe_summary or "Unclassified pipeline failure.",
-                            "owner_action": "Inspect the secured job record and application logs. Verify delivery state before retrying.",
-                            "client_holding_note": _OPS_HOLDING_NOTE,
-                            "tier": 3,
-                        }
+                triage = await _ops_triage_unknown(client, redacted_prompt)
             # Sanitize all generated text again immediately before Telegram egress.
             triage = {k: _redact_ops_text(v) for k, v in triage.items() if k != "tier"} | {"tier": triage.get("tier", 1)}
             await _send_ops_telegram(client, event, triage)
