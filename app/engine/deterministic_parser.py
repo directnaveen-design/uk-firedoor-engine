@@ -52,9 +52,9 @@ def _status_column_value(value: Any) -> str:
     extracted line. Only a recognised status at the start is accepted; an
     unknown leading value is preserved so _door still fails closed.
     """
-    raw = re.sub(r"\\s+", " ", str(value or "").strip())
+    raw = re.sub(r"\s+", " ", str(value or "").strip())
     match = re.match(
-        r"^(not\\s+inspected|no\\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\\s+hold|hold|quarantined)(?:\\s|$)",
+        r"^(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$)",
         raw,
         re.I,
     )
