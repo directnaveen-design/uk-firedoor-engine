@@ -74,6 +74,7 @@ def test_coordinate_status_column_ignores_trailing_watermark_text_but_not_unknow
 
     assert _status_column_value("PASS OSurvey") == "PASS"
     assert _status_column_value("NOT INSPECTED OSurvey") == "NOT INSPECTED"
+    assert _status_column_value("NO ACCESSTRoom") == "NO ACCESS"
     assert _status_column_value("Maybe OSurvey") == "Maybe OSurvey"
 
 def test_mixed_digital_and_image_only_page_returns_structured_hold():
