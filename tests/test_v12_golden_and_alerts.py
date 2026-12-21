@@ -44,8 +44,8 @@ def test_unknown_hardware_is_unmapped_and_never_silently_zero_priced():
     assert len(failed)==1 and failed[0]["is_unmapped"] is True
     materials=get_door_materials(failed[0])
     assert len(materials)==1 and materials[0]["is_unmapped"] is True
-    assert "UNMAPPED" in materials[0]["part_needed"] and materials[0]["unit_cost_gbp"]==0.0
-    assert failed[0]["total_parts_gbp"]==0.0
+    assert "UNMAPPED" in materials[0]["part_needed"] and materials[0]["unit_cost_gbp"] is None
+    assert failed[0]["total_parts_gbp"] is None
     assert "Manual Trade Quote Required" in materials[0]["part_needed"]
 
 def test_adversarial_prompt_injection_cannot_override_catalog_and_pii_is_scrubbed():
