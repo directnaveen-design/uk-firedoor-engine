@@ -168,6 +168,8 @@ app.include_router(engine_hardening_router)
 
 class ProcessJobRequest(BaseModel):
     job_id: str = Field(..., max_length=70)
+    customer_id: str | None = Field(default=None, max_length=128)
+    profile_version: str | None = Field(default=None, max_length=100)
     gmail_thread_id: str = Field(default="", max_length=256)
     sender_email: str = Field(default="", max_length=320)
     client_name: str = Field(default="UK Fire Contractor", max_length=200)
@@ -570,7 +572,7 @@ async def post_callback_with_retry(
     for index in range(attempts):
         try:
             response = await client.post(
-                N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=True
+                N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=False
             )
             last_code = response.status_code
             last_preview = redact_sensitive((response.text or "").strip())[:300]
@@ -1073,6 +1075,8 @@ async def extract_chunk_with_gemini(
     chunk_number: int = 1,
     provider_trace: list[str] | None = None,
 ) -> tuple[dict, str]:
+    if not PRODUCTION_AI_ENABLED:
+        raise RuntimeError("PRODUCTION_AI_DISABLED: deterministic Track 1 must not call external AI providers")
     catalog_text = catalog_prompt_summary()
     job_level_rule = (
         "Also extract job-level metadata from the header/cover: "
@@ -1348,7 +1352,7 @@ def is_excluded_door(status: str, findings: str, req_works: str) -> tuple[bool, 
     combined = f"{findings} {req_works}".lower()
     # Unconditional safety / quarantine holds (always excluded regardless of carpentry notes)
     if re.search(
-        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantine|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned)\b",
+        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantine|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned|steel\s+door(?:s)?(?:\s+(?:only|replacement|leaf))?)\b",
         combined,
     ):
         return True, False
