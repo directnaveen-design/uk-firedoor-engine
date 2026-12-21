@@ -170,6 +170,14 @@ class ProcessJobRequest(BaseModel):
     job_id: str = Field(..., max_length=70)
     customer_id: str | None = Field(default=None, max_length=128)
     profile_version: str | None = Field(default=None, max_length=100)
+    pricing_basis: Literal["ELEMENTAL_BUILDUP", "COMPOSITE_SOR"] | None = None
+    standard_version: str | None = Field(default=None, max_length=100)
+    source_format: Literal["pdf", "csv", "xlsx"] = "pdf"
+    vat_treatment: str | None = Field(default=None, max_length=40)
+    cis_mentioned: bool = False
+    include_internal_qs: bool = False
+    include_bom_joiner: bool = False
+    is_test: bool = False
     gmail_thread_id: str = Field(default="", max_length=256)
     sender_email: str = Field(default="", max_length=320)
     client_name: str = Field(default="UK Fire Contractor", max_length=200)
@@ -178,9 +186,6 @@ class ProcessJobRequest(BaseModel):
     material_markup: float | None = None
     site_fee: float | None = None
     vat_rate: float | None = None
-    standard_version: str | None = Field(default=None, max_length=100)
-    source_format: Literal["pdf", "csv", "xlsx"] = "pdf"
-    pricing_basis: Literal["ELEMENTAL_BUILDUP", "COMPOSITE_SOR"] | None = None
     email_text: str = Field(default="", max_length=12000)
     is_trial: bool = False
     deepseek_data_consent: bool = False
@@ -557,41 +562,49 @@ async def post_callback_with_retry(
     attempts: int = 3,
     timeout: float = 60.0,
 ) -> tuple[bool, int, str]:
-    """Follow Apps Script redirects; ambiguous callback outcomes are never retried automatically.
-
-    The Apps Script receiver must persist the supplied idempotency key for full duplicate-draft
-    protection. Until its source is available, this sender deliberately makes at most one POST.
-    """
-    attempts = 1
+    """Send one POST and, only for a validated Apps Script 302, one GET acknowledgement."""
+    del attempts  # A callback is at-most-once; never repeat the POST on ambiguous outcomes.
     payload = dict(payload or {})
     if not payload.get("idempotency_key"):
         event_key = f"{payload.get('job_id', '')}|{payload.get('event_type', '')}|{payload.get('pdf_path', '')}|{payload.get('xlsx_path', '')}"
         payload["idempotency_key"] = hashlib.sha256(event_key.encode("utf-8")).hexdigest()
     last_code = 0
     last_preview = ""
-    for index in range(attempts):
-        try:
-            response = await client.post(
-                N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=False
-            )
+    try:
+        response = await client.post(
+            N8N_CALLBACK_URL, json=payload, timeout=timeout, follow_redirects=False
+        )
+        last_code = response.status_code
+        last_preview = redact_sensitive((response.text or "").strip())[:300]
+        if response.status_code == 302:
+            location = response.headers.get("location", "")
+            try:
+                target = urlsplit(location)
+                valid_target = (
+                    target.scheme.lower() == "https"
+                    and target.hostname is not None
+                    and target.hostname.lower() == "script.googleusercontent.com"
+                    and target.port in (None, 443)
+                    and target.username is None
+                    and target.password is None
+                    and bool(target.path)
+                )
+            except ValueError:
+                valid_target = False
+            if not valid_target:
+                return False, last_code, "callback_unconfirmed: redirect target rejected"
+            response = await client.get(location, timeout=timeout, follow_redirects=False)
             last_code = response.status_code
             last_preview = redact_sensitive((response.text or "").strip())[:300]
-            if response.status_code < 400:
-                try:
-                    data = response.json()
-                    if isinstance(data, dict) and data.get("ok") is True:
-                        return True, last_code, last_preview
-                except (ValueError, json.JSONDecodeError):
-                    pass
-            if 400 <= response.status_code < 500 and response.status_code != 429:
-                return False, last_code, last_preview
-        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
-            last_code = 0
-            last_preview = safe_error_summary(exc)[:300]
-        if index < attempts - 1:
-            await asyncio.sleep(3 * (index + 1))
-    return False, last_code, last_preview
-
+        if response.status_code < 200 or response.status_code >= 300:
+            return False, last_code, last_preview
+        try:
+            data = response.json()
+        except (ValueError, json.JSONDecodeError):
+            return False, last_code, last_preview
+        return (True, last_code, last_preview) if isinstance(data, dict) and data.get("ok") is True else (False, last_code, last_preview)
+    except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
+        return False, 0, safe_error_summary(exc)[:300]
 
 async def _record_delivery_success_nonfatal(client: httpx.AsyncClient, job_id: str) -> bool:
     """Record success best-effort; a later DB failure can never reverse confirmed delivery."""
@@ -685,20 +698,6 @@ async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dic
         json=body,
         timeout=30.0,
     )
-    if (
-        response.status_code == 400
-        and "delivery_status" in body
-        and "delivery_status" in (response.text or "").lower()
-    ):
-        # Optional column migration may not yet have been applied in Supabase.
-        body.pop("delivery_status", None)
-        response = await client.patch(
-            f"{SUPABASE_URL}/rest/v1/compliance_jobs",
-            params={"job_id": f"eq.{job_id}"},
-            headers=sb_headers(),
-            json=body,
-            timeout=30.0,
-        )
     response.raise_for_status()
 
 
@@ -2330,9 +2329,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             stage = "PARSE_EMAIL_RATES"
             commercial, commercial_warnings = await extract_commercial_from_email(client, job, provider_trail)
-            if job.is_trial and job.source_format != "pdf":
+            if (job.is_trial or job.is_test) and job.source_format != "pdf":
                 raise ValueError("Trial source format must be PDF until CSV/XLSX sample-entitlement handling is tested.")
-            if job.is_trial:
+            if (job.is_trial or job.is_test):
                 stage = "TRIAL_SLICE"
                 pdf_bytes, trial_orig_pages = await asyncio.to_thread(slice_pdf_for_trial, pdf_bytes)
             else:
@@ -2439,7 +2438,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = "; ".join(chunk_errors)
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
             failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
-            if job.is_trial:
+            if (job.is_trial or job.is_test):
                 failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = apply_trial_cap(
                     failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings, trial_orig_pages
                 )
@@ -2479,7 +2478,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
             needs_review, reasons = shared_review_decision(
-                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=job.is_trial,
+                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(job.is_trial or job.is_test),
                 rates_source=job.rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
@@ -2500,7 +2499,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "estimate_reference_standard": estimate_reference_standard,
                 "job_id": job.job_id,
                 "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
-                "is_trial": job.is_trial,
+                "is_trial": (job.is_trial or job.is_test),
                 "total_doors_surveyed": total_surveyed,
                 "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
@@ -2521,7 +2520,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "setup_fee_gbp": commercial["setup_fee_gbp"],
                 "site_fee": commercial["setup_fee_gbp"],
                 "vat_rate": commercial["vat_rate"],
-                "vat_treatment": None,
+                "vat_treatment": job.vat_treatment,
+                "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
             }
 
@@ -2540,8 +2540,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
             current_location = "Generating separate client-safe tender files."
             await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
-            xlsx_suffix = "SAMPLE_PREVIEW" if job.is_trial else "CLIENT_TENDER_SCHEDULE"
-            pdf_suffix = "SAMPLE_PREVIEW" if job.is_trial else "CLIENT_TENDER_PACK"
+            xlsx_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_PACK"
             xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
             pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
 
@@ -2559,6 +2559,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = "Building white-label Stage 1 client tender PDF."
                 await tracker.update(client, "📑 Building white-label client tender PDF.", parse_mode=None)
                 await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                with open(pdf_local, "rb") as tender_pdf:
+                    b_info["output_pdf_sha256"] = hashlib.sha256(tender_pdf.read()).hexdigest()
+                with open(xlsx_local, "rb") as tender_xlsx:
+                    b_info["output_xlsx_sha256"] = hashlib.sha256(tender_xlsx.read()).hexdigest()
 
                 stage = "PREDRAFT_XRAY_AUDIT"
                 current_location = "Checking client schedule and PDF output integrity."
@@ -2648,13 +2652,31 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 await tracker.publish_xray(client, xray_summary, xray_result["details"], reply_markup=preview_keyboard)
 
             stage = "UPDATE_DB_COMPLETED"
-            delivery_hold = bool(b_info.get("hold_no_rate") or xray_result.get("quote_blocked") or excluded_doors or needs_review)
+            quote_blocked = bool(b_info.get("hold_no_rate") or xray_result.get("quote_blocked") or unmapped_door_ids)
+            delivery_hold = bool(quote_blocked or excluded_doors or needs_review)
+            release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
+            completion_contract = {
+                "release_state": release_state,
+                "quote_blocked": quote_blocked,
+                "needs_review": bool(needs_review),
+                "total_surveyed": int(total_surveyed),
+                "failed_count": len(failed_doors),
+                "passed_count": len(passed_doors),
+                "no_access_count": len(no_access_doors),
+                "not_inspected_count": len(not_inspected_doors),
+                "excluded_count": len(excluded_doors),
+                "xlsx_path": xlsx_remote,
+                "pdf_path": pdf_remote,
+                "output_pdf_sha256": b_info.get("output_pdf_sha256"),
+                "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
+            }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
                 "delivery_status": "held" if delivery_hold else "pending_callback",
                 "xlsx_url": xlsx_remote,
                 "pdf_url": pdf_remote,
                 "extracted_doors_json": failed_doors,
+                **completion_contract,
             })
 
             stage = "APPS_SCRIPT_CALLBACK"
@@ -2675,6 +2697,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "estimate_reference_standard": estimate_reference_standard,
                 "pdf_sha256": pdf_sha256,
                 "output_sha256": b_info.get("output_sha256"),
+                **completion_contract,
                 "total_pages": total_pages,
                 "scanned_pages": scanned_pdf_pages,
                 "total_surveyed": total_surveyed,
