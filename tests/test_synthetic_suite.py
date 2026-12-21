@@ -286,14 +286,18 @@ def test_007_no_access_and_not_inspected_are_distinct_supported_statuses(tmp_pat
         if cell.value is not None
     ).lower()
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages).lower()
+    # PDF text extraction can insert line breaks inside narrow table cells. Compare
+    # a whitespace-compacted view as well as the normal workbook text.
+    pdf_compact = "".join(pdf_text.split())
 
-    for label, text_value in (("Excel", workbook_text), ("PDF", pdf_text)):
-        assert "no access" in text_value and "status-na" in text_value, (
-            f"{label} does not preserve the separate NO ACCESS count/ID"
-        )
-        assert "not inspected" in text_value and "status-ni" in text_value, (
-            f"{label} does not preserve the separate NOT INSPECTED count/ID"
-        )
+    assert "no access" in workbook_text and "status-na" in workbook_text
+    assert "not inspected" in workbook_text and "status-ni" in workbook_text
+    assert "noaccess" in pdf_compact and "status-na" in pdf_compact, (
+        "PDF does not preserve the separate NO ACCESS count/ID"
+    )
+    assert "notinspected" in pdf_compact and "status-ni" in pdf_compact, (
+        "PDF does not preserve the separate NOT INSPECTED count/ID"
+    )
     assert all(cell.data_type != "f" for row in workbook.active.iter_rows() for cell in row)
 
 def test_008_asbestos_aib_and_steel_door_scope_are_quarantined():
