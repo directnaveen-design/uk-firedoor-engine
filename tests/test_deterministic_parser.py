@@ -101,3 +101,139 @@ def test_mixed_digital_and_image_only_page_returns_structured_hold():
     assert result["needs_review"] is True
     assert result["release_state"] == "HOLD_TIER_B_MANUAL"
     assert result["quote_blocked"] is True
+
+
+def _multiblock_challenge_pdf():
+    """Small 8-column fixture mirroring the real four-block challenge layout."""
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import PageBreak, Paragraph, Image
+    from reportlab.pdfgen import canvas
+    from PIL import Image as PILImage
+
+    styles = getSampleStyleSheet()
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4, leftMargin=28, rightMargin=28)
+    story = []
+
+    def cell(value):
+        return Paragraph(str(value).replace("\n", "<br/>"), styles["BodyText"])
+
+    def schedule(block, rows, status_header="Status"):
+        header = [
+            "Door ID\nSYNTHETIC TEST DATA", "Level / location", "Door type / marking",
+            "Size as recorded", status_header, "Observation / finding",
+            "Proposed contractor action", "Evidence",
+        ]
+        table_rows = [[cell(v) for v in header]]
+        table_rows += [[cell(v) for v in row] for row in rows]
+        story.append(Paragraph(f"2. DOOR-BY-DOOR SCHEDULE - BLOCK {block}", styles["Heading2"]))
+        table = Table(table_rows, repeatRows=1, colWidths=[55, 62, 72, 55, 42, 90, 90, 45])
+        table.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.black),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("FONTSIZE", (0, 0), (-1, -1), 6),
+        ]))
+        story.append(table)
+        story.append(PageBreak())
+
+    schedule("A", [
+        ["A-B1-04\nA-GF-05\nA-GF-06", "B1\nGF\nGF", "Timber\nTimber\nSteel", "2040\n2040\n1981",
+         "FAIL\nFAIL\nSYNTHETIC TEST DATA\nFAIL", "Finding A\nFinding B\nFinding C",
+         "Action A\nAction B\nAction C", "PH-004\nPH-005\nPH-006"],
+        ["A-B2-01", "B2", "Timber", "2040", "PASS\nSYNTHETIC TEST DATA", "No defect recorded",
+         "No remedial action listed", "PH-001"],
+    ])
+    schedule("B", [
+        ["B-GF-06", "GF", "Timber", "2040", "NO ACCESS", "Access unavailable", "Revisit", "PH-022"],
+        ["B-L1-09", "L1", "Timber", "2040", "NOT INSPECTED", "Not inspected", "Arrange inspection", "PH-025"],
+    ])
+    schedule("C", [
+        ["C-GF-06", "GF", "Steel", "1981", "EXCLUDED", "Quarantined pending review", "Do not disturb", "PH-038"],
+        ["C-L1-09", "L1", "Timber", "2040", "FAIL", "Height requires reconciliation", "Verify dimensions", "PH-041"],
+    ])
+    schedule("D", [
+        ["D-L3-16", "L3", "Timber", "2040", "PASS", "No defect recorded", "No remedial action listed", "PH-064"],
+        ["D-L2-15", "L2", "Steel", "1981", "FAIL", "Closer defect", "Confirm approved model", "PH-063"],
+    ], status_header="Outcome\nSYNTHETIC TEST DATA")
+
+    # Remedial work register: deliberately no status column, so it is not a schedule.
+    story.append(Paragraph("3. PROVISIONAL REMEDIAL WORK REGISTER", styles["Heading2"]))
+    remedial = [
+        ["Door ID", "Action code", "Recorded work description", "Material ref", "Quantity", "Unit", "Labour min/unit", "Evidence"],
+        ["C-GF-06", "SEAL", "Replace seal", "MAT-01", "", "m", "", "PH-038"],
+        ["A-B2-01", "CHECK", "Check closer", "MAT-02", "1", "item", "20", "PH-001"],
+    ]
+    story.append(Table([[cell(v) for v in row] for row in remedial], repeatRows=1))
+    story.append(PageBreak())
+
+    # Photo evidence register: PH references must never become door IDs.
+    story.append(Paragraph("4. PHOTO EVIDENCE REGISTER", styles["Heading2"]))
+    evidence = [
+        ["Evidence ref", "Door ID", "Location", "Description", "Schedule page"],
+        ["PH-001", "A-B2-01", "B2", "Closer photo", "4"],
+        ["PH-064", "D-L3-16", "L3", "Door photo", "11"],
+    ]
+    story.append(Table([[cell(v) for v in row] for row in evidence], repeatRows=1))
+    story.append(PageBreak())
+
+    story.append(Paragraph("5. Limitations", styles["Heading2"]))
+    story.append(Paragraph(
+        "6. Addendum A1 supersedes A-L1-09 action line. Conflicting instruction requires manual reconciliation.",
+        styles["BodyText"],
+    ))
+    story.append(PageBreak())
+
+    # A large embedded image creates the image-only challenge page.
+    image_buffer = io.BytesIO()
+    PILImage.new("RGB", (900, 1100), "white").save(image_buffer, format="PNG")
+    image_buffer.seek(0)
+    story.append(Paragraph("Challenge Appendix - image-only field note", styles["Heading2"]))
+    story.append(Image(image_buffer, width=470, height=570))
+
+    def watermark(pdf_canvas, _doc):
+        pdf_canvas.saveState()
+        pdf_canvas.setFont("Helvetica-Bold", 24)
+        pdf_canvas.setFillGray(0.82)
+        pdf_canvas.translate(300, 420)
+        pdf_canvas.rotate(32)
+        pdf_canvas.drawCentredString(0, 0, "SYNTHETIC TEST DATA - NOT FOR TENDER")
+        pdf_canvas.restoreState()
+
+    doc.build(story, onFirstPage=watermark, onLaterPages=watermark)
+    return output.getvalue()
+
+
+def test_realistic_four_block_schedule_extracts_hyphenated_and_stacked_door_ids():
+    from collections import Counter
+
+    result = parse_pdf_bytes(_multiblock_challenge_pdf())
+    doors = result["doors"]
+
+    assert len(doors) == 10
+    assert Counter(door["status"] for door in doors) == {
+        "fail": 5, "pass": 2, "no_access": 1, "not_inspected": 1, "excluded": 1,
+    }
+    assert {"A-B1-04", "A-GF-05", "A-GF-06", "D-L3-16"} <= {
+        door["door_id"] for door in doors
+    }
+    assert not any(door["door_id"].startswith("PH-") for door in doors)
+    assert result["needs_review"] is True
+    assert result["quote_blocked"] is True
+    assert any("Addendum" in reason for reason in result["_review_reasons"])
+    assert any("Image/scanned content" in reason for reason in result["_review_reasons"])
+    assert all("qty" not in door and "unit_cost_gbp" not in door for door in doors)
+
+
+def test_stacked_schedule_row_with_mismatched_status_count_is_held_not_guessed():
+    data = _pdf([[
+        [["Door ID", "Location", "Status", "Findings"],
+         ["A-B1-04\nA-GF-05", "Block A", "FAIL", "Ambiguous stacked row"]],
+    ]])
+    result = parse_pdf_bytes(data)
+
+    assert result["doors"] == []
+    assert result["needs_review"] is True
+    assert result["quote_blocked"] is True
+    assert any("STACKED_ROW_ALIGNMENT_UNSAFE" in reason for reason in result["_review_reasons"])
+    assert any("ZERO_DOORS_DIAGNOSTIC" in reason for reason in result["_review_reasons"])
