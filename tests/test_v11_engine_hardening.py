@@ -54,7 +54,7 @@ def test_unmapped_holds_and_prompt_injection_is_not_pricing():
     held = calculate_quote(payload)
     assert held["status"]=="HOLD_UNMAPPED"
     assert held["quote_blocked"] is True
-    payload["doors"][0]["materials"][0].update({"part_code":"SEAL","is_unmapped":False,"unit_cost_gbp":"10.005"})
+    payload["doors"][0]["materials"][0].update({"part_code":"SEAL","is_unmapped":False,"qty":1,"unit_cost_gbp":"10.005"})
     quote=calculate_quote(payload)
     assert quote["material_base_gbp"]=="10.01"
     assert quote["labour_gbp"]=="60.00"
