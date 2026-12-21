@@ -505,6 +505,7 @@ def test_014_provider_gate_and_http_302_do_not_create_duplicate_callback_drafts(
     class RedirectResponse:
         status_code = 302
         text = "redirect"
+        headers = {}
 
         @staticmethod
         def json():
