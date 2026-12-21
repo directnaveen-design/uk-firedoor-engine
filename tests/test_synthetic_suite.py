@@ -153,7 +153,7 @@ def test_002_multiple_defects_on_one_door_remain_one_chargeable_door_unit():
             {"part_code": "DROP_SEAL_915", "qty": 1},
         ],
     }
-    failed, _passed, _no_access, _excluded, _warnings = main.process_extracted_doors([raw])
+    failed, *_other_statuses_and_warnings = main.process_extracted_doors([raw])
     assert len(failed) == 1
     assert failed[0]["door_id"] == "MULTI-001"
     assert len(failed[0]["materials"]) == 2
@@ -227,8 +227,8 @@ def test_006_unknown_sku_holds_quote_and_keeps_qty_and_price_blank():
                     "materials": [
                         {
                             "part_code": "UNKNOWN_SKU_X9",
-                            "qty": 1,
-                            "unit_cost_gbp": "0",
+                            "qty": None,
+                            "unit_cost_gbp": None,
                             "is_unmapped": True,
                         }
                     ],
