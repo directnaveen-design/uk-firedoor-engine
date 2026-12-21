@@ -121,7 +121,7 @@ def evaluate_door_pool_overrun(surveyed_doors: int, reserved_doors: int,
     if surveyed_doors < 0 or reserved_doors < 0:
         raise ValueError("Door counts cannot be negative")
     excess = max(0, surveyed_doors-reserved_doors)
-    hold = excess > 5
+    hold = excess > 0
     approval = str(overrun_approval_ref or "").strip()
     return {"status":"HOLD_TOPUP" if hold else "WITHIN_RESERVED_POOL","excess_doors":excess,
         "auto_capture_allowed":not hold or bool(approval),
