@@ -195,7 +195,7 @@ def test_005_missing_labour_rate_holds_without_fifty_five_pound_default():
                 ],
             }
         ],
-        "rates": {"material_markup": "0.15", "vat_rate": "0.20"},
+        "rates": {"material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": "0"},
     }
     quote = calculate_quote(payload)
     assert quote["status"] == "HOLD_NO_RATE"
@@ -219,7 +219,7 @@ def test_006_unknown_sku_holds_quote_and_keeps_qty_and_price_blank():
     display_lines = generators.get_door_materials(door)
     quote = calculate_quote(
         {
-            "rates": {"labour_rate_gbp": "60", "material_markup": "0", "vat_rate": "0.2"},
+            "rates": {"labour_rate_gbp": "60", "material_markup": "0", "vat_rate": "0.2", "site_fee_gbp": "0"},
             "doors": [
                 {
                     "door_id": "UNKNOWN-001",
