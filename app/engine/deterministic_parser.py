@@ -126,10 +126,11 @@ def _header_kind(value: Any) -> str:
     }
     if key in aliases:
         return aliases[key]
-    # Diagonal watermark fragments can be appended to an otherwise valid header.
+    # Watermarks and narrow PDF columns can split or append characters in a header.
+    compact = key.replace("_", "")
     for prefix in ("door_id", "door_ref", "door_reference", "door_no", "door_number",
                    "status", "inspection_status", "survey_status", "outcome", "result"):
-        if key.startswith(prefix + "_"):
+        if compact.startswith(prefix.replace("_", "")):
             return aliases.get(prefix, prefix)
     return key
 
@@ -170,7 +171,7 @@ def _within_one_edit(left: str, right: str) -> bool:
 
 
 def _status_tokens_in_cell(value: Any) -> list[str]:
-    """Extract status tokens, tolerating at most one watermark-inserted character."""
+    """Extract status tokens, tolerating wrapped text and one watermark-inserted character."""
     known = {
         "NOTINSPECTED": "not inspected", "NOACCESS": "no access",
         "PASSED": "passed", "PASS": "pass", "FAILED": "failed", "FAIL": "fail",
@@ -178,6 +179,7 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
         "ONHOLD": "on hold", "HOLD": "hold", "QUARANTINED": "quarantined",
     }
     found = []
+    pending = ""
     for line in str(value or "").splitlines():
         compact = re.sub(r"[^A-Z]", "", line.upper())
         if not compact:
@@ -186,10 +188,15 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
         if exact:
             longest = max(len(token) for token, _label in exact)
             found.append(next(label for token, label in exact if len(token) == longest))
+            pending = ""
             continue
-        near = [label for token, label in known.items() if _within_one_edit(compact, token)]
+        candidate = pending + compact
+        near = [label for token, label in known.items() if _within_one_edit(candidate, token)]
         if len(near) == 1:
             found.append(near[0])
+            pending = ""
+        else:
+            pending = candidate
     return found
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
