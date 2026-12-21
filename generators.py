@@ -156,8 +156,8 @@ def get_door_materials(d: dict) -> list[dict]:
         for m in mats:
             if not isinstance(m, dict):
                 out.append({
-                    "part_needed": normalize_material_display("UNMAPPED: Malformed material entry", True, door_id),
-                    "unit": "Item", "qty": 1, "unit_cost_gbp": 0.0, "is_unmapped": True,
+                    "part_needed": normalize_material_display("UNMAPPED — spec required", True, door_id),
+                    "unit": "Item", "qty": None, "unit_cost_gbp": None, "is_unmapped": True,
                 })
                 continue
             missing_identity = (
@@ -178,15 +178,15 @@ def get_door_materials(d: dict) -> list[dict]:
             qty, bad_qty = _parse_strict_qty(m.get("qty"))
             unit_cost = _safe_float(m.get("unit_cost_gbp", 0.0), 0.0)
             if bad_qty or qty is None:
-                # Never silently drop malformed/TBD/fractional required materials — force QUOTE BLOCKED
                 is_unm = True
-                qty = 1
-                unit_cost = 0.0
-                raw_name = f"UNMAPPED: {raw_name} (Invalid Qty: {m.get('qty')})"
-            if is_unm or unit_cost <= 0:
-                # Force £0.00 on unmapped items so pre-filled estimates cannot bypass QUOTE BLOCKED
+                qty = None
+                unit_cost = None
+                raw_name = f"UNMAPPED: {raw_name} (Specification / quantity required)"
+            if is_unm:
+                unit_cost = None
+            elif unit_cost <= 0:
                 is_unm = True
-                unit_cost = 0.0
+                unit_cost = None
             out.append({
                 "part_needed": normalize_material_display(raw_name, is_unm, door_id),
                 "unit": safe_plain_text(m.get("unit"), "Unit"),
