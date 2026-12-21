@@ -214,7 +214,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         door_id = next((w["text"] for w in line if w["x0"] < 82 and _is_door_id(w["text"])), None)
                         if not door_id:
                             continue
-                        status_words = [w for w in line if 220 <= w["x0"] < 298]
+                        status_words = [w for w in line if 220 <= w["x0"] < 270]
                         status = " ".join(w["text"] for w in status_words)
                         location = " ".join(w["text"] for w in line if 82 <= w["x0"] < 181)
                         rating = " ".join(w["text"] for w in line if 181 <= w["x0"] < 230)
