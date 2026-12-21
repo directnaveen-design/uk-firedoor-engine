@@ -182,12 +182,10 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
         compact = re.sub(r"[^A-Z]", "", line.upper())
         if not compact:
             continue
-        exact = [label for token, label in known.items() if token in compact]
-        if len(exact) == 1:
-            found.append(exact[0])
-            continue
+        exact = [(token, label) for token, label in known.items() if token in compact]
         if exact:
-            found.extend(exact)
+            longest = max(len(token) for token, _label in exact)
+            found.append(next(label for token, label in exact if len(token) == longest))
             continue
         near = [label for token, label in known.items() if _within_one_edit(compact, token)]
         if len(near) == 1:
