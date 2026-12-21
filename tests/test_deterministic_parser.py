@@ -220,7 +220,7 @@ def test_realistic_four_block_schedule_extracts_hyphenated_and_stacked_door_ids(
     assert not any(door["door_id"].startswith("PH-") for door in doors)
     assert result["needs_review"] is True
     assert result["quote_blocked"] is True
-    assert any("Addendum" in reason for reason in result["_review_reasons"])
+    assert any("addendum" in reason.lower() for reason in result["_review_reasons"])
     assert any("Image/scanned content" in reason for reason in result["_review_reasons"])
     assert all("qty" not in door and "unit_cost_gbp" not in door for door in doors)
 
