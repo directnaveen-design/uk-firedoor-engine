@@ -51,7 +51,7 @@ def _is_door_id(value: Any) -> bool:
 
 
 def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
-    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "id") or "").strip()
+    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip()
     if not _is_door_id(door_id):
         raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
     location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip()
@@ -188,8 +188,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 if std_match:
                     metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
     if not doors and not scanned_pages:
-        raise ValueError("No explicitly headed Door Schedule rows found; manual review required")
-    hold = bool(reasons or scanned_pages)
+        reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
+    hold = bool(reasons or scanned_pages or not doors)
     return metadata | {
         "doors": doors, "_parser": "pdfplumber-deterministic",
         "_review_reasons": reasons, "scanned_pages": scanned_pages,
