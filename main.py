@@ -2479,6 +2479,41 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(not_inspected_doors) + len(excluded_doors)
 
             if total_surveyed == 0:
+                # A deterministic parser can return zero confirmed rows while still
+                # detecting schedule markers, scanned pages, or ambiguous stacked rows.
+                # Preserve those diagnostics as a structured manual HOLD instead of
+                # converting the evidence into an opaque ZeroDoorsError crash.
+                if chunk_review_reasons:
+                    diagnostic = "; ".join(str(reason) for reason in chunk_review_reasons)[:1800]
+                    manual_hold = {
+                        "status": "completed",
+                        "delivery_status": "held",
+                        "release_state": "HOLD_TIER_B_MANUAL",
+                        "quote_blocked": True,
+                        "needs_review": True,
+                        "total_surveyed": 0,
+                        "failed_count": 0,
+                        "passed_count": 0,
+                        "no_access_count": 0,
+                        "not_inspected_count": 0,
+                        "excluded_count": 0,
+                        "xlsx_path": None,
+                        "pdf_path": None,
+                        "output_pdf_sha256": None,
+                        "output_xlsx_sha256": None,
+                        "error_message": f"DETERMINISTIC_ZERO_DOORS_HOLD: {diagnostic}",
+                    }
+                    await update_job_status(client, job.job_id, manual_hold)
+                    _schedule_ops_alert(
+                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="DETERMINISTIC_EXTRACTION",
+                        severity="WARN",
+                        summary="No confirmed door rows extracted; parser diagnostics retained and job held for manual review.",
+                    )
+                    await tracker.append_status(
+                        client,
+                        "HOLD_TIER_B_MANUAL — no confirmed door rows; schedule/scanned-page diagnostics retained. No quote or client deliverable created.",
+                    )
+                    return
                 raise ValueError("ZeroDoorsError: No fire door inspection records were found in the uploaded PDF.")
 
             reasons = list(commercial_warnings) + list(proc_warnings) + chunk_review_reasons
