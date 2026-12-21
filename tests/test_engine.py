@@ -154,7 +154,8 @@ def test_job_id_and_rate_validation():
 
 
 def test_generator_p0_guards_and_zero_fail_survey(tmp_path):
-    # P0-03 & P0-04: is_unmapped=True with positive price MUST force £0; qty="TBD" MUST NOT drop item; NO_PARTS_REQ skipped
+    # Unmapped or unknown-quantity items remain present but never receive invented
+    # quantities or zero-price placeholders. NO_PARTS_REQ is intentionally omitted.
     mats = generators.get_door_materials({
         "door_id": "FD-99",
         "materials": [
@@ -164,7 +165,9 @@ def test_generator_p0_guards_and_zero_fail_survey(tmp_path):
         ],
     })
     assert len(mats) == 2
-    assert all(m["is_unmapped"] and m["unit_cost_gbp"] == 0.0 for m in mats)
+    assert all(m["is_unmapped"] for m in mats)
+    assert mats[0]["qty"] == 1 and mats[0]["unit_cost_gbp"] is None
+    assert mats[1]["qty"] is None and mats[1]["unit_cost_gbp"] is None
 
     # 100%-PASS survey (0 failed doors) MUST generate valid Excel & PDF without crashing
     pass_info = _sample_info()
@@ -523,7 +526,7 @@ def test_claim_job_processing_reclaims_stale_processing_lease(monkeypatch):
     assert "updated_at" in calls[1]
 
 
-def test_update_job_status_retries_without_missing_delivery_status_column(monkeypatch):
+def test_update_job_status_fails_closed_without_stripping_delivery_status(monkeypatch):
     import asyncio
 
     calls = []
@@ -531,25 +534,24 @@ def test_update_job_status_retries_without_missing_delivery_status_column(monkey
     def handler(request):
         import json as json_module
         calls.append(json_module.loads(request.content.decode("utf-8")))
-        if len(calls) == 1:
-            return httpx.Response(400, text='column "delivery_status" does not exist')
-        return httpx.Response(204)
+        return httpx.Response(400, text='column "delivery_status" does not exist')
 
     async def run():
         monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
         monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            await main.update_job_status(
-                client,
-                "fd_schema123",
-                {"status": "completed", "delivery_status": "delivered"},
-            )
+            with pytest.raises(httpx.HTTPStatusError):
+                await main.update_job_status(
+                    client,
+                    "fd_schema123",
+                    {"status": "completed", "delivery_status": "delivered"},
+                )
 
     asyncio.run(run())
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert calls[0]["status"] == "completed"
     assert calls[0]["delivery_status"] == "delivered"
-    assert "delivery_status" not in calls[1]
-    assert "updated_at" in calls[1]
+    assert "updated_at" in calls[0]
 
 
 
@@ -563,7 +565,7 @@ def test_negative_client_supply_and_labour_only_contradictions_block_materials()
     ])
     assert len(failed)==2
     assert all(d["is_unmapped"] for d in failed)
-    assert all(any(m["part_code"]=="UNMAPPED" and m["unit_cost_gbp"]==0 for m in d["materials"]) for d in failed)
+    assert all(any(m["part_code"]=="UNMAPPED" and m["unit_cost_gbp"] is None and m["qty"] is None for m in d["materials"]) for d in failed)
     assert any("affirmative source wording" in w for w in warnings)
 
 
@@ -726,7 +728,11 @@ def test_callback_follows_apps_script_redirect_and_requires_json_ack(monkeypatch
     def handler(request):
         seen.append((request.method, str(request.url)))
         if request.method == "POST":
-            return httpx.Response(302, headers={"Location": "/redirected-ack"}, text="redirect")
+            return httpx.Response(
+                302,
+                headers={"Location": "https://script.googleusercontent.com/macros/echo?user_content_key=synthetic&lib=synthetic"},
+                text="redirect",
+            )
         return httpx.Response(200, json={"ok": True, "draft_id": "draft-test-001"})
     async def run():
         monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://callback.example/endpoint")
