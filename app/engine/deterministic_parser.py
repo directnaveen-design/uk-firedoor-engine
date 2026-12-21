@@ -94,7 +94,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
         "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
-        "status": _status_column_value(status), "findings": findings,
+        "status": status, "findings": findings,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
         "est_time_minutes": minutes, "client_supplied": False, "materials": [], "page": page or 1,
@@ -221,7 +221,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         findings = " ".join(w["text"] for w in line if w["x0"] >= 298)
                         doors.append(_door({
                             "door_id": door_id, "location": location, "rating": rating,
-                            "status": status, "findings": findings,
+                            "status": _status_column_value(status), "findings": findings,
                         }, page_no + page_offset))
             if page_no == 1 and page_offset == 0:
                 for key, pattern in {
