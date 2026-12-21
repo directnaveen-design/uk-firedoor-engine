@@ -170,6 +170,25 @@ def _within_one_edit(left: str, right: str) -> bool:
     return True
 
 
+def _within_two_edits(left: str, right: str) -> bool:
+    """Bounded edit-distance check used only to retain wrapped cell fragments."""
+    if abs(len(left) - len(right)) > 2:
+        return False
+    previous = list(range(len(right) + 1))
+    for row_index, left_char in enumerate(left, 1):
+        current = [row_index]
+        for col_index, right_char in enumerate(right, 1):
+            current.append(min(
+                current[-1] + 1,
+                previous[col_index] + 1,
+                previous[col_index - 1] + (left_char != right_char),
+            ))
+        if min(current) > 2:
+            return False
+        previous = current
+    return previous[-1] <= 2
+
+
 def _status_tokens_in_cell(value: Any) -> list[str]:
     """Extract status tokens, tolerating wrapped text and one watermark-inserted character."""
     known = {
@@ -195,8 +214,13 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
         if len(near) == 1:
             found.append(near[0])
             pending = ""
-        else:
+        elif any(
+            token.startswith(candidate) or _within_two_edits(candidate, token)
+            for token in known
+        ):
             pending = candidate
+        else:
+            pending = ""
     return found
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
