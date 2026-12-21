@@ -243,29 +243,26 @@ def test_006_unknown_sku_holds_quote_and_keeps_qty_and_price_blank():
 
 
 def test_007_no_access_and_not_inspected_are_distinct_supported_statuses(tmp_path):
-    """Both statuses must remain distinct in schema, counts, Excel and PDF."""
-    problems = []
-    payload = {
-        "doors": [
-            _door_record("STATUS-NA", "no_access"),
-            _door_record("STATUS-NI", "not_inspected"),
-        ]
-    }
-    try:
-        validated = main.validate_door_extraction(payload)
-        statuses = {row["door_id"]: row["status"] for row in validated["doors"]}
-        if statuses != {"STATUS-NA": "no_access", "STATUS-NI": "not_inspected"}:
-            problems.append(f"Canonical status mismatch: {statuses}")
-    except ValueError as exc:
-        problems.append(f"Canonical schema rejected or collapsed NOT_INSPECTED: {exc}")
+    """Client deliverables preserve distinct counts and door IDs for both statuses."""
+    records = [
+        _door_record("STATUS-NA", "no_access"),
+        _door_record("STATUS-NI", "not_inspected"),
+    ]
+    payload = {"doors": records}
+    validated = main.validate_door_extraction(payload)
+    statuses = {row["door_id"]: row["status"] for row in validated["doors"]}
+    assert statuses == {"STATUS-NA": "no_access", "STATUS-NI": "not_inspected"}
 
     info = {
+        "job_id": "fd_status001",
         "building_name": "Status Separation Test",
         "client_company": "Synthetic Client Ltd",
         "contractor_company": "Synthetic Fire Doors Ltd",
+        "estimate_date": "21 Dec 2026",
         "survey_date": "2026-12-21",
         "survey_standard": "BS 8214:2026",
         "standard_version": "BS 8214:2026",
+        "estimate_reference_standard": "BS 8214:2026",
         "total_doors_surveyed": 2,
         "passed_count": 0,
         "no_access_count": 1,
@@ -273,11 +270,12 @@ def test_007_no_access_and_not_inspected_are_distinct_supported_statuses(tmp_pat
         "not_inspected_count": 1,
         "not_inspected_ids": ["STATUS-NI"],
         "excluded_count": 0,
+        "all_status_records": records,
     }
     workbook_path = tmp_path / "status-separation.xlsx"
     pdf_path = tmp_path / "status-separation.pdf"
-    generators.generate_excel_pack(info, [], str(workbook_path))
-    generators.generate_prework_pdf(info, [], str(pdf_path))
+    generators.generate_client_tender_schedule(info, str(workbook_path))
+    generators.generate_client_tender_pack_pdf(info, str(pdf_path))
 
     workbook = load_workbook(workbook_path, data_only=False)
     workbook_text = "\n".join(
@@ -290,12 +288,13 @@ def test_007_no_access_and_not_inspected_are_distinct_supported_statuses(tmp_pat
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages).lower()
 
     for label, text_value in (("Excel", workbook_text), ("PDF", pdf_text)):
-        if "no access" not in text_value or "status-na" not in text_value:
-            problems.append(f"{label} does not preserve the separate NO_ACCESS count/ID")
-        if "not inspected" not in text_value or "status-ni" not in text_value:
-            problems.append(f"{label} does not preserve the separate NOT_INSPECTED count/ID")
-    assert not problems, "; ".join(problems)
-
+        assert "no access" in text_value and "status-na" in text_value, (
+            f"{label} does not preserve the separate NO ACCESS count/ID"
+        )
+        assert "not inspected" in text_value and "status-ni" in text_value, (
+            f"{label} does not preserve the separate NOT INSPECTED count/ID"
+        )
+    assert all(cell.data_type != "f" for row in workbook.active.iter_rows() for cell in row)
 
 def test_008_asbestos_aib_and_steel_door_scope_are_quarantined():
     assert main.is_excluded_door("fail", "ACM asbestos suspected", "Do not disturb pending specialist survey")[0]
