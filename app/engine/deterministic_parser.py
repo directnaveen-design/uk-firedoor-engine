@@ -54,7 +54,7 @@ def _status_column_value(value: Any) -> str:
     """
     raw = re.sub(r"\s+", " ", str(value or "").strip())
     match = re.match(
-        r"^(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$)",
+        r"^(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$|(?=[A-Z][a-z]))",
         raw,
         re.I,
     )
