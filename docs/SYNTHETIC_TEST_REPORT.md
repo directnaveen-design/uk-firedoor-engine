@@ -1,85 +1,100 @@
 # Synthetic Test Report — Track 1 Deterministic Mode
 
-**Result:** <span>FAIL — 8 synthetic acceptance cases failed</span>  
-**Target:** `PRODUCTION_AI_ENABLED=false`  
-**Branch:** `test/synthetic-suite-track1-20261221`  
-**Draft PR:** [#23 — Track 1 synthetic pytest suite](https://github.com/directnaveen-design/uk-firedoor-engine/pull/23)  
-**Base:** `main` at `84ae97fb5166e2fa4937c1703dc00dad7f872ac2`  
-**Test commit executed:** `99a7b25afd3eadcb92f26534f3a11aa677912fad`  
-**Workflow:** FireDoor Engine CI, run #162 (`50667107700`)  
-**Test command:** `python -m pytest -v tests/`  
-**Pytest summary:** `8 failed, 195 passed, 1 warning in 7.55s`
+**Status: NOT RELEASE-READY — latest executed combined run failed.**
 
-## Execution controls
+- Branch: `phase1/track1-deterministic-no-invention`
+- Draft PR: [#22](https://github.com/directnaveen-design/uk-firedoor-engine/pull/22)
+- Synthetic suite source imported from Draft PR #23: `tests/test_synthetic_suite.py`
+- Target: `PRODUCTION_AI_ENABLED=false`
+- Executed workflow: [FireDoor Engine CI #167](https://github.com/directnaveen-design/uk-firedoor-engine/actions/runs/50702600337)
+- Executed commit: `30f08277875d52e0b38ab3b4cd67952f461ddb71`
+- Command: `python -m pytest -v tests/`
+- Result: **9 failed, 203 passed, 1 warning**.
+- Gitleaks, provider-lock, compileall, dependency pin checks, Ruff, Bandit and Trivy passed on that executed commit.
+- Subsequent targeted fixes were committed to the PR #22 branch after run #167. They have **not yet been executed by CI**, so this report does not label them verified.
 
-- The test module sets `PRODUCTION_AI_ENABLED=false` before importing the engine.
-- An autouse fixture replaces NVIDIA and Gemini provider entry points with test doubles. The provider-routing case also uses intercepted fakes and synthetic-only key strings; no external AI request was made.
-- Supabase dependencies are monkeypatched with synthetic in-memory responses. There are no live customer or production database calls.
-- PDF/XLSX artifacts are written to pytest temporary directories.
-- No SQL statements or migrations were run. No deployment or merge was performed.
-- GitHub Actions completed the repository policy checks, compileall, dependency pin check, Ruff, Bandit, and Trivy successfully. The workflow failed only at the pytest step.
+## 16-case result from executed commit
 
-## Case results
+| Case | Scenario | Executed result |
+|---|---|---|
+| TEST-001 | Baseline D001–D010 | PASS |
+| 01 | Clean 40-door counts and quote arithmetic | PASS |
+| 02 | Multiple defects remain one chargeable door unit | FAIL — test expected five return values; current processor returns six |
+| 03 | Paired/double doorset counting | PASS |
+| 04 | Duplicate/conflicting door IDs | PASS |
+| 05 | Missing labour rate | FAIL — legacy £55 fallback returned REQUOTE_READY |
+| 06 | Unknown SKU and blank quantity/price | FAIL — display normalization populated quantity 1 |
+| 07 | NO ACCESS versus NOT INSPECTED | FAIL — legacy Excel/PDF summaries omitted NOT INSPECTED |
+| 08 | Asbestos, AIB, M&E and steel exclusion | FAIL — steel-only description not excluded |
+| 09 | Formula injection | PASS |
+| 10 | Cross-contractor customer isolation | PASS |
+| 11 | Any door-count overrun requires approval | FAIL — 1-door overrun accepted |
+| 12 | Deliverable split, static values and reconciliation | FAIL — old test expected four files by default; no correct opt-in contract test yet |
+| 13 | Deterministic repeat-run output | PASS |
+| 14 | AI provider OFF and HTTP 302 callback safety | FAIL — Gemini path entered and redirects were followed |
+| 15 | Snapshot profile version and pricing basis | FAIL — profile version snapshot absent |
 
-| ID | Scenario | Status | Observed result / exact root cause |
-|---|---|---|---|
-| TEST-001 | Baseline regression, D001–D010 expected vs actual | **PASS** | All ten extracted statuses matched their expected values; no review reasons. |
-| 01 | Clean 40-door counts, materials, labour, net/VAT/gross | **PASS** | 40 doors; 40 material lines; 2,400 labour minutes; labour £2,400.00; material base £2,720.00; material total £3,128.00; net £5,628.00; VAT £1,125.60; gross £6,753.60. |
-| 02 | Multiple defects remain one commercial door unit | **PASS** | One door record with two material lines remained one chargeable door ID. |
-| 03 | Paired/double doorset leaf and set counting | **PASS** | A/B IDs expanded to two leaves; double-door SKU is configured with unit `Set`; display shows 2 leaves / 1 declared doorset. |
-| 04 | Duplicate/conflicting Door IDs hold without silent merge | **PASS** | Duplicate ID detected; first response asks for re-extraction; retry response is `VALIDATION_HOLD`. |
-| 05 | Missing labour rate holds; no £55/hr fallback | **FAIL** | `calculate_quote()` returned `REQUOTE_READY`, not `HOLD_NO_RATE`; inspected code defaults missing `labour_rate_gbp` to £55. |
-| 06 | Unknown SKU/spec blocks quote; quantity/price remain blank | **FAIL** | Quote did return `HOLD_UNMAPPED`, but workbook normalisation populated quantity as `1` rather than blank (and normalises the unit price to £0.00). |
-| 07 | NO ACCESS vs NOT INSPECTED remain distinct in schema, Excel, PDF and counts | **FAIL** | Canonical schema rejected `not_inspected`; both Excel and PDF also omitted the separate NOT_INSPECTED count/ID. Existing schema accepts only `pass`, `fail`, `no_access`, `excluded`. |
-| 08 | ACM/AIB, M&E and steel scope quarantined/excluded | **FAIL** | ACM, AIB and M&E-interface-only descriptions were detected; a steel-door-only description returned `is_excluded=false`, so steel scope is not automatically quarantined by that rule. |
-| 09 | Formula-injection prefixes neutralized as text | **PASS** | `=`, `+`, `-`, and `@` values were prefixed with an apostrophe and preserved as text. |
-| 10 | Customer A/B isolation | **PASS** | Requote route returned HTTP 403 `Tenant mismatch` for Customer B attempting to access Customer A's job. |
-| 11 | Insufficient credits/overrun held without approval | **FAIL** | A 1-door overrun (11 against a reservation of 10) returned `WITHIN_RESERVED_POOL`, not `HOLD_TOPUP`; the current helper allows up to five extra doors without an approval reference. |
-| 12 | Four-file split, PDF/XLSX reconciliation, static cached sheet values, forbidden strings/links | **FAIL** | Missing `INTERNAL_QS_WORKBOOK_v1.xlsx` and `BOM_AND_JOINER_PACK_v1.xlsx`; tabs 1–4 contain formulas without cached values; workbook contains Tally links; PDF does not expose expected £165.84 gross and XLSX has no matching cached gross. |
-| 13 | Repeat-run deterministic business content/calculations | **PASS** | Identical inputs returned identical quote content and output SHA-256. |
-| 14 | Provider disabled; safe failure/no fallback; HTTP 302 does not duplicate callbacks | **FAIL** | No `PRODUCTION_AI_ENABLED` engine gate exists; with the environment set false, routing still attempted NVIDIA then Gemini (both intercepted by fakes); an HTTP 302 was retried three times, not stopped after one attempt. |
-| 15 | Backup/snapshot restores exact profile version and pricing basis | **FAIL** | No persisted `profile_version` snapshot field was found in the inspected Python source and migrations; `pricing_basis` was also absent from the searched source. |
+## Fixes committed after run #167 (not yet CI-verified)
 
-## TEST-001 expected vs actual baseline
+- Removed the implicit labour-rate default from `calculate_quote`; missing labour rate now returns `HOLD_NO_RATE`.
+- Kept missing/unmapped quantities and prices blank in `get_door_materials`, rather than defaulting quantity to 1 and price to £0.
+- Added a hard Track 1 provider gate at the extraction entry point.
+- Changed callback POST to `follow_redirects=False`; the sender already limits itself to one POST and requires a JSON `ok: true` acknowledgement.
+- Added steel-door-only wording to the exclusion detector.
+- Changed credit overrun policy to hold on any positive excess.
+- Added `customer_id` and `profile_version` fields to the process request model (not yet sufficient to prove end-to-end tenant-bound snapshot persistence).
+- Updated the suite's processor unpacking for the six-value return and corrected its unmapped-quantity fixture.
 
-| Door ID | Expected status | Actual status | Result |
-|---|---|---|---|
-| D001 | fail | fail | PASS |
-| D002 | pass | pass | PASS |
-| D003 | no_access | no_access | PASS |
-| D004 | excluded | excluded | PASS |
-| D005 | fail | fail | PASS |
-| D006 | pass | pass | PASS |
-| D007 | no_access | no_access | PASS |
-| D008 | fail | fail | PASS |
-| D009 | excluded | excluded | PASS |
-| D010 | pass | pass | PASS |
+## Known remaining gaps
 
-## Deliverable case 12 — specific reconciliation findings
+1. Case 07: legacy `generate_excel_pack` and `generate_prework_pdf` still need explicit NOT INSPECTED count/ID output.
+2. Case 12: default two-file behavior and optional `include_internal_qs` / `include_bom_joiner` generation are not fully implemented or tested. No claim of PDF/XLSX arithmetic reconciliation is made.
+3. Case 15: `profile_version`, `pricing_basis`, `governing_standard` and `vat_treatment` still need to be persisted and restored as a job snapshot, not merely accepted as request fields.
+4. The requested `release_state` contract, `AUTO_PROCESS_ENABLED`, `AUTO_MERGE_PDFS`, customer-bound status/requote lookups, storage-path PII redaction and telemetry-safe recursive scrubbing remain to be implemented and tested.
+5. The Apps Script v4.2 receiver source is not in this repository. Receiver-side idempotent draft creation and exact payload parity cannot be verified from the Python sender alone.
+6. The optional internal QS workbook and BOM/Joiner pack need explicit opt-in tests that prove the default run emits exactly two files and opt-in emits four separate files.
 
-The generated files were inspected in a temporary directory. The existing generator created a client PDF and one workbook, but not the full requested 4-file split. The workbook's first four tabs contain formula cells, including `Executive_Dashboard!B6`, `C11:C18`, and `Carpenter_Schedule!G5`; openpyxl reports no cached values for these formulas. The workbook also includes Tally links. PDF text extraction did not find the expected gross amount `165.84`, and no XLSX cached numeric value matched it within £0.01.
+## Current callback payload emitted by the Python sender
 
-## Release-blocking fixes indicated by this run
+The current payload is assembled in `main.py` at the Apps Script callback boundary. Fields currently emitted:
 
-1. Add an explicit deterministic-mode gate so `PRODUCTION_AI_ENABLED=false` cannot enter NVIDIA/Gemini routing; preserve the existing DeepSeek UK lock.
-2. Remove implicit £55/hour quoting when the contractor's rate card is absent; return `HOLD_NO_RATE`.
-3. Preserve unmapped quantity/price as blank and keep the quote blocked.
-4. Add `not_inspected` to the canonical model and carry its count/ID through workbook and PDF separately from NO_ACCESS.
-5. Quarantine steel-door-only descriptions and ensure out-of-scope work is not emitted as active joinery instruction.
-6. Apply the requested insufficient-credit HOLD unless a valid explicit override exists.
-7. Produce the four named deliverables, use static values in workbook tabs 1–4, remove Tally links from deliverables, and reconcile PDF/XLSX totals to £0.01.
-8. Treat HTTP 302 as an unconfirmed terminal/redirect response without automatically repeating a callback that may create another draft; add an idempotency guard at the delivery boundary.
-9. Persist and recover both `profile_version` and `pricing_basis` in the job snapshot.
+```json
+{
+  "webhook_secret": "<configured secret>",
+  "job_id": "fd_example_001",
+  "event_type": "delivery_success",
+  "status": "completed",
+  "delivery_status": "pending_callback",
+  "gmail_thread_id": "<thread id>",
+  "sender_email": "<sender email>",
+  "client_name": "<end client name>",
+  "building_name": "<site name>",
+  "standard_version": "<effective standard>",
+  "survey_standard": "<survey standard>",
+  "estimate_reference_standard": "<estimate reference standard>",
+  "pdf_sha256": "<pdf sha256>",
+  "output_sha256": "<output sha256>",
+  "total_pages": 0,
+  "scanned_pages": 0,
+  "total_surveyed": 0,
+  "failed_count": 0,
+  "passed_count": 0,
+  "no_access_count": 0,
+  "not_inspected_count": 0,
+  "excluded_count": 0,
+  "unmapped_door_ids": [],
+  "needs_review": false,
+  "reasons": [],
+  "email_rate_suggestions": {},
+  "email_rate_mismatch": false,
+  "xlsx_path": "<remote xlsx path>",
+  "pdf_path": "<remote pdf path>",
+  "auto_send_enabled": false,
+  "delivery_mode": "DRAFT_ONLY",
+  "idempotency_key": "<sha256>"
+}
+```
 
-These are test findings. This PR intentionally changes tests and documentation only; production-engine fixes are not bundled into this suite-only change.
+The existing code has no `release_state`, `quote_blocked`, `internal_qs_xlsx_path`, or `bom_joiner_xlsx_path` in this callback object yet. The secret and customer data placeholders above are illustrative only; no live values are recorded here.
 
-## Run evidence
-
-- Run number: `162`
-- Run ID: `50667107700`
-- Executed head commit: `99a7b25afd3eadcb92f26534f3a11aa677912fad`
-- Full workflow result: failure at `Run regression tests (pytest)`
-- Pytest: `8 failed, 195 passed, 1 warning in 7.55s`
-- Warning: Starlette deprecation warning for using httpx with `starlette.testclient`.
-
-The PR remains **DRAFT** and must not be merged while any acceptance case is failing.
+**Release decision:** keep PR #22 Draft. Do not merge or deploy until a fresh full CI run reports zero failures and the remaining tenant, snapshot, release-state and optional-deliverable gates are closed.
