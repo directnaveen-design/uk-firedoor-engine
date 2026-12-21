@@ -107,11 +107,31 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
             code = str(material.get("part_code") or "")
             if material.get("is_unmapped") or code.upper() == "UNMAPPED":
                 return {"status": "HOLD_UNMAPPED", "quote_blocked": True, "reason": "Unmapped material prevents quote release"}
-            qty = int(material.get("qty", 1))
-            if qty < 0:
-                raise ValueError("Material quantity must be non-negative")
+            raw_qty = material.get("qty")
+            try:
+                qty_decimal = Decimal(str(raw_qty))
+            except (InvalidOperation, ValueError, TypeError):
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material quantity is missing or invalid; manual specification review is required",
+                }
+            if not qty_decimal.is_finite() or qty_decimal <= 0 or qty_decimal != qty_decimal.to_integral_value():
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material quantity is missing or invalid; manual specification review is required",
+                }
+            qty = int(qty_decimal)
+            raw_unit_cost = material.get("unit_cost_gbp", material.get("unit_price_gbp"))
+            if raw_unit_cost is None or raw_unit_cost == "":
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Material unit cost is missing; approved trade pricing is required",
+                }
             sku = sku_overrides.get(code, code)
-            unit = money(material.get("unit_cost_gbp", material.get("unit_price_gbp", 0)))
+            unit = money(raw_unit_cost)
             line = (unit * qty).quantize(MONEY, rounding=ROUND_HALF_UP)
             material_base += line
             lines.append({"door_id": door_id, "part_code": sku, "qty": qty,
