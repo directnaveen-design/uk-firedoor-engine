@@ -220,6 +220,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             page_text = page.extract_text() or ""
+            if re.search(r"\b(?:door[- ]by[- ]door\s+schedule|door\s+schedule)\b", page_text, re.I):
+                schedule_marker_pages += 1
             if re.search(r"\baddendum\s+[A-Z0-9-]+", page_text, re.I):
                 reasons.append(f"Revision addendum detected on page {page_no}; manual reconciliation required.")
             if re.search(r"\b(conflicting|contradictory|supersedes|superseded|amended dimension|tally discrepancy)\b", page_text, re.I):
