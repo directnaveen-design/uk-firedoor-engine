@@ -214,12 +214,12 @@ def get_door_materials(d: dict) -> list[dict]:
     unit_cost = _safe_float(d.get("unit_cost_gbp", 0.0), 0.0)
     if bad_qty or qty is None:
         is_unm = True
-        qty = 1
-        unit_cost = 0.0
-        part_name = f"UNMAPPED: {part_name} (Invalid Qty: {d.get('qty')})"
+        qty = None
+        unit_cost = None
+        part_name = f"UNMAPPED: {part_name} (Specification / quantity required)"
     if is_unm or unit_cost <= 0:
         is_unm = True
-        unit_cost = 0.0
+        unit_cost = None
     return [{
         "part_needed": normalize_material_display(part_name, is_unm, door_id),
         "unit": safe_plain_text(d.get("unit"), "Unit"),
