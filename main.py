@@ -1635,8 +1635,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_needed": f"UNMAPPED: {custom_desc}",
                         "unit": "Item",
                         "qty": q_dist[idx],
-                        "unit_cost_gbp": 0.0,
-                        "line_total_gbp": 0.0,
+                        "unit_cost_gbp": None,
+                        "line_total_gbp": None,
                         "is_unmapped": True,
                     })
 
@@ -1762,7 +1762,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 })
 
             door_has_unmapped = any(m["is_unmapped"] for m in mats)
-            total_parts_gbp = round(sum(float(m.get("line_total_gbp") or 0) for m in mats), 2)
+            total_parts_gbp = None if door_has_unmapped else round(sum(float(m.get("line_total_gbp") or 0) for m in mats), 2)
 
             if client_supplied or not mats:
                 primary_code = "NO_PARTS_REQ"
