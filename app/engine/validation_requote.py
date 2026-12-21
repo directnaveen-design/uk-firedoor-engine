@@ -106,7 +106,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         for material in materials:
             code = str(material.get("part_code") or "")
             if material.get("is_unmapped") or code.upper() == "UNMAPPED":
-                return {"status": "HOLD_UNMAPPED", "reason": "Unmapped material prevents quote release"}
+                return {"status": "HOLD_UNMAPPED", "quote_blocked": True, "reason": "Unmapped material prevents quote release"}
             qty = int(material.get("qty", 1))
             if qty < 0:
                 raise ValueError("Material quantity must be non-negative")
