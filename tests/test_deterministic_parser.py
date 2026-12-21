@@ -68,6 +68,14 @@ def test_genuine_schedule_invalid_status_fails_closed():
         parse_pdf_bytes(data)
 
 
+
+def test_coordinate_status_column_ignores_trailing_watermark_text_but_not_unknown_leading_status():
+    from app.engine.deterministic_parser import _status_column_value
+
+    assert _status_column_value("PASS OSurvey") == "PASS"
+    assert _status_column_value("NOT INSPECTED OSurvey") == "NOT INSPECTED"
+    assert _status_column_value("Maybe OSurvey") == "Maybe OSurvey"
+
 def test_mixed_digital_and_image_only_page_returns_structured_hold():
     from reportlab.pdfgen import canvas
     from PIL import Image
