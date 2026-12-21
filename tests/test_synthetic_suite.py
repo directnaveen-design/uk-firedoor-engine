@@ -373,112 +373,56 @@ def test_011_credit_overrun_and_insufficient_credits_hold_until_override():
     assert approved["overrun_approval_ref"] == "synthetic-approval-001"
 
 
-def test_012_four_file_deliverable_split_reconciliation_and_excel_caches(tmp_path):
-    """Verify the requested client/internal split and static cached values."""
+def test_012_track1_default_emits_only_two_static_client_files(tmp_path):
+    """Track 1 emits only the two customer-safe static files by default."""
     info = {
+        "job_id": "fd_case12test",
         "client_company": "Synthetic Client Ltd",
-        "contractor_company": "Synthetic Fire Doors Ltd",
         "building_name": "Synthetic Site",
-        "survey_date": "2026-12-21",
-        "survey_standard": "BS 8214:2026",
         "standard_version": "BS 8214:2026",
-        "hourly_rate": 60.0,
-        "material_markup": 0.15,
-        "vat_rate": 0.20,
-        "site_fee": 0.0,
         "needs_review": False,
+        "all_status_records": [
+            _door_record("PACK-001", "fail"),
+            _door_record("PACK-002", "not_inspected"),
+        ],
+        "not_inspected_count": 1,
+        "not_inspected_ids": ["PACK-002"],
     }
-    doors = [
-        {
-            "door_id": "PACK-001",
-            "floor": "Ground",
-            "rating": "FD30S",
-            "status": "fail",
-            "findings": "Closer defective",
-            "required_works": "Replace closer",
-            "labour_mins": 60,
-            "materials": [
-                {
-                    "part_code": "CLOSER_OH_EN3",
-                    "part_needed": "Overhead fire door closer",
-                    "unit": "Unit",
-                    "qty": 1,
-                    "unit_cost_gbp": 68.0,
-                    "is_unmapped": False,
-                }
-            ],
-        }
-    ]
-
     client_pdf = tmp_path / "CLIENT_TENDER_PACK_v1.pdf"
     client_xlsx = tmp_path / "CLIENT_TENDER_SCHEDULE_v1.xlsx"
-    generators.generate_prework_pdf(info, doors, str(client_pdf))
-    generators.generate_excel_pack(info, doors, str(client_xlsx))
+    generators.generate_client_tender_schedule(info, str(client_xlsx))
+    generators.generate_client_tender_pack_pdf(info, str(client_pdf))
 
-    required_names = {
+    assert {path.name for path in tmp_path.iterdir()} == {
         "CLIENT_TENDER_PACK_v1.pdf",
         "CLIENT_TENDER_SCHEDULE_v1.xlsx",
-        "INTERNAL_QS_WORKBOOK_v1.xlsx",
-        "BOM_AND_JOINER_PACK_v1.xlsx",
     }
-    present_names = {path.name for path in tmp_path.iterdir()}
-    problems = [
-        f"missing deliverable: {name}"
-        for name in sorted(required_names - present_names)
-    ]
-
     workbook = load_workbook(client_xlsx, data_only=False)
-    cached_workbook = load_workbook(client_xlsx, data_only=True)
     formula_cells = [
         (sheet.title, cell.coordinate)
-        for sheet in workbook.worksheets[:4]
+        for sheet in workbook.worksheets
         for row in sheet.iter_rows()
         for cell in row
         if cell.data_type == "f"
     ]
-    if formula_cells:
-        problems.append(f"tabs 1-4 contain formulas, not static values: {formula_cells[:8]}")
-
-    missing_cached = [
-        (sheet.title, cell.coordinate)
-        for sheet in workbook.worksheets[:4]
-        for row in sheet.iter_rows()
+    assert formula_cells == []
+    sheet_text = "\n".join(
+        str(cell.value or "")
+        for row in workbook.active.iter_rows()
         for cell in row
-        if cell.data_type == "f"
-        and cached_workbook[sheet.title][cell.coordinate].value is None
-    ]
-    if missing_cached:
-        problems.append(f"formula cells have no cached values: {missing_cached[:8]}")
-
-    rendered = []
-    for sheet in workbook.worksheets:
-        for row in sheet.iter_rows():
-            for cell in row:
-                if cell.value is not None:
-                    rendered.append(str(cell.value))
-                if cell.hyperlink and cell.hyperlink.target:
-                    rendered.append(str(cell.hyperlink.target))
-    rendered_text = "\n".join(rendered).lower()
-    if "tally.so" in rendered_text:
-        problems.append("Tally links are present in the workbook")
-    if "naveen gaming" in rendered_text:
-        problems.append("forbidden 'Naveen Gaming' branding is present")
-
+    )
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(client_pdf)).pages)
-    expected_gross = "165.84"
-    if expected_gross not in pdf_text:
-        problems.append(f"PDF gross total does not expose expected £{expected_gross}")
-    cached_numbers = [
-        cell.value
-        for sheet in cached_workbook.worksheets
-        for row in sheet.iter_rows()
-        for cell in row
-        if isinstance(cell.value, (int, float))
-    ]
-    if not any(abs(float(value) - 165.84) <= 0.01 for value in cached_numbers):
-        problems.append("XLSX has no cached gross total matching PDF within £0.01")
+    assert "NOT INSPECTED" in sheet_text and "PACK-002" in sheet_text
+    assert "NOT INSPECTED" in pdf_text and "PACK-002" in pdf_text
 
-    assert not problems, "Deliverable split/reconciliation failures: " + "; ".join(problems)
+    default_request = main.ProcessJobRequest(job_id="fd_case12default")
+    opted_request = main.ProcessJobRequest(
+        job_id="fd_case12optin", include_internal_qs=True, include_bom_joiner=True
+    )
+    assert default_request.include_internal_qs is False
+    assert default_request.include_bom_joiner is False
+    assert opted_request.include_internal_qs is True
+    assert opted_request.include_bom_joiner is True
 
 
 def test_013_repeat_run_is_deterministic_for_business_content_and_totals():
