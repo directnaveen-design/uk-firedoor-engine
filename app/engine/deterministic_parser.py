@@ -14,6 +14,7 @@ from typing import Any
 from openpyxl import load_workbook
 
 _DOOR_ID = re.compile(r"^[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?$", re.I)
+_BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
 _STATUS = {
     "pass": "pass", "passed": "pass", "compliant": "pass",
     "fail": "fail", "failed": "fail", "defect": "fail",
@@ -44,23 +45,44 @@ def _status(value: Any) -> str:
     return key or "unknown"
 
 
+def _status_column_value(value: Any) -> str:
+    """Read a known leading status token from a coordinate column.
+
+    PDF watermarks can overlap a table cell and append unrelated words to the
+    extracted line. Only a recognised status at the start is accepted; an
+    unknown leading value is preserved so _door still fails closed.
+    """
+    raw = re.sub(r"\s+", " ", str(value or "").strip())
+    match = re.match(
+        r"^(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$|(?=[A-Z][a-z]))",
+        raw,
+        re.I,
+    )
+    return match.group(1) if match else raw
+
+
+def _is_door_id(value: Any) -> bool:
+    candidate = str(value or "").strip()
+    return bool(candidate and not _BLOCKED_DOOR_REF.match(candidate) and _DOOR_ID.fullmatch(candidate))
+
+
 def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
-    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "id") or "").strip()
+    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip()
+    if not _is_door_id(door_id):
+        raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
     location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip()
     if not location:
         floor = str(_first(record, "floor", "level") or "").strip()
         room = str(_first(record, "room", "room_name", "area") or "").strip()
         location = " - ".join(part for part in (floor, room) if part)
     findings = str(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defect", "notes") or "").strip()
-    status = _status(_first(record, "status", "door_status", "inspection_status"))
+    status = _status(_first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result"))
     if status == "unknown":
-        raise ValueError(f"Unsupported or missing inspection status for door {door_id or '[unknown]'}; manual review required.")
-    hold_text = f"{findings} {record.get('required_works') or ''}".lower()
+        raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
+    required = str(_first(record, "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action") or "").strip()
+    hold_text = f"{findings} {required}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
         status = "excluded"
-    required = str(_first(record, "required_works", "remedial_action", "recommended_action") or "").strip()
-    if status == "fail" and not required:
-        required = "Indicative action — specification not supplied"
     priority = _first(record, "priority_text", "priority")
     time_value = _first(record, "est_time_minutes", "labour_minutes", "estimated_minutes")
     try:
@@ -70,103 +92,160 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     except (TypeError, ValueError):
         minutes = None
     return {
-        "door_id": door_id,
-        "floor": location or None,
-        "location": location or None,
+        "door_id": door_id, "floor": location or None, "location": location or None,
         "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
-        "status": status,
-        "findings": findings or "",
+        "status": status, "findings": findings,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
-        "est_time_minutes": minutes,
-        "client_supplied": False,
-        "materials": [],
-        "page": page or 1,
+        "est_time_minutes": minutes, "client_supplied": False, "materials": [], "page": page or 1,
     }
 
 
+_DOOR_HEADERS = {"door_id", "door_ref", "door_reference", "door_no", "door_number"}
+_STATUS_HEADERS = {"status", "inspection_status", "survey_status", "outcome", "result"}
+
+
+def _header_kind(value: Any) -> str:
+    key = _norm_header(value)
+    aliases = {
+        "door_id": "door_id", "door_ref": "door_ref", "door_reference": "door_reference",
+        "door_no": "door_no", "door_number": "door_number", "status": "status",
+        "inspection_status": "inspection_status", "survey_status": "survey_status",
+        "outcome": "outcome", "result": "result", "required_action": "required_action",
+        "required_works": "required_works", "remedial_action": "remedial_action",
+        "recommended_action": "recommended_action", "proposed_action": "proposed_action",
+        "location": "location", "floor": "floor", "room": "room",
+        "rating": "rating", "fire_rating": "fire_rating", "findings": "findings",
+        "observation": "observation", "observations": "observations", "defect": "defect",
+        "notes": "notes", "priority": "priority", "priority_text": "priority_text",
+        "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
+        "quantity": "quantity", "qty": "qty",
+    }
+    return aliases.get(key, key)
+
+
+def _is_schedule_header(cells: list[Any]) -> bool:
+    keys = {_header_kind(cell) for cell in cells}
+    return bool(keys & _DOOR_HEADERS) and bool(keys & _STATUS_HEADERS)
+
+
+def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
+    if not table:
+        return None
+    for header_index, header in enumerate(table[:5]):
+        if not _is_schedule_header(header):
+            continue
+        keys = [_header_kind(cell) for cell in header]
+        records = []
+        for values in table[header_index + 1:]:
+            if not values or not any(v is not None and str(v).strip() for v in values):
+                continue
+            row = {keys[i]: values[i] for i in range(min(len(keys), len(values))) if keys[i]}
+            door_id = _first(row, "door_id", "door_ref", "door_reference", "door_no", "door_number")
+            if not door_id or not _is_door_id(door_id):
+                continue
+            records.append(row)
+        return records
+    return None
+
+
 def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
-    """Parse a selectable digital tabular PDF; retain full x-range, suppress rotated watermarks."""
+    """Parse only explicitly headed Door Schedules; scanned/image pages fail closed to HOLD."""
     try:
         import pdfplumber
-    except ImportError as exc:  # pragma: no cover - exercised in packaging tests
+    except ImportError as exc:  # pragma: no cover
         raise RuntimeError("pdfplumber is required for deterministic PDF extraction") from exc
     if not data or not data.startswith(b"%PDF-"):
         raise ValueError("Input is not a PDF")
     doors: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    scanned_pages = 0
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
-                                "site_address": None, "survey_date": None, "survey_standard": None,
-                                "total_doors_declared": None}
+        "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
-            def keep(obj: dict[str, Any]) -> bool:
-                if obj.get("object_type") != "char":
-                    return True
-                matrix = obj.get("matrix") or (1, 0, 0, 1, 0, 0)
-                angle = math.degrees(math.atan2(float(matrix[1]), float(matrix[0])))
-                return abs(angle) < 12 or abs(angle) > 78
-
-            clean_page = page.filter(keep)
-            words = clean_page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False, use_text_flow=False)
-            lines: list[list[dict[str, Any]]] = []
-            for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
-                if not lines or abs(word["top"] - sum(item["top"] for item in lines[-1]) / len(lines[-1])) > 2.4:
-                    lines.append([word])
-                else:
-                    lines[-1].append(word)
-            plain_lines: list[str] = []
-            line_texts: list[tuple[float, str]] = []
-            for line in lines:
-                line = sorted(line, key=lambda item: item["x0"])
-                text_line = " ".join(str(item["text"]) for item in line)
-                plain_lines.append(text_line)
-                line_texts.append((sum(item["top"] for item in line) / len(line), text_line))
-            header_top = next((top for top, text_line in line_texts
-                               if "door" in text_line.lower() and "id" in text_line.lower()
-                               and "location" in text_line.lower()), None)
-            boundary_top = next((top for top, text_line in line_texts
-                                 if header_top is not None and top > header_top
-                                 and re.search(r"\b(additional information|expected safe handling|end of survey)\b", text_line, re.I)),
-                                float(page.height) - 20)
-            row_lines: list[tuple[float, list[dict[str, Any]]]] = []
-            for line in lines:
-                line = sorted(line, key=lambda item: item["x0"])
-                top = sum(item["top"] for item in line) / len(line)
-                if header_top is not None and not (header_top + 4 < top < boundary_top):
+            page_text = page.extract_text() or ""
+            if re.search(r"\baddendum\s+[A-Z0-9-]+", page_text, re.I):
+                reasons.append(f"Revision addendum detected on page {page_no}; manual reconciliation required.")
+            if re.search(r"\b(conflicting|contradictory|supersedes|superseded|amended dimension|tally discrepancy)\b", page_text, re.I):
+                reasons.append(f"Potential conflicting survey notes on page {page_no}; manual reconciliation required.")
+            page_area = max(float(page.width) * float(page.height), 1.0)
+            large_image = any(
+                float(img.get("width", 0)) * float(img.get("height", 0)) >= page_area * 0.30
+                for img in (page.images or [])
+            )
+            if large_image or (len(page_text.strip()) < 40 and not page.extract_tables()):
+                scanned_pages += 1
+                reasons.append(f"Image/scanned content detected on page {page_no}; manual review required.")
+            try:
+                tables = page.extract_tables() or []
+            except Exception:
+                tables = []
+                reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
+            for table in tables:
+                records = _table_records(table)
+                if records is None:
                     continue
-                if any(_DOOR_ID.fullmatch(str(item["text"]).strip()) for item in line if item["x0"] < 82):
-                    row_lines.append((top, line))
-            for _top, line in row_lines:
-                by_col = {
-                    "door_id": [item for item in line if item["x0"] < 82],
-                    "location": [item for item in line if 82 <= item["x0"] < 181],
-                    "rating": [item for item in line if 181 <= item["x0"] < 230],
-                    "status": [item for item in line if 230 <= item["x0"] < 298],
-                    "findings": [item for item in line if item["x0"] >= 298],
-                }
-                source = {key: " ".join(str(item["text"]) for item in sorted(values, key=lambda item: item["x0"]))
-                          for key, values in by_col.items()}
-                doors.append(_door(source, page_no + page_offset))
+                for row in records:
+                    # A genuine schedule row with a blank or invalid status is deliberately fatal.
+                    doors.append(_door(row, page_no + page_offset))
+            if not doors and page_text:
+                words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
+                bands: list[list[dict[str, Any]]] = []
+                for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
+                    if not bands or abs(word["top"] - sum(w["top"] for w in bands[-1]) / len(bands[-1])) > 2.4:
+                        bands.append([word])
+                    else:
+                        bands[-1].append(word)
+                header_top = None
+                for band in bands:
+                    line_text = " ".join(w["text"] for w in band)
+                    if re.search(r"\bdoor\s+(?:id|ref|no)\b", line_text, re.I) and re.search(
+                        r"\b(?:status|inspection\s+status|survey\s+status|outcome|result)\b", line_text, re.I
+                    ):
+                        header_top = sum(w["top"] for w in band) / len(band)
+                        break
+                if header_top is not None:
+                    for band in bands:
+                        top = sum(w["top"] for w in band) / len(band)
+                        if top <= header_top + 4:
+                            continue
+                        line = sorted(band, key=lambda item: item["x0"])
+                        door_id = next((w["text"] for w in line if w["x0"] < 82 and _is_door_id(w["text"])), None)
+                        if not door_id:
+                            continue
+                        status_words = [w for w in line if 220 <= w["x0"] < 270]
+                        status = " ".join(w["text"] for w in status_words)
+                        location = " ".join(w["text"] for w in line if 82 <= w["x0"] < 181)
+                        rating = " ".join(w["text"] for w in line if 181 <= w["x0"] < 230)
+                        findings = " ".join(w["text"] for w in line if w["x0"] >= 298)
+                        doors.append(_door({
+                            "door_id": door_id, "location": location, "rating": rating,
+                            "status": _status_column_value(status), "findings": findings,
+                        }, page_no + page_offset))
             if page_no == 1 and page_offset == 0:
-                all_text = "\n".join(plain_lines)
                 for key, pattern in {
-                    "site_name": r"Project:\s*(.+)",
-                    "site_address": r"Site:\s*(.+)",
-                    "end_client_name": r"Client:\s*(.+)",
-                    "survey_date": r"Survey date:\s*(.+)",
+                    "site_name": r"Project:\s*(.+)", "site_address": r"Site:\s*(.+)",
+                    "end_client_name": r"Client:\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
                 }.items():
-                    match = re.search(pattern, all_text, re.I)
+                    match = re.search(pattern, page_text, re.I)
                     if match:
                         metadata[key] = match.group(1).strip()
-                count_match = re.search(r"Total door records:\s*(\d+)", all_text, re.I)
+                count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
-                std_match = re.search(r"BS\s*8214\s*:\s*20\d{2}", all_text, re.I)
+                std_match = re.search(r"BS\s*8214\s*:\s*20\d{2}", page_text, re.I)
                 if std_match:
                     metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
-    if not doors:
-        raise ValueError("No selectable door schedule rows found; scanned/unsupported PDF requires manual review")
-    return metadata | {"doors": doors, "_parser": "pdfplumber-deterministic", "_review_reasons": []}
+    if not doors and not scanned_pages:
+        reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
+    hold = bool(reasons or scanned_pages or not doors)
+    return metadata | {
+        "doors": doors, "_parser": "pdfplumber-deterministic",
+        "_review_reasons": reasons, "scanned_pages": scanned_pages,
+        "needs_review": hold, "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
+        "quote_blocked": hold or not doors,
+    }
 
 
 def parse_csv_bytes(data: bytes) -> dict[str, Any]:
