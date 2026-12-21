@@ -246,6 +246,6 @@ def test_status_cell_watermark_fragments_are_normalised_only_within_one_edit():
     assert _status_tokens_in_cell("AEXCLUDED") == ["excluded"]
     assert _status_tokens_in_cell("EXCTLUDED") == ["excluded"]
     assert _status_tokens_in_cell("NOT INSPECTED-D") == ["not inspected"]
-    assert _status_tokens_in_cell("NO A\\nCCES\\nS") == ["no access"]
-    assert _status_tokens_in_cell("NOT I\\nNSPE\\nCTED") == ["not inspected"]
+    assert _status_tokens_in_cell("NO A\nCCES\nS") == ["no access"]
+    assert _status_tokens_in_cell("NOT I\nNSPE\nCTED") == ["not inspected"]
     assert _status_tokens_in_cell("Maybe") == []
