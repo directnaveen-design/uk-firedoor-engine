@@ -149,15 +149,50 @@ def _door_ids_in_cell(value: Any) -> list[str]:
     return found
 
 
-def _status_tokens_in_cell(value: Any) -> list[str]:
-    """Extract recognised status tokens in document order, ignoring watermark fragments."""
-    raw = re.sub(r"\s+", " ", str(value or "").strip())
-    pattern = re.compile(
-        r"\b(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)\b",
-        re.I,
-    )
-    return [match.group(1) for match in pattern.finditer(raw)]
+def _within_one_edit(left: str, right: str) -> bool:
+    """True only when strings differ by one insertion, deletion, or substitution."""
+    if abs(len(left) - len(right)) > 1:
+        return False
+    if left == right:
+        return True
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+    short, long = (left, right) if len(left) < len(right) else (right, left)
+    index = edits = 0
+    for char in long:
+        if index < len(short) and short[index] == char:
+            index += 1
+        else:
+            edits += 1
+            if edits > 1:
+                return False
+    return True
 
+
+def _status_tokens_in_cell(value: Any) -> list[str]:
+    """Extract status tokens, tolerating at most one watermark-inserted character."""
+    known = {
+        "NOTINSPECTED": "not inspected", "NOACCESS": "no access",
+        "PASSED": "passed", "PASS": "pass", "FAILED": "failed", "FAIL": "fail",
+        "COMPLIANT": "compliant", "DEFECT": "defect", "EXCLUDED": "excluded",
+        "ONHOLD": "on hold", "HOLD": "hold", "QUARANTINED": "quarantined",
+    }
+    found = []
+    for line in str(value or "").splitlines():
+        compact = re.sub(r"[^A-Z]", "", line.upper())
+        if not compact:
+            continue
+        exact = [label for token, label in known.items() if token in compact]
+        if len(exact) == 1:
+            found.append(exact[0])
+            continue
+        if exact:
+            found.extend(exact)
+            continue
+        near = [label for token, label in known.items() if _within_one_edit(compact, token)]
+        if len(near) == 1:
+            found.append(near[0])
+    return found
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
     if not table:
