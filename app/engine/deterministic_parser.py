@@ -212,6 +212,9 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     doors: list[dict[str, Any]] = []
     reasons: list[str] = []
     scanned_pages = 0
+    schedule_marker_pages = 0
+    schedule_header_pages = 0
+    rejected_schedule_rows = 0
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
@@ -234,14 +237,26 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
             except Exception:
                 tables = []
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
+            page_has_schedule_header = False
             for table in tables:
                 records = _table_records(table)
                 if records is None:
                     continue
+                page_has_schedule_header = True
+                schedule_header_pages += 1
+                if not records:
+                    reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
                 for row in records:
-                    # A genuine schedule row with a blank or invalid status is deliberately fatal.
+                    review_reason = row.get("__parser_review_reason__")
+                    if review_reason:
+                        rejected_schedule_rows += 1
+                        reasons.append(f"{review_reason} Page {page_no}.")
+                        continue
+                    # A genuine single-door schedule row with an invalid status remains fatal.
                     doors.append(_door(row, page_no + page_offset))
-            if not doors and page_text:
+            # Never let a coordinate heuristic override an explicitly detected but
+            # ambiguous table schedule. Use it only when this page has no table header.
+            if not page_has_schedule_header and page_text:
                 words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
                 bands: list[list[dict[str, Any]]] = []
                 for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
@@ -289,8 +304,15 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 std_match = re.search(r"BS\s*8214\s*:\s*20\d{2}", page_text, re.I)
                 if std_match:
                     metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
-    if not doors and not scanned_pages:
-        reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
+    if not doors:
+        reasons.append(
+            "ZERO_DOORS_DIAGNOSTIC: no valid records extracted; "
+            f"schedule_header_pages={schedule_header_pages}; "
+            f"schedule_marker_pages={schedule_marker_pages}; "
+            f"scanned_pages={scanned_pages}; rejected_schedule_rows={rejected_schedule_rows}."
+        )
+        if not scanned_pages:
+            reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
     hold = bool(reasons or scanned_pages or not doors)
     return metadata | {
         "doors": doors, "_parser": "pdfplumber-deterministic",
