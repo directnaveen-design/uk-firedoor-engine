@@ -371,8 +371,9 @@ def test_single_material_fallback_never_drops_invalid_qty():
     })
     assert len(mats) == 1
     assert mats[0]["is_unmapped"] is True
-    assert mats[0]["qty"] == 1
-    assert mats[0]["unit_cost_gbp"] == 0.0
+    assert mats[0]["qty"] is None
+    assert mats[0]["unit_cost_gbp"] is None
+    assert mats[0]["is_unmapped"] is True
     assert generators.get_door_materials({"door_id": "FD-78", "materials": []}) == []
     assert generators.get_door_materials({
         "door_id": "FD-79",
