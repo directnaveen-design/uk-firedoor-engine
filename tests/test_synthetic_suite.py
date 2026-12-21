@@ -539,6 +539,88 @@ def test_014_provider_gate_and_http_302_do_not_create_duplicate_callback_drafts(
     assert not problems, "; ".join(problems)
 
 
+
+def test_callback_redirect_allows_exactly_one_validated_googleusercontent_get(monkeypatch):
+    class Response:
+        def __init__(self, status_code, text="", headers=None, body=None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {}
+            self._body = body
+
+        def json(self):
+            if self._body is None:
+                raise ValueError("not JSON")
+            return self._body
+
+    class FakeClient:
+        def __init__(self, location):
+            self.location = location
+            self.calls = []
+
+        async def post(self, url, **kwargs):
+            self.calls.append(("POST", url, kwargs))
+            return Response(302, "redirect", {"location": self.location})
+
+        async def get(self, url, **kwargs):
+            self.calls.append(("GET", url, kwargs))
+            return Response(200, '{"ok":true}', body={"ok": True})
+
+    monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://script.google.com/macros/s/test/exec")
+    valid = FakeClient("https://script.googleusercontent.com/macros/echo?user_content_key=synthetic")
+    ok, code, _ = asyncio.run(main.post_callback_with_retry(valid, {"job_id": "fd_redirect001"}))
+    assert ok is True and code == 200
+    assert [call[0] for call in valid.calls] == ["POST", "GET"]
+    assert valid.calls[0][2]["follow_redirects"] is False
+    assert valid.calls[1][2]["follow_redirects"] is False
+
+    invalid = FakeClient("https://script.googleusercontent.com.evil.invalid/steal")
+    ok, code, preview = asyncio.run(main.post_callback_with_retry(invalid, {"job_id": "fd_redirect002"}))
+    assert ok is False and code == 302
+    assert len(invalid.calls) == 1
+    assert "callback_unconfirmed" in preview
+
+
+def test_quote_validation_rejects_invalid_supplied_rate_before_missing_rate_hold():
+    payload = {
+        "doors": [],
+        "rates": {"material_markup": "-0.01", "vat_rate": "0.20"},
+    }
+    with pytest.raises(ValueError):
+        calculate_quote(payload)
+
+    for invalid in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ValueError):
+            calculate_quote({
+                "doors": [],
+                "rates": {
+                    "labour_rate_gbp": invalid,
+                    "material_markup": "0.15",
+                    "vat_rate": "0.20",
+                    "site_fee_gbp": "0",
+                },
+            })
+
+
+def test_request_contract_keeps_vat_treatment_and_cis_separate():
+    job = main.ProcessJobRequest(
+        job_id="fd_contract001",
+        customer_id="cust-synthetic",
+        pricing_basis="ELEMENTAL_BUILDUP",
+        profile_version="profile-v1",
+        standard_version="BS 8214:2026",
+        source_format="xlsx",
+        vat_treatment="standard",
+        cis_mentioned=True,
+        include_internal_qs=True,
+        include_bom_joiner=True,
+        is_test=True,
+    )
+    assert job.vat_treatment == "standard"
+    assert job.cis_mentioned is True
+    assert job.is_test is True
+    assert job.source_format == "xlsx"
+
 def test_015_backup_snapshot_recovers_exact_profile_version_and_pricing_basis():
     """Persisted snapshot schema must retain both pricing/profile provenance keys."""
     source_paths = [ROOT / "main.py"]
