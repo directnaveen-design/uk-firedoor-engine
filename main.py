@@ -2341,6 +2341,32 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 total_pages = len(PdfReader(io.BytesIO(pdf_bytes)).pages)
                 scanned_pdf_pages = await asyncio.to_thread(count_scanned_pages, pdf_bytes)
                 audit_total_pages = total_pages
+                if not PRODUCTION_AI_ENABLED and total_pages > 0 and scanned_pdf_pages >= total_pages:
+                    manual_hold = {
+                        "status": "completed",
+                        "delivery_status": "held",
+                        "release_state": "HOLD_TIER_B_MANUAL",
+                        "quote_blocked": True,
+                        "needs_review": True,
+                        "total_surveyed": 0,
+                        "failed_count": 0,
+                        "passed_count": 0,
+                        "no_access_count": 0,
+                        "not_inspected_count": 0,
+                        "excluded_count": 0,
+                        "xlsx_path": None,
+                        "pdf_path": None,
+                        "output_pdf_sha256": None,
+                        "output_xlsx_sha256": None,
+                        "error_message": "Scanned/image-only PDF cannot be deterministically extracted in Track 1; manual review required.",
+                    }
+                    await update_job_status(client, job.job_id, manual_hold)
+                    _schedule_ops_alert(
+                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="TIER_B_MANUAL_HOLD", severity="WARN",
+                        summary="Scanned/image-only survey held for manual review; no AI provider call or client draft was attempted.",
+                    )
+                    await tracker.append_status(client, "HOLD_TIER_B_MANUAL — scanned/image-only PDF requires manual review; no client draft created.")
+                    return
                 if PRODUCTION_AI_ENABLED:
                     total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
                 else:
