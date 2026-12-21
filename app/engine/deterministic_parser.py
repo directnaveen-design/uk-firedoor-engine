@@ -173,6 +173,40 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 for row in records:
                     # A genuine schedule row with a blank or invalid status is deliberately fatal.
                     doors.append(_door(row, page_no + page_offset))
+            if not doors and page_text:
+                words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
+                bands: list[list[dict[str, Any]]] = []
+                for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
+                    if not bands or abs(word["top"] - sum(w["top"] for w in bands[-1]) / len(bands[-1])) > 2.4:
+                        bands.append([word])
+                    else:
+                        bands[-1].append(word)
+                header_top = None
+                for band in bands:
+                    line_text = " ".join(w["text"] for w in band)
+                    if re.search(r"\bdoor\s+(?:id|ref|no)\b", line_text, re.I) and re.search(
+                        r"\b(?:status|inspection\s+status|survey\s+status|outcome|result)\b", line_text, re.I
+                    ):
+                        header_top = sum(w["top"] for w in band) / len(band)
+                        break
+                if header_top is not None:
+                    for band in bands:
+                        top = sum(w["top"] for w in band) / len(band)
+                        if top <= header_top + 4:
+                            continue
+                        line = sorted(band, key=lambda item: item["x0"])
+                        door_id = next((w["text"] for w in line if w["x0"] < 82 and _is_door_id(w["text"])), None)
+                        if not door_id:
+                            continue
+                        status_words = [w for w in line if 220 <= w["x0"] < 298]
+                        status = " ".join(w["text"] for w in status_words)
+                        location = " ".join(w["text"] for w in line if 82 <= w["x0"] < 181)
+                        rating = " ".join(w["text"] for w in line if 181 <= w["x0"] < 230)
+                        findings = " ".join(w["text"] for w in line if w["x0"] >= 298)
+                        doors.append(_door({
+                            "door_id": door_id, "location": location, "rating": rating,
+                            "status": status, "findings": findings,
+                        }, page_no + page_offset))
             if page_no == 1 and page_offset == 0:
                 for key, pattern in {
                     "site_name": r"Project:\s*(.+)", "site_address": r"Site:\s*(.+)",
