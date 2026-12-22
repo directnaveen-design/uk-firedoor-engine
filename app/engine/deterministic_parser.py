@@ -13,7 +13,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-_DOOR_ID = re.compile(r"^[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?$", re.I)
+_DOOR_ID = re.compile(r"^(?:[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?|[A-Z]{1,8}(?:[-_][A-Z0-9]{1,8}){2,3})$", re.I)
 _BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
 _STATUS = {
     "pass": "pass", "passed": "pass", "compliant": "pass",
@@ -120,14 +120,108 @@ def _header_kind(value: Any) -> str:
         "notes": "notes", "priority": "priority", "priority_text": "priority_text",
         "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
         "quantity": "quantity", "qty": "qty",
+        "level_location": "location", "observation_finding": "observation",
+        "proposed_contractor_action": "proposed_action",
+        "door_type_marking": "door_type", "size_as_recorded": "size_recorded",
     }
-    return aliases.get(key, key)
+    if key in aliases:
+        return aliases[key]
+    # Watermarks and narrow PDF columns can split or append characters in a header.
+    compact = key.replace("_", "")
+    for prefix in ("door_id", "door_ref", "door_reference", "door_no", "door_number",
+                   "status", "inspection_status", "survey_status", "outcome", "result"):
+        if compact.startswith(prefix.replace("_", "")):
+            return aliases.get(prefix, prefix)
+    return key
 
 
 def _is_schedule_header(cells: list[Any]) -> bool:
     keys = {_header_kind(cell) for cell in cells}
     return bool(keys & _DOOR_HEADERS) and bool(keys & _STATUS_HEADERS)
 
+
+def _door_ids_in_cell(value: Any) -> list[str]:
+    """Return only complete, allowed Door IDs from a possibly stacked cell."""
+    found = []
+    for line in str(value or "").splitlines():
+        candidate = line.strip().strip("|")
+        if _is_door_id(candidate) and candidate not in found:
+            found.append(candidate)
+    return found
+
+
+def _within_one_edit(left: str, right: str) -> bool:
+    """True only when strings differ by one insertion, deletion, or substitution."""
+    if abs(len(left) - len(right)) > 1:
+        return False
+    if left == right:
+        return True
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+    short, long = (left, right) if len(left) < len(right) else (right, left)
+    index = edits = 0
+    for char in long:
+        if index < len(short) and short[index] == char:
+            index += 1
+        else:
+            edits += 1
+            if edits > 1:
+                return False
+    return True
+
+
+def _within_two_edits(left: str, right: str) -> bool:
+    """Bounded edit-distance check used only to retain wrapped cell fragments."""
+    if abs(len(left) - len(right)) > 2:
+        return False
+    previous = list(range(len(right) + 1))
+    for row_index, left_char in enumerate(left, 1):
+        current = [row_index]
+        for col_index, right_char in enumerate(right, 1):
+            current.append(min(
+                current[-1] + 1,
+                previous[col_index] + 1,
+                previous[col_index - 1] + (left_char != right_char),
+            ))
+        if min(current) > 2:
+            return False
+        previous = current
+    return previous[-1] <= 2
+
+
+def _status_tokens_in_cell(value: Any) -> list[str]:
+    """Extract status tokens, tolerating wrapped text and one watermark-inserted character."""
+    known = {
+        "NOTINSPECTED": "not inspected", "NOACCESS": "no access",
+        "PASSED": "passed", "PASS": "pass", "FAILED": "failed", "FAIL": "fail",
+        "COMPLIANT": "compliant", "DEFECT": "defect", "EXCLUDED": "excluded",
+        "ONHOLD": "on hold", "HOLD": "hold", "QUARANTINED": "quarantined",
+    }
+    found = []
+    pending = ""
+    for line in str(value or "").splitlines():
+        compact = re.sub(r"[^A-Z]", "", line.upper())
+        if not compact:
+            continue
+        exact = [(token, label) for token, label in known.items() if token in compact]
+        if exact:
+            longest = max(len(token) for token, _label in exact)
+            found.append(next(label for token, label in exact if len(token) == longest))
+            pending = ""
+            continue
+        candidate = pending + compact
+        near = [label for token, label in known.items() if _within_one_edit(candidate, token)]
+        if len(near) == 1:
+            found.append(near[0])
+            pending = ""
+        elif any(
+            token.startswith(candidate) or _within_two_edits(candidate, token)
+            for token in known
+        ):
+            pending = candidate
+        else:
+            pending = ""
+    return found
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
     if not table:
@@ -141,13 +235,35 @@ def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
             if not values or not any(v is not None and str(v).strip() for v in values):
                 continue
             row = {keys[i]: values[i] for i in range(min(len(keys), len(values))) if keys[i]}
-            door_id = _first(row, "door_id", "door_ref", "door_reference", "door_no", "door_number")
-            if not door_id or not _is_door_id(door_id):
+            id_key = next((key for key in ("door_id", "door_ref", "door_reference", "door_no", "door_number") if row.get(key)), None)
+            if not id_key:
                 continue
-            records.append(row)
+            door_ids = _door_ids_in_cell(row[id_key])
+            if not door_ids:
+                continue
+            status_key = next((key for key in ("status", "inspection_status", "survey_status", "outcome", "result") if key in row), None)
+            raw_status = row.get(status_key) if status_key else None
+            status_tokens = _status_tokens_in_cell(raw_status)
+            if len(door_ids) > 1:
+                if len(status_tokens) != len(door_ids):
+                    records.append({
+                        "__parser_review_reason__": (
+                            f"STACKED_ROW_ALIGNMENT_UNSAFE: {len(door_ids)} Door IDs but "
+                            f"{len(status_tokens)} recognised status values; row was not expanded."
+                        )
+                    })
+                    continue
+                for index, door_id in enumerate(door_ids):
+                    expanded = dict(row)
+                    expanded[id_key] = door_id
+                    expanded[status_key] = status_tokens[index]
+                    records.append(expanded)
+            else:
+                if status_key and len(status_tokens) == 1:
+                    row[status_key] = status_tokens[0]
+                records.append(row)
         return records
     return None
-
 
 def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     """Parse only explicitly headed Door Schedules; scanned/image pages fail closed to HOLD."""
@@ -160,11 +276,16 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     doors: list[dict[str, Any]] = []
     reasons: list[str] = []
     scanned_pages = 0
+    schedule_marker_pages = 0
+    schedule_header_pages = 0
+    rejected_schedule_rows = 0
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             page_text = page.extract_text() or ""
+            if re.search(r"\b(?:door[- ]by[- ]door\s+schedule|door\s+schedule)\b", page_text, re.I):
+                schedule_marker_pages += 1
             if re.search(r"\baddendum\s+[A-Z0-9-]+", page_text, re.I):
                 reasons.append(f"Revision addendum detected on page {page_no}; manual reconciliation required.")
             if re.search(r"\b(conflicting|contradictory|supersedes|superseded|amended dimension|tally discrepancy)\b", page_text, re.I):
@@ -182,14 +303,26 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
             except Exception:
                 tables = []
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
+            page_has_schedule_header = False
             for table in tables:
                 records = _table_records(table)
                 if records is None:
                     continue
+                page_has_schedule_header = True
+                schedule_header_pages += 1
+                if not records:
+                    reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
                 for row in records:
-                    # A genuine schedule row with a blank or invalid status is deliberately fatal.
+                    review_reason = row.get("__parser_review_reason__")
+                    if review_reason:
+                        rejected_schedule_rows += 1
+                        reasons.append(f"{review_reason} Page {page_no}.")
+                        continue
+                    # A genuine single-door schedule row with an invalid status remains fatal.
                     doors.append(_door(row, page_no + page_offset))
-            if not doors and page_text:
+            # Never let a coordinate heuristic override an explicitly detected but
+            # ambiguous table schedule. Use it only when this page has no table header.
+            if not page_has_schedule_header and page_text:
                 words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
                 bands: list[list[dict[str, Any]]] = []
                 for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
@@ -237,8 +370,15 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 std_match = re.search(r"BS\s*8214\s*:\s*20\d{2}", page_text, re.I)
                 if std_match:
                     metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
-    if not doors and not scanned_pages:
-        reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
+    if not doors:
+        reasons.append(
+            "ZERO_DOORS_DIAGNOSTIC: no valid records extracted; "
+            f"schedule_header_pages={schedule_header_pages}; "
+            f"schedule_marker_pages={schedule_marker_pages}; "
+            f"scanned_pages={scanned_pages}; rejected_schedule_rows={rejected_schedule_rows}."
+        )
+        if not scanned_pages:
+            reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
     hold = bool(reasons or scanned_pages or not doors)
     return metadata | {
         "doors": doors, "_parser": "pdfplumber-deterministic",
