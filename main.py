@@ -648,7 +648,7 @@ async def deliver_success_callback(
     if ok:
         if delivery_state is not None:
             delivery_state["confirmed"] = True
-        callback_delivery_status = str(success_payload.get("delivery_status") or "")
+        callback_delivery_status = str(success_payload.get("delivery_status") or "delivered")
         await _record_delivery_success_nonfatal(
             client,
             str(success_payload.get("job_id") or ""),
