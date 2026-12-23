@@ -31,4 +31,6 @@ def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str
         "total_labour_hrs": round(labour_minutes / 60.0, 2),
         "total_base_mat": None if missing_parts_door_ids else round(sum(known_parts_totals), 2),
         "missing_parts_door_ids": missing_parts_door_ids,
+        "quote_blocked": bool(missing_parts_door_ids),
+        "release_state": "QUOTE_BLOCKED" if missing_parts_door_ids else "READY",
     }
