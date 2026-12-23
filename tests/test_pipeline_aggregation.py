@@ -18,8 +18,6 @@ def test_nullable_deterministic_totals_preserve_unknown_commercial_values():
     assert result["missing_parts_door_ids"] == ["D-01"]
     assert result["quote_blocked"] is True
     assert result["release_state"] == "QUOTE_BLOCKED"
-    assert result["quote_blocked"] is True
-    assert result["release_state"] == "QUOTE_BLOCKED"
     assert failed_doors[0]["qty"] is None
     assert failed_doors[0]["unit_cost_gbp"] is None
     assert failed_doors[1]["qty"] is None
@@ -48,3 +46,31 @@ def test_invalid_commercial_total_fails_closed_instead_of_becoming_zero():
 
     assert result["total_base_mat"] is None
     assert result["missing_parts_door_ids"] == ["D-01"]
+
+
+
+def test_ten_door_deterministic_extraction_with_nullable_commercial_fields_returns_hold():
+    # Represents ten confirmed deterministic schedule rows after door processing.
+    failed_doors = [
+        {
+            "door_id": f"A-GF-{index:02d}",
+            "labour_mins": None if index == 1 else 20,
+            "total_parts_gbp": None if index == 1 else 8.50,
+            "qty": None if index == 1 else 1,
+            "unit_cost_gbp": None if index == 1 else 8.50,
+            "is_unmapped": index == 1,
+        }
+        for index in range(1, 11)
+    ]
+
+    result = aggregate_failed_door_totals(failed_doors)
+
+    assert len(failed_doors) == 10
+    assert result["total_base_mat"] is None
+    assert result["missing_parts_door_ids"] == ["A-GF-01"]
+    assert result["quote_blocked"] is True
+    assert result["release_state"] == "QUOTE_BLOCKED"
+    assert failed_doors[0]["qty"] is None
+    assert failed_doors[0]["unit_cost_gbp"] is None
+    assert all(door["qty"] != 1 or door["door_id"] != "A-GF-01" for door in failed_doors)
+    assert not any("£0.00" in str(value) for value in result.values())
