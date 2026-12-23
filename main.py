@@ -607,10 +607,13 @@ async def post_callback_with_retry(
     except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
         return False, 0, safe_error_summary(exc)[:300]
 
-async def _record_delivery_success_nonfatal(client: httpx.AsyncClient, job_id: str) -> bool:
-    """Record success best-effort; a later DB failure can never reverse confirmed delivery."""
+async def _record_delivery_success_nonfatal(
+    client: httpx.AsyncClient, job_id: str, delivery_status: str = "delivered"
+) -> bool:
+    """Record callback acknowledgement without converting a review HOLD into delivery."""
+    safe_status = "held" if delivery_status == "held" else "delivered"
     try:
-        await update_job_status(client, job_id, {"delivery_status": "delivered"})
+        await update_job_status(client, job_id, {"delivery_status": safe_status})
         return True
     except Exception as exc:
         sentry_capture_exception(exc, stage="POST_CALLBACK_STATUS_LOG")
@@ -635,13 +638,22 @@ async def deliver_success_callback(
     success_payload["event_type"] = "delivery_success"
     key_material = f"{success_payload.get('job_id', '')}|delivery_success|{success_payload.get('pdf_path', '')}|{success_payload.get('xlsx_path', '')}"
     success_payload["idempotency_key"] = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
-    ok, code, preview = await post_callback_with_retry(
-        client, success_payload, attempts=attempts, timeout=timeout
-    )
+    try:
+        ok, code, preview = await post_callback_with_retry(
+            client, success_payload, attempts=attempts, timeout=timeout
+        )
+    except Exception as exc:
+        # Callback transport/provider surprises are non-fatal to the completed job.
+        return False, 0, safe_error_summary(exc)[:300]
     if ok:
         if delivery_state is not None:
             delivery_state["confirmed"] = True
-        await _record_delivery_success_nonfatal(client, str(success_payload.get("job_id") or ""))
+        callback_delivery_status = str(success_payload.get("delivery_status") or "")
+        await _record_delivery_success_nonfatal(
+            client,
+            str(success_payload.get("job_id") or ""),
+            delivery_status=callback_delivery_status,
+        )
     return ok, code, preview
 
 
@@ -2806,6 +2818,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
+            # Initialize every callback result before branching. HOLD paths must never
+            # leave locals unbound, and still send the review payload to Apps Script.
+            cb_ok = False
+            cb_code = 0
+            cb_preview = "Callback was not attempted."
             if delivery_hold:
                 hold_summary = "HOLD_NO_RATE" if b_info.get("hold_no_rate") else "QUOTE_BLOCKED_OR_QA_HOLD"
                 _schedule_ops_alert(
@@ -2816,32 +2833,52 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     "delivery_status": "held",
                     "error_message": f"[INTERNAL HOLD — DO NOT SEND TO CLIENT] {hold_summary}"[:500],
                 })
-                gmail_draft_status = f"Status: INTERNAL HOLD — DO NOT SEND TO CLIENT ({hold_summary})"
-            else:
-                # At-most-once callback POST. Receiver-side Gmail draft idempotency requires
-                # the Apps Script deployment to persist the idempotency_key.
-                callback_payload["auto_send_enabled"] = False
-                callback_payload["delivery_mode"] = "DRAFT_ONLY"
+
+            # At-most-once callback POST for READY and HOLD alike. Apps Script receives
+            # release_state/quote_blocked/needs_review/reasons and must keep HOLD jobs
+            # out of the normal client-ready draft path.
+            callback_payload["auto_send_enabled"] = False
+            callback_payload["delivery_mode"] = "DRAFT_ONLY"
+            try:
                 cb_ok, cb_code, cb_preview = await deliver_success_callback(
                     client, callback_payload, attempts=1, timeout=60.0, delivery_state=delivery_state
                 )
-                if cb_ok:
-                    callback_confirmed = True
+            except Exception as callback_exc:
+                cb_ok = False
+                cb_code = 0
+                cb_preview = safe_error_summary(callback_exc)[:300]
+                sentry_capture_exception(callback_exc, stage="APPS_SCRIPT_CALLBACK_NONFATAL")
+
+            if cb_ok:
+                callback_confirmed = True
+                if delivery_hold:
+                    gmail_draft_status = (
+                        f"Status: Track-1 HOLD callback acknowledged ({callback_payload['release_state']}); "
+                        "no client-ready quote released."
+                    )
+                else:
                     _schedule_ops_alert("DRAFT_READY", job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity="INFO", summary="Gmail draft creation callback confirmed.")
                     gmail_draft_status = "Status: Gmail Draft Ready for QA"
-                else:
-                    definitive_rejection = 400 <= cb_code < 500 and cb_code not in {408, 409, 425, 429}
-                    alert_code = "DRAFT_CREATION_FAILED" if definitive_rejection else "CALLBACK_UNCONFIRMED"
-                    alert_severity = "CRITICAL" if definitive_rejection else "WARN"
-                    _schedule_ops_alert(
-                        alert_code, job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity=alert_severity,
-                        summary=f"Apps Script callback was {'rejected' if definitive_rejection else 'not confirmed'} (HTTP {cb_code}); no automatic retry to prevent duplicate drafts.",
-                    )
-                    await update_job_status(client, job.job_id, {
-                        "delivery_status": "callback_failed" if definitive_rejection else "callback_unconfirmed",
-                        "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
-                    })
-                    gmail_draft_status = f"Status: Gmail Draft {'Rejected' if definitive_rejection else 'Unconfirmed'} — single callback attempt (HTTP {cb_code})"
+            else:
+                definitive_rejection = 400 <= cb_code < 500 and cb_code not in {408, 409, 425, 429}
+                alert_code = "DRAFT_CREATION_FAILED" if definitive_rejection else "CALLBACK_UNCONFIRMED"
+                alert_severity = "CRITICAL" if definitive_rejection else "WARN"
+                _schedule_ops_alert(
+                    alert_code, job_id=job.job_id, stage="APPS_SCRIPT_CALLBACK", severity=alert_severity,
+                    summary=(
+                        f"Apps Script {'HOLD' if delivery_hold else 'success'} callback was "
+                        f"{'rejected' if definitive_rejection else 'not confirmed'} (HTTP {cb_code}); "
+                        "no automatic retry to prevent duplicate drafts."
+                    ),
+                )
+                await update_job_status(client, job.job_id, {
+                    "delivery_status": "callback_failed" if definitive_rejection else "callback_unconfirmed",
+                    "error_message": f"[APPS_SCRIPT_CALLBACK] HTTP {cb_code}: {redact_sensitive(cb_preview)}"[:500],
+                })
+                gmail_draft_status = (
+                    f"Status: Apps Script callback {'Rejected' if definitive_rejection else 'Unconfirmed'} "
+                    f"— single attempt (HTTP {cb_code})"
+                )
 
             await tracker.append_status(client, gmail_draft_status)
             if not cb_ok:
@@ -2851,9 +2888,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
             else:
                 sentry_breadcrumb(
-                    "Apps Script callback confirmed Gmail draft readiness",
+                    "Apps Script callback acknowledged",
                     category="pipeline",
-                    data={"result": "gmail_draft_ready"},
+                    data={"result": "track1_hold_acknowledged" if delivery_hold else "gmail_draft_ready"},
                 )
 
         except Exception as exc:
