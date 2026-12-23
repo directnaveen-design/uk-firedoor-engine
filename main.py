@@ -31,6 +31,7 @@ from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prework_pdf,
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
 from app.engine.deterministic_parser import parse_source_bytes
+from app.engine.pipeline_aggregation import aggregate_failed_door_totals
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
 from app.engine.api import router as engine_hardening_router
@@ -1769,8 +1770,16 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "is_unmapped": True,
                 })
 
-            door_has_unmapped = any(m["is_unmapped"] for m in mats)
-            total_parts_gbp = None if door_has_unmapped else round(sum(float(m.get("line_total_gbp") or 0) for m in mats), 2)
+            # Missing commercial inputs remain unresolved; never price them as zero.
+            door_has_unmapped = any(
+                m.get("is_unmapped") or m.get("qty") is None
+                or m.get("unit_cost_gbp") is None or m.get("line_total_gbp") is None
+                for m in mats
+            )
+            total_parts_gbp = (
+                None if door_has_unmapped
+                else round(sum(float(m["line_total_gbp"]) for m in mats), 2)
+            )
 
             if client_supplied or not mats:
                 primary_code = "NO_PARTS_REQ"
@@ -2034,7 +2043,7 @@ def run_track1_client_output_audit(
         "needs_review": bool(review_reasons) or not integrity_pass,
         "review_reasons": review_reasons,
         "unmapped_count": unmapped_count,
-        "wpu": int(total_pages) + int(scanned_pages),
+        "wpu": int(total_pages or 0) + int(scanned_pages or 0),
         "planned_slots": 1,
         "hybrid_multiplier": 1.0 if total_pages else 0.0,
         "details": details,
@@ -2081,16 +2090,18 @@ def run_predraft_xray_audit(
         for material in materials:
             if not isinstance(material, dict):
                 continue
+            raw_unit_cost = material.get("unit_cost_gbp")
             try:
-                unit_cost = float(material.get("unit_cost_gbp") or 0)
+                unit_cost = float(raw_unit_cost) if raw_unit_cost is not None else None
             except (TypeError, ValueError):
-                unit_cost = 0.0
-            if material.get("is_unmapped") or unit_cost <= 0:
+                unit_cost = None
+            if material.get("is_unmapped") or unit_cost is None or unit_cost <= 0:
                 page = door.get("source_page") or "?"
                 name = material.get("part_needed") or material.get("custom_description") or material.get("part_code") or "Unspecified item"
+                cost_label = "NOT SUPPLIED" if unit_cost is None else f"£{unit_cost:.2f}"
                 line = (
                     f"QUOTE BLOCKED: Door {door.get('door_id') or 'Unknown'} | p.{page} | "
-                    f"{name} | qty={material.get('qty', '?')} | applied cost £{unit_cost:.2f}"
+                    f"{name} | qty={material.get('qty', '?')} | applied cost {cost_label}"
                 )
                 unmapped_rows.append(line)
     details.extend(unmapped_rows or ["UNMAPPED / £0 MATERIALS: none detected."])
@@ -2124,10 +2135,13 @@ def run_predraft_xray_audit(
 
     details.append(
         "APPLIED RATES: "
-        f"£{float(commercial.get('hourly_rate') or 0):.2f}/hr | "
-        f"Markup {float(commercial.get('material_markup') or 0) * 100:.1f}% | "
-        f"Fee £{float(commercial.get('setup_fee_gbp') or 0):.2f} | "
-        f"VAT {float(commercial.get('vat_rate') or 0) * 100:.1f}%."
+        + (f"£{float(commercial['hourly_rate']):.2f}/hr" if commercial.get("hourly_rate") is not None else "Hourly rate NOT SUPPLIED")
+        + " | "
+        + (f"Markup {float(commercial['material_markup']) * 100:.1f}%" if commercial.get("material_markup") is not None else "Markup NOT SUPPLIED")
+        + " | "
+        + (f"Fee £{float(commercial['setup_fee_gbp']):.2f}" if commercial.get("setup_fee_gbp") is not None else "Setup fee NOT SUPPLIED")
+        + " | "
+        + (f"VAT {float(commercial['vat_rate']) * 100:.1f}%." if commercial.get("vat_rate") is not None else "VAT rate NOT SUPPLIED.")
     )
 
     excel_integrity = True
@@ -2546,14 +2560,20 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
+            aggregate_totals = aggregate_failed_door_totals(failed_doors)
+            total_labour_hrs = aggregate_totals["total_labour_hrs"]
+            total_base_mat = aggregate_totals["total_base_mat"]  # None when any commercial line is unresolved.
+            missing_parts_total_ids = aggregate_totals["missing_parts_door_ids"]
+            if missing_parts_total_ids:
+                reasons.append(
+                    f"{len(missing_parts_total_ids)} failed door(s) have unresolved material totals; quantity/rate review required."
+                )
+
             needs_review, reasons = shared_review_decision(
                 reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(job.is_trial or job.is_test),
                 rates_source=job.rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
-
-            total_labour_hrs = round(sum(float(d.get("labour_mins") or 0) for d in failed_doors) / 60.0, 2)
-            total_base_mat = round(sum(d["total_parts_gbp"] for d in failed_doors), 2)
 
             b_info = {
                 "contractor_company": contractor_company,
@@ -2721,7 +2741,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 await tracker.publish_xray(client, xray_summary, xray_result["details"], reply_markup=preview_keyboard)
 
             stage = "UPDATE_DB_COMPLETED"
-            quote_blocked = bool(b_info.get("hold_no_rate") or xray_result.get("quote_blocked") or unmapped_door_ids)
+            quote_blocked = bool(
+                b_info.get("hold_no_rate") or xray_result.get("quote_blocked")
+                or unmapped_door_ids or missing_parts_total_ids
+            )
             delivery_hold = bool(quote_blocked or excluded_doors or needs_review)
             release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
             completion_contract = {
