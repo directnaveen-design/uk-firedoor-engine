@@ -785,3 +785,22 @@ def test_priced_quote_gate_never_fills_missing_labour_or_unmapped_materials():
                    "materials": [{"part_code": "UNMAPPED", "qty": None, "unit_cost_gbp": None, "is_unmapped": True}]}]
     assert main.build_priced_quote(missing_time, commercial) is None
     assert main.build_priced_quote(unresolved, commercial) is None
+
+
+def test_main_material_processing_uses_decimal_catalogue_line_and_door_totals():
+    raw = [{
+        "door_id": "DECIMAL-MAIN-001", "floor": "Ground", "rating": "FD30S",
+        "status": "fail", "findings": "Closer and threshold seal defective",
+        "required_works": "Replace closer and threshold seal",
+        "materials": [
+            {"part_code": "CLOSER_OH_EN3", "qty": 1},
+            {"part_code": "DROP_SEAL_915", "qty": 2},
+        ],
+        "page": 3,
+    }]
+    failed, *_ = main.process_extracted_doors(raw)
+    assert len(failed) == 1
+    assert failed[0]["total_parts_gbp"] == "164.00"
+    assert [item["line_total_gbp"] for item in failed[0]["materials"]] == ["68.00", "96.00"]
+    assert failed[0]["labour_mins"] is None
+    assert "(labour time not supplied)" in failed[0]["remedial_action"]
