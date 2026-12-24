@@ -1261,7 +1261,11 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         if status == "FAIL":
             action = rec.get("remedial_action") or "Indicative action — specification not supplied"
         elif status == "EXCLUDED":
-            action = "Safety hold — do not disturb; refer for competent assessment"
+            action = (
+                "Safety hold — do not disturb; refer for competent assessment"
+                if rec.get("hazard_hold")
+                else "Outside agreed fire-door scope; excluded from remedial pricing"
+            )
         else:
             action = "No remedial action recorded"
         rows.append([
