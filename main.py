@@ -561,6 +561,83 @@ def safe_error_summary(exc: Exception) -> str:
     return f"{type(exc).__name__}: {raw[:200]}"
 
 
+def credit_status_for_balance(balance, credit_required: int = CREDIT_REQUIRED_PER_JOB) -> str | None:
+    """Resolve the per-job credit state without reserving or deducting any credits."""
+    if balance is None:
+        return None
+    try:
+        available = int(balance)
+        required = max(1, int(credit_required))
+        overdraft_limit = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", "-2"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if available < overdraft_limit:
+        return "CREDIT_LIMIT_EXCEEDED"
+    if available >= required:
+        return "OK"
+    return "OVERDRAFT_GRACE"
+
+
+async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: str | None) -> int | None:
+    """Best-effort, read-only customer balance lookup; never blocks or deducts intake credits."""
+    if not customer_id:
+        return None
+    try:
+        response = await client.get(
+            f"{SUPABASE_URL}/rest/v1/customers",
+            params={"select": "credit_balance", "customer_id": f"eq.{customer_id}", "limit": "1"},
+            headers=sb_headers(content_type=""),
+            timeout=4.0,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            return None
+        value = rows[0].get("credit_balance")
+        if isinstance(value, bool) or value is None:
+            return None
+        return int(value)
+    except Exception as exc:
+        sentry_breadcrumb(
+            "Per-customer credit lookup unavailable; extraction continues without a balance",
+            category="pipeline.credits",
+            level="warning",
+            data={"error_type": type(exc).__name__},
+        )
+        return None
+
+
+def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | None:
+    """Price only fully mapped doors with explicit survey labour and approved rates."""
+    if not failed_doors or any(
+        door.get("labour_mins") is None or not door.get("has_est_time", False)
+        for door in failed_doors
+    ):
+        return None
+    if any(
+        material.get("is_unmapped") or material.get("qty") in (None, "")
+        or material.get("unit_cost_gbp") in (None, "")
+        or str(material.get("part_code") or "").upper() == "UNMAPPED"
+        for door in failed_doors for material in (door.get("materials") or [])
+    ):
+        return None
+    hourly_rate = commercial.get("hourly_rate")
+    markup = commercial.get("material_markup")
+    vat_rate = commercial.get("vat_rate")
+    if hourly_rate is None or markup is None or vat_rate is None:
+        return None
+    quote = calculate_quote({
+        "rates": {
+            "labour_rate_gbp": hourly_rate,
+            "material_markup": markup,
+            "vat_rate": vat_rate,
+            "site_fee_gbp": commercial.get("setup_fee_gbp"),
+        },
+        "doors": failed_doors,
+    })
+    return quote if quote.get("status") == "REQUOTE_READY" else None
+
+
 async def post_callback_with_retry(
     client: httpx.AsyncClient,
     payload: dict,
