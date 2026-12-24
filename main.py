@@ -2912,9 +2912,21 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "APPS_SCRIPT_CALLBACK"
             current_location = "Checking delivery hold before any Gmail draft callback."
             await tracker.append_status(client, "X-Ray complete — checking HOLD / QUOTE BLOCKED before any draft callback.")
+            # This optional lookup is read-only and occurs after extraction/output generation.
+            # A missing customer or Supabase lookup failure never blocks the job.
+            customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
+            customer_credit_status = credit_status_for_balance(customer_credit_balance)
+            try:
+                priced_quote = build_priced_quote(failed_doors, commercial)
+            except (ValueError, InvalidOperation, TypeError):
+                priced_quote = None
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
+                "customer_id": job.customer_id,
+                "credit_balance": customer_credit_balance,
+                "credit_required": CREDIT_REQUIRED_PER_JOB,
+                "credit_status": customer_credit_status,
                 "event_type": "delivery_success",
                 "status": "completed",
                 "delivery_status": "held" if delivery_hold else "pending_callback",
@@ -2944,6 +2956,12 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
+            if priced_quote is not None:
+                callback_payload.update({
+                    "net_total_gbp": priced_quote["net_total_gbp"],
+                    "vat_total_gbp": priced_quote["vat_total_gbp"],
+                    "gross_total_gbp": priced_quote["gross_total_gbp"],
+                })
             # Initialize every callback result before branching. HOLD paths must never
             # leave locals unbound, and still send the review payload to Apps Script.
             cb_ok = False
