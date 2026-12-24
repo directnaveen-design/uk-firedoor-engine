@@ -568,7 +568,7 @@ def test_callback_redirect_allows_exactly_one_validated_googleusercontent_get(mo
 
         async def get(self, url, **kwargs):
             self.calls.append(("GET", url, kwargs))
-            return Response(200, '{"ok":true}', body={"ok": True})
+            return Response(200, '{"ok":true}', body={"ok": True, "draft_id": "gmail-draft-redirect-001", "draft_type": "client_reply", "delivery_status": "drafted"})
 
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://script.google.com/macros/s/test/exec")
     valid = FakeClient("https://script.googleusercontent.com/macros/echo?user_content_key=synthetic")
