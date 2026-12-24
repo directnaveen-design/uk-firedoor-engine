@@ -637,3 +637,151 @@ def test_015_backup_snapshot_recovers_exact_profile_version_and_pricing_basis():
     )
     assert "profile_version" in combined, "No persisted profile_version snapshot field found"
     assert "pricing_basis" in combined, "No persisted pricing_basis snapshot field found"
+
+
+def test_calculate_quote_allows_omitted_site_fee_and_reconciles_decimal_pennies():
+    materials = [
+        {"part_code": "CLOSER_OH_EN3", "qty": 1,
+         "unit_cost_gbp": str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"])},
+        {"part_code": "DROP_SEAL_915", "qty": 2,
+         "unit_cost_gbp": str(catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit_price_gbp"])},
+    ]
+    payload = {
+        "rates": {
+            "labour_rate_gbp": "60.00",
+            "material_markup": "0.15",
+            "vat_rate": "0.20",
+            "site_fee_gbp": None,
+        },
+        "doors": [{"door_id": "DECIMAL-001", "labour_mins": 37, "materials": materials}],
+    }
+    quote = calculate_quote(payload)
+    assert quote["status"] == "REQUOTE_READY"
+    assert quote["labour_gbp"] == "37.00"
+    assert quote["material_base_gbp"] == "164.00"
+    assert quote["material_total_gbp"] == "188.60"
+    assert quote["site_fee_gbp"] == "0.00"
+    assert quote["net_total_gbp"] == "225.60"
+    assert quote["vat_total_gbp"] == "45.12"
+    assert quote["gross_total_gbp"] == "270.72"
+    assert Decimal(quote["net_total_gbp"]) + Decimal(quote["vat_total_gbp"]) == Decimal(quote["gross_total_gbp"])
+
+    omitted = calculate_quote({
+        "rates": {"labour_rate_gbp": "60", "material_markup": "0.15", "vat_rate": "0.20"},
+        "doors": [{"door_id": "DECIMAL-002", "labour_mins": 0, "materials": []}],
+    })
+    assert omitted["status"] == "REQUOTE_READY"
+    assert omitted["site_fee_gbp"] == "0.00"
+
+
+def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
+    from decimal import Decimal
+    from generators import generate_excel_pack, generate_prework_pdf
+
+    doors = [{
+        "door_id": "PARITY-001",
+        "floor": "Ground / Lobby",
+        "rating": "FD30S",
+        "defect": "Closer defective",
+        "remedial_action": "Replace closer and threshold seal",
+        "priority": "P2",
+        "labour_mins": 37,
+        "has_est_time": True,
+        "materials": [
+            {"part_code": "CLOSER_OH_EN3", "part_needed": catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["description"],
+             "unit": catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit"], "qty": 1,
+             "unit_cost_gbp": str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"]), "is_unmapped": False},
+            {"part_code": "DROP_SEAL_915", "part_needed": catalog.PARTS_CATALOG["DROP_SEAL_915"]["description"],
+             "unit": catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit"], "qty": 2,
+             "unit_cost_gbp": str(catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit_price_gbp"]), "is_unmapped": False},
+        ],
+    }]
+    quote = calculate_quote({
+        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": None},
+        "doors": doors,
+    })
+    assert quote["status"] == "REQUOTE_READY"
+    info = {
+        "job_id": "fd_parity001", "client_company": "Synthetic Client Ltd",
+        "contractor_company": "Synthetic Fire Doors Ltd", "building_name": "Formula Parity Site",
+        "survey_date": "2026-12-25", "survey_standard": "BS 8214:2026",
+        "standard_version": "BS 8214:2026", "estimate_reference_standard": "BS 8214:2026",
+        "hourly_rate": 60.00, "material_markup": 0.15, "vat_rate": 0.20,
+        "site_fee": None, "vat_treatment": "VAT", "needs_review": False,
+        "quote_totals": quote,
+    }
+    xlsx_path = tmp_path / "priced-parity.xlsx"
+    pdf_path = tmp_path / "priced-parity.pdf"
+    generate_excel_pack(info, doors, str(xlsx_path))
+    generate_prework_pdf(info, doors, str(pdf_path))
+
+    workbook = load_workbook(xlsx_path, data_only=False)
+    mb = workbook["Material_Breakdown"]
+    quote_sheet = workbook["1Click_Quote_Calculator"]
+    assert mb["F5"].data_type == "f" and "ROUND(D5*E5, 2)" in mb["F5"].value
+    assert mb["F6"].data_type == "f" and "ROUND(D6*E6, 2)" in mb["F6"].value
+    assert quote_sheet["C10"].data_type == "f" and "ROUND(" in quote_sheet["C10"].value
+    assert quote_sheet["C11"].data_type == "f" and "SUM(Material_Breakdown!F5:F" in quote_sheet["C11"].value
+    assert quote_sheet["C12"].data_type == "f" and "ROUND(C11*(1+C6), 2)" in quote_sheet["C12"].value
+    assert quote_sheet["C14"].data_type == "f" and "ROUND(C10+C12+C13, 2)" in quote_sheet["C14"].value
+    assert quote_sheet["C15"].data_type == "f" and "ROUND(C14*C7, 2)" in quote_sheet["C15"].value
+    assert quote_sheet["C16"].data_type == "f" and "ROUND(C14+C15, 2)" in quote_sheet["C16"].value
+    assert quote_sheet["C13"].value == 0.0
+    assert "labour_minutes" not in catalog.PARTS_CATALOG["CLOSER_OH_EN3"]
+
+    pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages).split())
+    for key, label in (("net_total_gbp", "Net"), ("vat_total_gbp", "VAT"), ("gross_total_gbp", "Gross")):
+        expected = Decimal(quote[key])
+        assert f"{label}: £{expected:,.2f}" in pdf_text
+    assert Decimal(quote["net_total_gbp"]) + Decimal(quote["vat_total_gbp"]) == Decimal(quote["gross_total_gbp"])
+    workbook.close()
+
+
+@pytest.mark.parametrize(("balance", "expected"), [
+    (5, "OK"),
+    (0, "OVERDRAFT_GRACE"),
+    (-2, "OVERDRAFT_GRACE"),
+    (-3, "CREDIT_LIMIT_EXCEEDED"),
+    (None, None),
+])
+def test_credit_status_resolution_respects_overdraft_grace(balance, expected, monkeypatch):
+    monkeypatch.setenv("CREDIT_OVERDRAFT_LIMIT", "-2")
+    assert main.credit_status_for_balance(balance, credit_required=1) == expected
+
+
+def test_customer_credit_lookup_is_read_only_nonfatal_and_unlinked_safe(monkeypatch):
+    class Response:
+        def __init__(self, rows):
+            self.rows = rows
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self.rows
+
+    class FakeClient:
+        def __init__(self, rows):
+            self.rows = rows
+            self.calls = []
+        async def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return Response(self.rows)
+
+    async def run():
+        unlinked = FakeClient([])
+        found = FakeClient([{"credit_balance": 5}])
+        missing = FakeClient([])
+        assert await main.fetch_customer_credit_balance(unlinked, None) is None
+        assert unlinked.calls == []
+        assert await main.fetch_customer_credit_balance(found, "00000000-0000-4000-8000-000000000001") == 5
+        assert found.calls[0][1]["params"]["select"] == "credit_balance"
+        assert await main.fetch_customer_credit_balance(missing, "00000000-0000-4000-8000-000000000002") is None
+    asyncio.run(run())
+
+
+def test_priced_quote_gate_never_fills_missing_labour_or_unmapped_materials():
+    commercial = {"hourly_rate": "60", "material_markup": "0.15", "vat_rate": "0.20", "setup_fee_gbp": None}
+    missing_time = [{"door_id": "NO-TIME", "labour_mins": None, "has_est_time": False, "materials": []}]
+    unresolved = [{"door_id": "NO-SKU", "labour_mins": 30, "has_est_time": True,
+                   "materials": [{"part_code": "UNMAPPED", "qty": None, "unit_cost_gbp": None, "is_unmapped": True}]}]
+    assert main.build_priced_quote(missing_time, commercial) is None
+    assert main.build_priced_quote(unresolved, commercial) is None
