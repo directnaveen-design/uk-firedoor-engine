@@ -1702,13 +1702,11 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             seen_keys.add(dedupe_key)
 
             if excluded_flag:
+                hazard_hold = bool(re.search(r"\\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\\s*&\\s*e|electrical hazard|structural hazard|structural instability)\\b", f"{findings} {req_works}", re.I))
                 excluded_doors.append({
-                    "door_id": single_id,
-                    "floor": floor,
-                    "rating": rating,
+                    "door_id": single_id, "floor": floor, "rating": rating,
                     "reason": f"{findings} — {req_works}".strip(" —"),
-                    "status": "excluded",
-                    "page": page_num,
+                    "hazard_hold": hazard_hold, "status": "excluded", "page": page_num,
                 })
                 seen_door_page[page_key] = None
                 continue
@@ -1902,8 +1900,9 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
     unmapped=[d for d in failed_doors if d.get("is_unmapped")]
     if declared_doors is not None and declared_doors!=total_surveyed:
         final_reasons.append(f"Declared door count {declared_doors} differs from extracted count {total_surveyed} — manual reconciliation required.")
-    if excluded_doors:
-        final_reasons.append(f"{len(excluded_doors)} safety/scope hold record(s) require manual review.")
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold")]
+    if hazard_holds:
+        final_reasons.append(f"{len(hazard_holds)} safety hazard hold record(s) require competent assessment.")
     if missing_time:
         final_reasons.append(f"{len(missing_time)} failed door(s) use inferred labour minutes — manual confirmation required.")
     if unmapped:
@@ -2363,9 +2362,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             stage = "PARSE_EMAIL_RATES"
             commercial, commercial_warnings = await extract_commercial_from_email(client, job, provider_trail)
-            if (job.is_trial or job.is_test) and job.source_format != "pdf":
+            if (bool(job.is_trial)) and job.source_format != "pdf":
                 raise ValueError("Trial source format must be PDF until CSV/XLSX sample-entitlement handling is tested.")
-            if (job.is_trial or job.is_test):
+            if (bool(job.is_trial)):
                 stage = "TRIAL_SLICE"
                 pdf_bytes, trial_orig_pages = await asyncio.to_thread(slice_pdf_for_trial, pdf_bytes)
             else:
@@ -2498,7 +2497,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = "; ".join(chunk_errors)
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
             failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
-            if (job.is_trial or job.is_test):
+            if (bool(job.is_trial)):
                 failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = apply_trial_cap(
                     failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings, trial_orig_pages
                 )
@@ -2582,7 +2581,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
 
             needs_review, reasons = shared_review_decision(
-                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(job.is_trial or job.is_test),
+                reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(bool(job.is_trial)),
                 rates_source=job.rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
@@ -2600,7 +2599,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "estimate_reference_standard": estimate_reference_standard,
                 "job_id": job.job_id,
                 "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
-                "is_trial": (job.is_trial or job.is_test),
+                "is_trial": (bool(job.is_trial)),
                 "total_doors_surveyed": total_surveyed,
                 "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
@@ -2641,8 +2640,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
             current_location = "Generating separate client-safe tender files."
             await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
-            xlsx_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_SCHEDULE"
-            pdf_suffix = "SAMPLE_PREVIEW" if (job.is_trial or job.is_test) else "CLIENT_TENDER_PACK"
+            xlsx_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_PACK"
             xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
             pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
 
