@@ -615,6 +615,7 @@ def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | Non
     """Price only fully mapped doors with explicit survey labour and approved rates."""
     if not failed_doors or any(
         door.get("labour_mins") is None or not door.get("has_est_time", False)
+        or door.get("labour_manual_review", False)
         for door in failed_doors
     ):
         return None
@@ -2921,7 +2922,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
             customer_credit_status = credit_status_for_balance(customer_credit_balance)
             try:
-                priced_quote = build_priced_quote(failed_doors, commercial)
+                priced_quote = (
+                    build_priced_quote(failed_doors, commercial)
+                    if job.rates_source == "profile_confirmed" else None
+                )
             except (ValueError, InvalidOperation, TypeError):
                 priced_quote = None
             callback_payload = {
