@@ -291,6 +291,7 @@ def test_actual_client_pdf_bytes_keep_unknown_rating_page_and_unmapped_fail_clos
     text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
     assert "Unknown" in text and "Unknow n" not in text and "Pag e" not in text
     assert "Page" in text and "12" in text
+    assert "|" in text  # status-count groups retain visible separators
     assert "UNMAPPED — spec required" in text
     assert "Safety hold — do not disturb" not in text
 
