@@ -250,3 +250,30 @@ def test_status_cell_watermark_fragments_are_normalised_only_within_one_edit():
     assert _status_tokens_in_cell("NO A\nCCES\nS") == ["no access"]
     assert _status_tokens_in_cell("NOT I\nNSPE\nCTED") == ["not inspected"]
     assert _status_tokens_in_cell("Maybe") == []
+
+
+def test_wrapped_schedule_headers_extract_location_rating_and_finding_without_bleed():
+    rows = [[
+        "Door ID", "Level/locatio\nn", "Door type / marking", "Status",
+        "Observation/fi\nnding", "Proposed contractor action",
+    ], ["D-41", "Level 2 / East corridor", "FD30S", "FAIL",
+        "Closer does not latch; gap recorded", "Replace closer after specification review"]]
+    result = parse_pdf_bytes(_pdf([[rows]]))
+    assert len(result["doors"]) == 1
+    door = result["doors"][0]
+    assert door["location"] == "Level 2 / East corridor"
+    assert door["rating"] == "FD30S"
+    assert door["findings"] == "Closer does not latch; gap recorded"
+    assert door["required_works"] == "Replace closer after specification review"
+
+
+def test_survey_standard_recognises_bs_8214_slash_bs_9999():
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, Spacer
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4)
+    story = [Paragraph("Standard: BS 8214/BS 9999", getSampleStyleSheet()["Normal"]), Spacer(1, 8),
+             Table([["Door ID", "Location", "Status", "Findings"], ["D-42", "Level 1", "PASS", "No defect"]])]
+    doc.build(story)
+    result = parse_pdf_bytes(output.getvalue())
+    assert result["survey_standard"] == "BS8214/BS9999"

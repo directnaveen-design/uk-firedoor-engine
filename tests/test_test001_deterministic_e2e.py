@@ -259,3 +259,45 @@ def test_trial_client_files_are_watermarked_and_not_named_as_tender_pack(tmp_pat
     assert "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION" in text
     assert "CLIENT_TENDER_PACK" not in xlsx.name
     assert "CLIENT_TENDER_PACK" not in pdf.name
+
+
+def test_scope_only_exclusion_does_not_become_safety_hold_or_block_valid_failed_door():
+    raw = [
+        {"door_id": "D-EXT-01", "status": "excluded", "findings": "External non-fire timber door outside fire compartmentation scope", "required_works": "No fire-door remedial work"},
+        {"door_id": "D-INT-01", "status": "fail", "findings": "Fire door closer defective", "required_works": "Replace closer"},
+    ]
+    failed, _passed, _no_access, _not_inspected, excluded, _warnings = main.process_extracted_doors(raw)
+    assert [d["door_id"] for d in failed] == ["D-INT-01"]
+    assert len(excluded) == 1 and excluded[0]["hazard_hold"] is False
+    needs_review, reasons = main.shared_review_decision([], failed, excluded, 2, 2, rates_source="profile_confirmed")
+    assert not any("safety hazard hold" in reason.lower() for reason in reasons)
+    assert failed[0]["is_unmapped"] is True
+
+
+def test_actual_client_pdf_bytes_keep_unknown_rating_page_and_unmapped_fail_closed(tmp_path):
+    from generators import generate_client_tender_pack_pdf
+    from pypdf import PdfReader
+    import io
+    target = tmp_path / "layout-regression.pdf"
+    building = {"job_id": "LAYOUT-001", "estimate_date": "24 Dec 2026",
+                "all_status_records": [{"door_id": "D-99", "floor": "Level 4 / North corridor",
+                    "rating": "Unknown", "status": "fail", "findings": "Observed defect",
+                    "remedial_action": "Indicative action — specification not supplied",
+                    "is_unmapped": True, "page": 12}]}
+    generate_client_tender_pack_pdf(building, str(target))
+    pdf_bytes = target.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-")
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
+    assert "Unknown" in text and "Unknow n" not in text and "Pag e" not in text
+    assert "Page" in text and "12" in text
+    assert "|" in text  # status-count groups retain visible separators
+    assert "UNMAPPED — spec required" in text
+    assert "Safety hold — do not disturb" not in text
+
+
+def test_test_flag_alone_does_not_enable_trial_outputs_or_trial_gating():
+    import inspect
+    source = inspect.getsource(main)
+    assert "job.is_trial or job.is_test" not in source
+    assert "bool(job.is_trial)" in source

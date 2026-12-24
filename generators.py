@@ -1198,7 +1198,11 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         if status == "FAIL":
             action = rec.get("remedial_action") or "Indicative action — specification not supplied"
         elif status == "EXCLUDED":
-            action = "Safety hold — do not disturb; refer for competent assessment"
+            action = (
+                "Safety hold — do not disturb; refer for competent assessment"
+                if rec.get("hazard_hold")
+                else "Outside agreed fire-door scope; excluded from remedial pricing"
+            )
         else:
             action = "No remedial action recorded"
         note = {"NO ACCESS": "Re-attendance / access required",
@@ -1257,7 +1261,11 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         if status == "FAIL":
             action = rec.get("remedial_action") or "Indicative action — specification not supplied"
         elif status == "EXCLUDED":
-            action = "Safety hold — do not disturb; refer for competent assessment"
+            action = (
+                "Safety hold — do not disturb; refer for competent assessment"
+                if rec.get("hazard_hold")
+                else "Outside agreed fire-door scope; excluded from remedial pricing"
+            )
         else:
             action = "No remedial action recorded"
         rows.append([
@@ -1292,11 +1300,11 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         _QRBlock(json.dumps({"job_ref": job_id, "client_schedule_sha256": output_hash}, separators=(",", ":")), 42),
         Spacer(1, 5),
     ]
-    headers = ["Door ID", "Full Location", "Rating", "Status", "Recorded finding / observation", "Indicative remedial action (for QS review)", "Line item / specification status", "Priority", "Page"]
+    headers = ["Door ID", "Full Location", "Fire Rating", "Status", "Recorded finding / observation", "Indicative remedial action (for QS review)", "Line item / specification status", "Priority", "Page"]
     data = [[Paragraph(escape(value), head) for value in headers]]
     for row in rows:
         data.append([Paragraph(escape(str(value)), small) for value in row])
-    table = Table(data, colWidths=[48, 90, 40, 62, 135, 170, 120, 62, 25], repeatRows=1, splitInRow=1)
+    table = Table(data, colWidths=[48, 90, 55, 62, 135, 170, 120, 62, 40], repeatRows=1, splitInRow=1)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2C5282")),
         ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E0")),
@@ -1317,7 +1325,7 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         canv.saveState()
         canv.setFillColor(colors.HexColor("#B91C1C"))
         canv.setFillAlpha(0.17)
-        canv.setFont("Helvetica-Bold", 34)
+        canv.setFont("Helvetica-Bold", 24)
         page_width, page_height = landscape(A4)
         canv.translate(page_width / 2, page_height / 2)
         canv.rotate(34)

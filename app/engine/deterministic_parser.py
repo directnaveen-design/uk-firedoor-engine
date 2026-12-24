@@ -25,7 +25,9 @@ _STATUS = {
 
 
 def _norm_header(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+    raw = str(value or "").strip().lower()
+    raw = re.sub(r"(?<=[a-z])\s*\n\s*(?=[a-z])", "", raw)
+    return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
 
 
 def _first(row: dict[str, Any], *names: str) -> Any:
@@ -122,7 +124,7 @@ def _header_kind(value: Any) -> str:
         "quantity": "quantity", "qty": "qty",
         "level_location": "location", "observation_finding": "observation",
         "proposed_contractor_action": "proposed_action",
-        "door_type_marking": "door_type", "size_as_recorded": "size_recorded",
+        "door_type_marking": "fire_rating", "door_type": "fire_rating", "size_as_recorded": "size_recorded",
     }
     if key in aliases:
         return aliases[key]
@@ -367,7 +369,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
-                std_match = re.search(r"BS\s*8214\s*:\s*20\d{2}", page_text, re.I)
+                std_match = re.search(r"BS\s*8214\s*(?::\s*20\d{2}|/\s*BS\s*9999)", page_text, re.I)
                 if std_match:
                     metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
     if not doors:
