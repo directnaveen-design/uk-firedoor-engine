@@ -1900,7 +1900,7 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
     unmapped=[d for d in failed_doors if d.get("is_unmapped")]
     if declared_doors is not None and declared_doors!=total_surveyed:
         final_reasons.append(f"Declared door count {declared_doors} differs from extracted count {total_surveyed} — manual reconciliation required.")
-    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold")]
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
     if hazard_holds:
         final_reasons.append(f"{len(hazard_holds)} safety hazard hold record(s) require competent assessment.")
     if missing_time:
