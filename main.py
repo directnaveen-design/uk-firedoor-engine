@@ -16,6 +16,7 @@ import time
 from urllib.parse import urlsplit, parse_qs
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
 from typing import Literal
 from pydantic import (BaseModel, Field, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError, field_validator)
@@ -32,6 +33,7 @@ from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prew
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
 from app.engine.deterministic_parser import parse_source_bytes
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
+from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
 from app.engine.api import router as engine_hardening_router
@@ -52,6 +54,8 @@ from engine_guard import (
 )
 
 JOB_ID_RE = re.compile(r"^fd_[A-Za-z0-9_-]{6,64}$")
+MONEY = Decimal("0.01")
+CREDIT_REQUIRED_PER_JOB = 1
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 200
 MAX_GEMINI_RAW_CHUNK_BYTES = 14_500_000  # ~19.3 MB base64, safely under 20 MB limit
@@ -1644,13 +1648,15 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     continue
                 if code in PARTS_CATALOG:
                     cat_item = PARTS_CATALOG[code]
+                    unit_price = Decimal(str(cat_item["unit_price_gbp"])).quantize(MONEY, rounding=ROUND_HALF_UP)
+                    line_total = (unit_price * Decimal(q_dist[idx])).quantize(MONEY, rounding=ROUND_HALF_UP)
                     per_door_mats[idx].append({
                         "part_code": code,
                         "part_needed": cat_item["description"],
                         "unit": cat_item["unit"],
                         "qty": q_dist[idx],
-                        "unit_cost_gbp": float(cat_item["unit_price_gbp"]),
-                        "line_total_gbp": round(q_dist[idx] * float(cat_item["unit_price_gbp"]), 2),
+                        "unit_cost_gbp": str(unit_price),
+                        "line_total_gbp": str(line_total),
                         "is_unmapped": False,
                     })
                 else:
@@ -1788,7 +1794,10 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             )
             total_parts_gbp = (
                 None if door_has_unmapped
-                else round(sum(float(m["line_total_gbp"]) for m in mats), 2)
+                else str(sum(
+                    (Decimal(str(m["line_total_gbp"])) for m in mats),
+                    Decimal("0.00"),
+                ).quantize(MONEY, rounding=ROUND_HALF_UP))
             )
 
             if client_supplied or not mats:
