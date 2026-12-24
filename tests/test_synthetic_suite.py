@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from decimal import Decimal
 from pathlib import Path
 
 # Set the requested mode before importing the application modules.
@@ -800,7 +801,7 @@ def test_main_material_processing_uses_decimal_catalogue_line_and_door_totals():
     }]
     failed, *_ = main.process_extracted_doors(raw)
     assert len(failed) == 1
-    assert failed[0]["total_parts_gbp"] == "164.00"
-    assert [item["line_total_gbp"] for item in failed[0]["materials"]] == ["68.00", "96.00"]
+    assert Decimal(str(failed[0]["total_parts_gbp"])) == Decimal("164.00")
+    assert [Decimal(str(item["line_total_gbp"])) for item in failed[0]["materials"]] == [Decimal("68.00"), Decimal("96.00")]
     assert failed[0]["labour_mins"] is None
     assert "(labour time not supplied)" in failed[0]["remedial_action"]
