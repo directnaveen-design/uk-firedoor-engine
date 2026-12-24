@@ -56,6 +56,10 @@ from engine_guard import (
 JOB_ID_RE = re.compile(r"^fd_[A-Za-z0-9_-]{6,64}$")
 MONEY = Decimal("0.01")
 CREDIT_REQUIRED_PER_JOB = 1
+try:
+    CREDIT_OVERDRAFT_LIMIT = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", "-2"))
+except (TypeError, ValueError):
+    CREDIT_OVERDRAFT_LIMIT = -2
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 200
 MAX_GEMINI_RAW_CHUNK_BYTES = 14_500_000  # ~19.3 MB base64, safely under 20 MB limit
@@ -568,7 +572,7 @@ def credit_status_for_balance(balance, credit_required: int = CREDIT_REQUIRED_PE
     try:
         available = int(balance)
         required = max(1, int(credit_required))
-        overdraft_limit = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", "-2"))
+        overdraft_limit = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", str(CREDIT_OVERDRAFT_LIMIT)))
     except (TypeError, ValueError, OverflowError):
         return None
     if available < overdraft_limit:
