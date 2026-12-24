@@ -1772,8 +1772,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_needed": cat_item["description"],
                         "unit": cat_item["unit"],
                         "qty": q_dist[idx],
-                        "unit_cost_gbp": str(unit_price),
-                        "line_total_gbp": str(line_total),
+                        "unit_cost_gbp": float(unit_price),
+                        "line_total_gbp": float(line_total),
                         "is_unmapped": False,
                     })
                 else:
@@ -1911,7 +1911,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             )
             total_parts_gbp = (
                 None if door_has_unmapped
-                else str(sum(
+                else float(sum(
                     (Decimal(str(m["line_total_gbp"])) for m in mats),
                     Decimal("0.00"),
                 ).quantize(MONEY, rounding=ROUND_HALF_UP))
