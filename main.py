@@ -1902,7 +1902,7 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
         final_reasons.append(f"Declared door count {declared_doors} differs from extracted count {total_surveyed} — manual reconciliation required.")
     hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
     if hazard_holds:
-        final_reasons.append(f"{len(hazard_holds)} safety hazard hold record(s) require competent assessment.")
+        final_reasons.append(f"{len(hazard_holds)} safety/scope hold record(s) require competent assessment.")
     if missing_time:
         final_reasons.append(f"{len(missing_time)} failed door(s) use inferred labour minutes — manual confirmation required.")
     if unmapped:
@@ -2117,14 +2117,20 @@ def run_predraft_xray_audit(
                 unmapped_rows.append(line)
     details.extend(unmapped_rows or ["UNMAPPED / £0 MATERIALS: none detected."])
 
-    for door in excluded_doors:
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
+    for door in hazard_holds:
         details.append(
             f"SAFETY / SCOPE HOLD: Door {door.get('door_id') or 'Unknown'} | p.{door.get('page') or '?'} | "
             f"{door.get('reason') or 'Excluded / hold — inspect source survey.'}"
         )
-    if not excluded_doors:
-        details.append("SAFETY / SCOPE HOLDS: no excluded records detected.")
-
+    scope_exclusions = [door for door in excluded_doors if door not in hazard_holds]
+    for door in scope_exclusions:
+        details.append(
+            f"SCOPE EXCLUSION: Door {door.get('door_id') or 'Unknown'} | p.{door.get('page') or '?'} | "
+            f"{door.get('reason') or 'Outside agreed fire-door remedial scope.'}"
+        )
+    if not hazard_holds:
+        details.append("SAFETY / SCOPE HOLDS: no safety hazard quarantines detected.")
     if missing_time_doors:
         details.append(
             f"SILENT LABOUR FALLBACKS: {len(missing_time_doors)}/{len(failed_doors)} failed doors used standard UK minutes: "
