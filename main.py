@@ -1702,7 +1702,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             seen_keys.add(dedupe_key)
 
             if excluded_flag:
-                hazard_hold = bool(re.search(r"\\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\\s*&\\s*e|electrical hazard|structural hazard|structural instability)\\b", f"{findings} {req_works}", re.I))
+                hazard_hold = bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", f"{findings} {req_works}", re.I))
                 excluded_doors.append({
                     "door_id": single_id, "floor": floor, "rating": rating,
                     "reason": f"{findings} — {req_works}".strip(" —"),
