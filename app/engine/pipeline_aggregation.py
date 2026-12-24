@@ -1,7 +1,6 @@
 """Nullable-safe summary aggregation for deterministic pipeline handoff."""
 from __future__ import annotations
 
-import math
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
