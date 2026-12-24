@@ -643,8 +643,9 @@ async def post_callback_with_retry(
     payload: dict,
     attempts: int = 3,
     timeout: float = 60.0,
+    acknowledgement: dict | None = None,
 ) -> tuple[bool, int, str]:
-    """Send one POST and, only for a validated Apps Script 302, one GET acknowledgement."""
+    """Send one POST and accept only a complete Apps Script draft acknowledgement."""
     del attempts  # A callback is at-most-once; never repeat the POST on ambiguous outcomes.
     payload = dict(payload or {})
     if not payload.get("idempotency_key"):
@@ -684,17 +685,45 @@ async def post_callback_with_retry(
             data = response.json()
         except (ValueError, json.JSONDecodeError):
             return False, last_code, last_preview
-        return (True, last_code, last_preview) if isinstance(data, dict) and data.get("ok") is True else (False, last_code, last_preview)
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return False, last_code, last_preview
+        draft_id = str(data.get("draft_id") or "").strip()
+        if not draft_id or data.get("skipped") is True:
+            return False, last_code, last_preview
+        is_hold = (
+            str(payload.get("delivery_status") or "").lower() == "held"
+            or str(payload.get("release_state") or "").upper() in {"HOLD", "QUOTE_BLOCKED"}
+        )
+        expected_draft_type = "admin_triage" if is_hold else "client_reply"
+        draft_type = data.get("draft_type")
+        if draft_type not in (None, "") and str(draft_type).strip() != expected_draft_type:
+            return False, last_code, last_preview
+        if acknowledgement is not None:
+            acknowledgement.update({
+                "draft_id": draft_id,
+                "draft_type": str(draft_type).strip() if draft_type not in (None, "") else None,
+                "delivery_status": str(data.get("delivery_status") or "").strip().lower() or None,
+            })
+        return True, last_code, last_preview
     except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
         return False, 0, safe_error_summary(exc)[:300]
 
 async def _record_delivery_success_nonfatal(
-    client: httpx.AsyncClient, job_id: str, delivery_status: str = "delivered"
+    client: httpx.AsyncClient,
+    job_id: str,
+    delivery_status: str = "delivered",
+    gmail_draft_id: str | None = None,
 ) -> bool:
-    """Record callback acknowledgement without converting a review HOLD into delivery."""
-    safe_status = "held" if delivery_status == "held" else "delivered"
+    """Persist the acknowledged Gmail draft and retain Apps Script's drafted/held state."""
+    if delivery_status in {"drafted", "held"}:
+        safe_status = delivery_status
+    else:
+        safe_status = "held" if delivery_status == "held" else "delivered"
+    update = {"delivery_status": safe_status}
+    if gmail_draft_id:
+        update["gmail_draft_id"] = str(gmail_draft_id).strip()
     try:
-        await update_job_status(client, job_id, {"delivery_status": safe_status})
+        await update_job_status(client, job_id, update)
         return True
     except Exception as exc:
         sentry_capture_exception(exc, stage="POST_CALLBACK_STATUS_LOG")
@@ -720,8 +749,10 @@ async def deliver_success_callback(
     key_material = f"{success_payload.get('job_id', '')}|delivery_success|{success_payload.get('pdf_path', '')}|{success_payload.get('xlsx_path', '')}"
     success_payload["idempotency_key"] = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
     try:
+        acknowledgement = {}
         ok, code, preview = await post_callback_with_retry(
-            client, success_payload, attempts=attempts, timeout=timeout
+            client, success_payload, attempts=attempts, timeout=timeout,
+            acknowledgement=acknowledgement,
         )
     except Exception as exc:
         # Callback transport/provider surprises are non-fatal to the completed job.
@@ -729,11 +760,15 @@ async def deliver_success_callback(
     if ok:
         if delivery_state is not None:
             delivery_state["confirmed"] = True
-        callback_delivery_status = str(success_payload.get("delivery_status") or "delivered")
+            delivery_state["acknowledgement"] = dict(acknowledgement)
+        acknowledged_status = acknowledgement.get("delivery_status")
+        if acknowledged_status not in {"drafted", "held"}:
+            acknowledged_status = "held" if str(success_payload.get("delivery_status") or "").lower() == "held" else "delivered"
         await _record_delivery_success_nonfatal(
             client,
             str(success_payload.get("job_id") or ""),
-            delivery_status=callback_delivery_status,
+            delivery_status=acknowledged_status,
+            gmail_draft_id=acknowledgement.get("draft_id"),
         )
     return ok, code, preview
 
