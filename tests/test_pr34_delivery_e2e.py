@@ -93,7 +93,7 @@ def _records(unmapped=False):
     no_access = {"door_id": "A-03", "floor": "First", "rating": "FD30S", "status": "no_access", "source_page": 2}
     not_inspected = {"door_id": "A-04", "floor": "First", "rating": "FD30S", "status": "not_inspected", "source_page": 2}
     excluded = {"door_id": "A-05", "floor": "Second", "rating": "FD30S", "status": "excluded", "reason": "Outside scope", "hazard_hold": False, "source_page": 3}
-    return [failed], [passed], [no_access], [not_inspected], ([excluded] if unmapped else []), []
+    return [failed], [passed], [no_access], [not_inspected], [excluded], []
 
 
 def _install_pipeline_fakes(monkeypatch, *, customer_ready, audit_mode="normal"):
@@ -226,7 +226,7 @@ def test_pipeline_ready_customer_uploads_priced_formula_pack_and_matching_callba
     assert "Net: £68.00" in pdf_text and "VAT: £13.60" in pdf_text and "Gross: £81.60" in pdf_text
     assert Decimal("68.00") + Decimal("13.60") == Decimal("81.60")
     assert pdf_text.index("Stage 1 Desktop Estimating Aid only.") < pdf_text.index("contractor's qualified QS")
-    assert "A-02" in pdf_text and "A-03" in pdf_text and "A-04" in pdf_text
+    assert "A-02" in pdf_text and "A-03" in pdf_text and "A-04" in pdf_text and "A-05" in pdf_text
     payload = _callback.payload
     assert payload["release_state"] == "READY" and payload["needs_review"] is False
     assert payload["output_xlsx_sha256"] == digest
