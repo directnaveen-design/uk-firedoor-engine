@@ -108,8 +108,8 @@ def test_disclaimer_footer_line_1_is_above_line_2(tmp_path):
 
 
 def test_wrapped_words_and_pass_findings_are_preserved():
-    assert _normalise_pdf_cell("compartmentati\\non") == "compartmentation"
-    assert _normalise_pdf_cell("non-\\nfire-rated") == "non-fire-rated"
+    assert _normalise_pdf_cell("compartmentati\non") == "compartmentation"
+    assert _normalise_pdf_cell("non-\nfire-rated") == "non-fire-rated"
     _, passed, *_ = main.process_extracted_doors([
         {"door_id": "A-GF-04", "status": "pass", "findings": "Door leaf and frame recorded satisfactory.",
          "required_works": "No remedial action", "page": 4},
