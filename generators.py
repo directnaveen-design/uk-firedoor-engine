@@ -1136,10 +1136,10 @@ class _QRFooterCanvas(rl_canvas.Canvas):
         footer_lines = simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
-        y = 9
+        y = 16 + (len(footer_lines[:6]) - 1) * 7
         for line in footer_lines[:6]:
             self.drawString(20, y, line)
-            y += 7
+            y -= 7
         self.setFont("Helvetica", 7)
         self.drawRightString(width - 20, 9, f"Page {self._pageNumber} of {total_pages}")
         self.restoreState()
@@ -1219,7 +1219,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         raw_status = str(rec.get("status") or ("fail" if str(rec.get("door_id")) in failed_ids else "unknown")).lower()
         status = labels.get(raw_status, "EXCLUDED" if rec.get("reason") else "FAIL")
         if status == "FAIL":
-            action = rec.get("remedial_action") or "Indicative action — specification not supplied"
+            action = rec.get("remedial_action") or rec.get("required_works") or "Indicative action — specification not supplied"
         elif status == "EXCLUDED":
             action = (
                 "Safety hold — do not disturb; refer for competent assessment"
@@ -1227,18 +1227,18 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
                 else "Outside agreed fire-door scope; excluded from remedial pricing"
             )
         else:
-            action = "No remedial action recorded"
+            action = safe_plain_text(rec.get("required_works") or rec.get("remedial_action"), "No remedial action recorded") if status == "PASS" else "No remedial action recorded"
         note = {"NO ACCESS": "Re-attendance / access required",
                 "NOT INSPECTED": "Inspection not undertaken; no defect inferred",
                 "EXCLUDED": "Quarantined / excluded from active remedial scope"}.get(status, "")
-        line_item = "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else ""
+        line_item = "UNMAPPED — customer rate/labour time required" if status == "FAIL" and rec.get("is_unmapped") else ""
         ws.append([
             safe_excel_text(rec.get("door_id"), "Unknown"),
             safe_excel_text(rec.get("floor") or rec.get("location"), "Not supplied"),
             safe_excel_text(rec.get("rating"), "Not supplied"),
             status,
             safe_excel_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
-            safe_excel_text(action),
+            safe_excel_text(action + (" (customer rate/labour time required)" if status == "FAIL" and rec.get("is_unmapped") else "")),
             line_item,
             safe_excel_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
             rec.get("source_page") or rec.get("page"),
@@ -1297,8 +1297,8 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
             safe_plain_text(rec.get("rating"), "Not supplied"),
             status,
             safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
-            safe_plain_text(action),
-            "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else "",
+            safe_plain_text(action + (" (customer rate/labour time required)" if status == "FAIL" and rec.get("is_unmapped") else "")),
+            "UNMAPPED — customer rate/labour time required" if status == "FAIL" and rec.get("is_unmapped") else "",
             safe_plain_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
             str(rec.get("source_page") or rec.get("page") or ""),
         ])
