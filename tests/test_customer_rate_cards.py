@@ -71,7 +71,7 @@ def test_unconfirmed_inactive_and_ambiguous_rows_fail_closed():
     inactive["active"], unconfirmed["confirmed_at"] = False, None
     ambiguous = _row(sku="OTHER_SKU")
     ambiguous["match_aliases"] = ["hinge grade 13"]
-    doors = [_door()]
+    doors = [_door(sku="UNMAPPED")]
     result = main.apply_customer_rate_cards(doors, [inactive, unconfirmed, _row(), ambiguous], CUSTOMER_A)
     assert result["release_state"] == "QUOTE_BLOCKED"
     assert doors[0]["materials"][0]["is_unmapped"] is True
