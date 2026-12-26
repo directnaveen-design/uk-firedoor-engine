@@ -612,7 +612,7 @@ async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: 
 
 
 def _rate_match_key(value: object) -> str:
-    raw = re.sub(r"^UNMAPPED\\s*[:—-]?\\s*", "", str(value or ""), flags=re.I)
+    raw = re.sub(r"^UNMAPPED\s*[:—-]?\s*", "", str(value or ""), flags=re.I)
     return re.sub(r"[^a-z0-9]+", "", raw.casefold())
 
 
