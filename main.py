@@ -2798,6 +2798,16 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 rates_source=pricing_rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
+            try:
+                priced_quote = build_priced_quote(failed_doors, commercial) if pricing_rates_source == "profile_confirmed" and customer_pricing.get("ready") else None
+            except (ValueError, InvalidOperation, TypeError):
+                priced_quote = None
+            quote_blocked_pre = bool(pricing_rates_source != "profile_confirmed" or not customer_pricing.get("ready") or not failed_doors or priced_quote is None or unmapped_door_ids or missing_parts_total_ids)
+            pre_audit_hold_reasons = list(reasons)
+            if quote_blocked_pre: pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
+            if excluded_doors: pre_audit_hold_reasons.append("Excluded survey records require manual review.")
+            if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"): pre_audit_hold_reasons.append("Explicit review or commercial hold.")
+            eligible_for_priced_pack = not job.is_trial and not quote_blocked_pre and priced_quote is not None and len(pre_audit_hold_reasons) == 0
 
             b_info = {
                 "contractor_company": contractor_company,
@@ -2837,6 +2847,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
             }
+            if eligible_for_priced_pack:
+                b_info["quote_totals"] = priced_quote
 
             raw_chunk_outputs.clear()
             chunk_results.clear()
@@ -2851,54 +2863,53 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             gc.collect()
 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
-            current_location = "Generating separate client-safe tender files."
-            await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
-            xlsx_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_SCHEDULE"
-            pdf_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_PACK"
+            current_location = "Generate and X-Ray both client outputs before upload."
+            xlsx_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_PACK"
             xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
             pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
-
-            stage = "BUILD_EXCEL_AND_PDF"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
                 xlsx_local = os.path.join(tmpdir, f"{job.job_id}_{xlsx_suffix}_v1.xlsx")
                 pdf_local = os.path.join(tmpdir, f"{job.job_id}_{pdf_suffix}_v1.pdf")
-                current_location = "Building static client tender schedule."
-                await tracker.update(client, "📊 Building client-safe static tender schedule.", parse_mode=None)
-                await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
-                with open(xlsx_local, "rb") as schedule_file:
-                    b_info["output_sha256"] = hashlib.sha256(schedule_file.read()).hexdigest()
-
-                stage = "BUILD_PDF"
-                current_location = "Building white-label Stage 1 client tender PDF."
-                await tracker.update(client, "📑 Building white-label client tender PDF.", parse_mode=None)
-                await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
-                with open(pdf_local, "rb") as tender_pdf:
-                    b_info["output_pdf_sha256"] = hashlib.sha256(tender_pdf.read()).hexdigest()
-                with open(xlsx_local, "rb") as tender_xlsx:
-                    b_info["output_xlsx_sha256"] = hashlib.sha256(tender_xlsx.read()).hexdigest()
-
-                stage = "PREDRAFT_XRAY_AUDIT"
-                current_location = "Checking client schedule and PDF output integrity."
-                await tracker.update(client, "🩻 Verifying static client files, statuses, disclaimer, metadata and QR.", parse_mode=None)
-                xray_result = await asyncio.to_thread(
-                    run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors,
-                    commercial, provider_trail, audit_total_pages, scanned_pdf_pages,
-                )
-                needs_review = xray_result["needs_review"]
-                reasons = list(xray_result["review_reasons"])
-                if needs_review or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"):
-                    _schedule_ops_alert(
-                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="PREDRAFT_XRAY_AUDIT", severity="WARN",
-                        summary="; ".join(reasons[:12]) or "Review, rate mismatch or commercial overrun hold is active.",
-                    )
-                if not xray_result["integrity_pass"]:
-                    await tracker.publish_xray(
-                        client,
-                        f"{xray_result['risk']} — {job.job_id}",
-                        xray_result["details"],
-                        reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
-                    )
-                    raise RuntimeError("Pre-Draft X-Ray failed Excel/PDF integrity; Gmail draft callback blocked.")
+                if eligible_for_priced_pack:
+                    b_info["_priced_pack"] = True
+                    await asyncio.to_thread(generate_excel_pack, b_info, failed_doors, xlsx_local)
+                    with open(xlsx_local, "rb") as sf: b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                    b_info["output_sha256"] = b_info["output_xlsx_sha256"]
+                    await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local, client_schedule_sha256=b_info["output_xlsx_sha256"])
+                    xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    if not xray_result.get("integrity_pass") or xray_result.get("needs_review") or xray_result.get("review_reasons"):
+                        b_info["_priced_pack"] = False
+                        b_info.pop("quote_totals", None)
+                        b_info["needs_review"] = True
+                        needs_review, quote_blocked, release_state = True, True, "QUOTE_BLOCKED"
+                        reasons = list(dict.fromkeys(pre_audit_hold_reasons + xray_result.get("review_reasons", []) + ["Priced pack failed X-Ray; priced files discarded."]))
+                        await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                        with open(xlsx_local, "rb") as sf:
+                            b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                            b_info["output_xlsx_sha256"] = b_info["output_sha256"]
+                        await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                        if not xray_result.get("integrity_pass"): raise RuntimeError("Fallback unpriced HOLD pack failed X-Ray.")
+                        xray_result["needs_review"], xray_result["quote_blocked"], xray_result["review_reasons"] = True, True, reasons
+                    else:
+                        needs_review, quote_blocked, release_state, reasons = False, False, "READY", []
+                else:
+                    b_info["_priced_pack"] = False
+                    b_info.pop("quote_totals", None)
+                    await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                    with open(xlsx_local, "rb") as sf:
+                        b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                        b_info["output_xlsx_sha256"] = b_info["output_sha256"]
+                    await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                    xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids)
+                    needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial)
+                    release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review or excluded_doors else "READY")
+                with open(pdf_local, "rb") as pf: b_info["output_pdf_sha256"] = hashlib.sha256(pf.read()).hexdigest()
+                with open(xlsx_local, "rb") as xf: b_info["output_xlsx_sha256"] = hashlib.sha256(xf.read()).hexdigest()
+                if not xray_result.get("integrity_pass"): raise RuntimeError("Pre-Draft X-Ray failed; upload and callback blocked.")
+                if release_state != "READY": b_info.pop("quote_totals", None)
 
                 stage = "UPLOAD_STORAGE"
                 current_location = "Uploading X-Ray-passed XLSX and PDF to Supabase deliverables storage."
@@ -2985,6 +2996,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "pdf_path": pdf_remote,
                 "output_pdf_sha256": b_info.get("output_pdf_sha256"),
                 "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
+                "net_total_gbp": priced_quote.get("net_total_gbp") if release_state == "READY" and priced_quote else None,
+                "vat_total_gbp": priced_quote.get("vat_total_gbp") if release_state == "READY" and priced_quote else None,
+                "gross_total_gbp": priced_quote.get("gross_total_gbp") if release_state == "READY" and priced_quote else None,
             }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
@@ -3002,13 +3016,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             # A missing customer or Supabase lookup failure never blocks the job.
             customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
             customer_credit_status = credit_status_for_balance(customer_credit_balance)
-            try:
-                priced_quote = (
-                    build_priced_quote(failed_doors, commercial)
-                    if pricing_rates_source == "profile_confirmed" else None
-                )
-            except (ValueError, InvalidOperation, TypeError):
-                priced_quote = None
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
