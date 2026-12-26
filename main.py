@@ -2195,7 +2195,7 @@ def run_track1_client_output_audit(
                 "EXCLUDED": len(excluded_doors),
             }
             for status, expected_count in status_counts.items():
-                if not re.search(rf"{re.escape(status)}:\\s*{expected_count}(?:\\s|\\|)", pdf_text):
+                if not re.search(rf"{re.escape(status)}:\s*{expected_count}(?:\s|\|)", pdf_text):
                     pdf_errors.append(f"Priced PDF status count mismatch for {status}.")
             for record in building_info.get("all_status_records") or []:
                 door_id = str(record.get("door_id") or "").strip()
