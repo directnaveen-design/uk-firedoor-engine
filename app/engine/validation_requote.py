@@ -85,7 +85,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     }
     supplied = {key: value for key, value in supplied.items() if value not in (None, "")}
     parsed = validate_rates(supplied)
-    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate", "site_fee_gbp")
+    required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate")
     missing_rates = [field for field in required_rate_fields if rates.get(field, rates.get("site_fee") if field == "site_fee_gbp" else None) in (None, "")]
     if missing_rates:
         return {"status": "HOLD_NO_RATE", "reason": "Approved contractor rates are missing",
@@ -93,7 +93,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     labour_rate = parsed["labour_rate_gbp"]
     markup = parsed.get("material_markup", Decimal("0"))
     vat_rate = parsed.get("vat_rate", Decimal("0"))
-    site_fee = parsed["site_fee_gbp"]
+    site_fee = parsed.get("site_fee_gbp", Decimal("0.00"))
     sku_overrides = adjustments.get("contractor_sku_overrides") or {}
     labour_minutes = 0
     material_base = Decimal("0.00")
@@ -146,6 +146,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
               "labour_gbp": str(labour), "material_base_gbp": str(material_base.quantize(MONEY)),
               "material_total_gbp": str(material_total), "site_fee_gbp": str(site_fee),
               "subtotal_gbp": str(subtotal), "vat_gbp": str(vat), "gross_gbp": str(gross),
+              "net_total_gbp": str(subtotal), "vat_total_gbp": str(vat), "gross_total_gbp": str(gross),
               "material_lines": lines, "excluded_door_ids": sorted(excluded)}
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     result["output_sha256"] = hashlib.sha256(canonical).hexdigest()

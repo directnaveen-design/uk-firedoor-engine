@@ -16,6 +16,7 @@ import time
 from urllib.parse import urlsplit, parse_qs
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
 from typing import Literal
 from pydantic import (BaseModel, Field, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError, field_validator)
@@ -32,6 +33,7 @@ from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prew
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
 from app.engine.deterministic_parser import parse_source_bytes
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
+from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
 from app.engine.api import router as engine_hardening_router
@@ -52,6 +54,12 @@ from engine_guard import (
 )
 
 JOB_ID_RE = re.compile(r"^fd_[A-Za-z0-9_-]{6,64}$")
+MONEY = Decimal("0.01")
+CREDIT_REQUIRED_PER_JOB = 1
+try:
+    CREDIT_OVERDRAFT_LIMIT = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", "-2"))
+except (TypeError, ValueError):
+    CREDIT_OVERDRAFT_LIMIT = -2
 MAX_PDF_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 200
 MAX_GEMINI_RAW_CHUNK_BYTES = 14_500_000  # ~19.3 MB base64, safely under 20 MB limit
@@ -557,13 +565,92 @@ def safe_error_summary(exc: Exception) -> str:
     return f"{type(exc).__name__}: {raw[:200]}"
 
 
+def credit_status_for_balance(balance, credit_required: int = CREDIT_REQUIRED_PER_JOB) -> str | None:
+    """Resolve the per-job credit state without reserving or deducting any credits."""
+    if balance is None:
+        return None
+    try:
+        available = int(balance)
+        required = max(1, int(credit_required))
+        overdraft_limit = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", str(CREDIT_OVERDRAFT_LIMIT)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if available < overdraft_limit:
+        return "CREDIT_LIMIT_EXCEEDED"
+    if available >= required:
+        return "OK"
+    return "OVERDRAFT_GRACE"
+
+
+async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: str | None) -> int | None:
+    """Best-effort, read-only customer balance lookup; never blocks or deducts intake credits."""
+    if not customer_id:
+        return None
+    try:
+        response = await client.get(
+            f"{SUPABASE_URL}/rest/v1/customers",
+            params={"select": "credit_balance", "customer_id": f"eq.{customer_id}", "limit": "1"},
+            headers=sb_headers(content_type=""),
+            timeout=4.0,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            return None
+        value = rows[0].get("credit_balance")
+        if isinstance(value, bool) or value is None:
+            return None
+        return int(value)
+    except Exception as exc:
+        sentry_breadcrumb(
+            "Per-customer credit lookup unavailable; extraction continues without a balance",
+            category="pipeline.credits",
+            level="warning",
+            data={"error_type": type(exc).__name__},
+        )
+        return None
+
+
+def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | None:
+    """Price only fully mapped doors with explicit survey labour and approved rates."""
+    if not failed_doors or any(
+        door.get("labour_mins") is None or not door.get("has_est_time", False)
+        or door.get("labour_manual_review", False)
+        for door in failed_doors
+    ):
+        return None
+    if any(
+        material.get("is_unmapped") or material.get("qty") in (None, "")
+        or material.get("unit_cost_gbp") in (None, "")
+        or str(material.get("part_code") or "").upper() == "UNMAPPED"
+        for door in failed_doors for material in (door.get("materials") or [])
+    ):
+        return None
+    hourly_rate = commercial.get("hourly_rate")
+    markup = commercial.get("material_markup")
+    vat_rate = commercial.get("vat_rate")
+    if hourly_rate is None or markup is None or vat_rate is None:
+        return None
+    quote = calculate_quote({
+        "rates": {
+            "labour_rate_gbp": hourly_rate,
+            "material_markup": markup,
+            "vat_rate": vat_rate,
+            "site_fee_gbp": commercial.get("setup_fee_gbp"),
+        },
+        "doors": failed_doors,
+    })
+    return quote if quote.get("status") == "REQUOTE_READY" else None
+
+
 async def post_callback_with_retry(
     client: httpx.AsyncClient,
     payload: dict,
     attempts: int = 3,
     timeout: float = 60.0,
+    acknowledgement: dict | None = None,
 ) -> tuple[bool, int, str]:
-    """Send one POST and, only for a validated Apps Script 302, one GET acknowledgement."""
+    """Send one POST and accept only a complete Apps Script draft acknowledgement."""
     del attempts  # A callback is at-most-once; never repeat the POST on ambiguous outcomes.
     payload = dict(payload or {})
     if not payload.get("idempotency_key"):
@@ -603,17 +690,45 @@ async def post_callback_with_retry(
             data = response.json()
         except (ValueError, json.JSONDecodeError):
             return False, last_code, last_preview
-        return (True, last_code, last_preview) if isinstance(data, dict) and data.get("ok") is True else (False, last_code, last_preview)
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return False, last_code, last_preview
+        draft_id = str(data.get("draft_id") or "").strip()
+        if not draft_id or data.get("skipped") is True:
+            return False, last_code, last_preview
+        is_hold = (
+            str(payload.get("delivery_status") or "").lower() == "held"
+            or str(payload.get("release_state") or "").upper() in {"HOLD", "QUOTE_BLOCKED"}
+        )
+        expected_draft_type = "admin_triage" if is_hold else "client_reply"
+        draft_type = data.get("draft_type")
+        if draft_type not in (None, "") and str(draft_type).strip() != expected_draft_type:
+            return False, last_code, last_preview
+        if acknowledgement is not None:
+            acknowledgement.update({
+                "draft_id": draft_id,
+                "draft_type": str(draft_type).strip() if draft_type not in (None, "") else None,
+                "delivery_status": str(data.get("delivery_status") or "").strip().lower() or None,
+            })
+        return True, last_code, last_preview
     except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
         return False, 0, safe_error_summary(exc)[:300]
 
 async def _record_delivery_success_nonfatal(
-    client: httpx.AsyncClient, job_id: str, delivery_status: str = "delivered"
+    client: httpx.AsyncClient,
+    job_id: str,
+    delivery_status: str = "delivered",
+    gmail_draft_id: str | None = None,
 ) -> bool:
-    """Record callback acknowledgement without converting a review HOLD into delivery."""
-    safe_status = "held" if delivery_status == "held" else "delivered"
+    """Persist the acknowledged Gmail draft and retain Apps Script's drafted/held state."""
+    if delivery_status in {"drafted", "held"}:
+        safe_status = delivery_status
+    else:
+        safe_status = "held" if delivery_status == "held" else "delivered"
+    update = {"delivery_status": safe_status}
+    if gmail_draft_id:
+        update["gmail_draft_id"] = str(gmail_draft_id).strip()
     try:
-        await update_job_status(client, job_id, {"delivery_status": safe_status})
+        await update_job_status(client, job_id, update)
         return True
     except Exception as exc:
         sentry_capture_exception(exc, stage="POST_CALLBACK_STATUS_LOG")
@@ -639,8 +754,10 @@ async def deliver_success_callback(
     key_material = f"{success_payload.get('job_id', '')}|delivery_success|{success_payload.get('pdf_path', '')}|{success_payload.get('xlsx_path', '')}"
     success_payload["idempotency_key"] = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
     try:
+        acknowledgement = {}
         ok, code, preview = await post_callback_with_retry(
-            client, success_payload, attempts=attempts, timeout=timeout
+            client, success_payload, attempts=attempts, timeout=timeout,
+            acknowledgement=acknowledgement,
         )
     except Exception as exc:
         # Callback transport/provider surprises are non-fatal to the completed job.
@@ -648,11 +765,15 @@ async def deliver_success_callback(
     if ok:
         if delivery_state is not None:
             delivery_state["confirmed"] = True
-        callback_delivery_status = str(success_payload.get("delivery_status") or "delivered")
+            delivery_state["acknowledgement"] = dict(acknowledgement)
+        acknowledged_status = acknowledgement.get("delivery_status")
+        if acknowledged_status not in {"drafted", "held"}:
+            acknowledged_status = "held" if str(success_payload.get("delivery_status") or "").lower() == "held" else "delivered"
         await _record_delivery_success_nonfatal(
             client,
             str(success_payload.get("job_id") or ""),
-            delivery_status=callback_delivery_status,
+            delivery_status=acknowledged_status,
+            gmail_draft_id=acknowledgement.get("draft_id"),
         )
     return ok, code, preview
 
@@ -1644,13 +1765,15 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     continue
                 if code in PARTS_CATALOG:
                     cat_item = PARTS_CATALOG[code]
+                    unit_price = Decimal(str(cat_item["unit_price_gbp"])).quantize(MONEY, rounding=ROUND_HALF_UP)
+                    line_total = (unit_price * Decimal(q_dist[idx])).quantize(MONEY, rounding=ROUND_HALF_UP)
                     per_door_mats[idx].append({
                         "part_code": code,
                         "part_needed": cat_item["description"],
                         "unit": cat_item["unit"],
                         "qty": q_dist[idx],
-                        "unit_cost_gbp": float(cat_item["unit_price_gbp"]),
-                        "line_total_gbp": round(q_dist[idx] * float(cat_item["unit_price_gbp"]), 2),
+                        "unit_cost_gbp": float(unit_price),
+                        "line_total_gbp": float(line_total),
                         "is_unmapped": False,
                     })
                 else:
@@ -1788,7 +1911,10 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             )
             total_parts_gbp = (
                 None if door_has_unmapped
-                else round(sum(float(m["line_total_gbp"]) for m in mats), 2)
+                else float(sum(
+                    (Decimal(str(m["line_total_gbp"])) for m in mats),
+                    Decimal("0.00"),
+                ).quantize(MONEY, rounding=ROUND_HALF_UP))
             )
 
             if client_supplied or not mats:
@@ -2791,9 +2917,24 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "APPS_SCRIPT_CALLBACK"
             current_location = "Checking delivery hold before any Gmail draft callback."
             await tracker.append_status(client, "X-Ray complete — checking HOLD / QUOTE BLOCKED before any draft callback.")
+            # This optional lookup is read-only and occurs after extraction/output generation.
+            # A missing customer or Supabase lookup failure never blocks the job.
+            customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
+            customer_credit_status = credit_status_for_balance(customer_credit_balance)
+            try:
+                priced_quote = (
+                    build_priced_quote(failed_doors, commercial)
+                    if job.rates_source == "profile_confirmed" else None
+                )
+            except (ValueError, InvalidOperation, TypeError):
+                priced_quote = None
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
+                "customer_id": job.customer_id,
+                "credit_balance": customer_credit_balance,
+                "credit_required": CREDIT_REQUIRED_PER_JOB,
+                "credit_status": customer_credit_status,
                 "event_type": "delivery_success",
                 "status": "completed",
                 "delivery_status": "held" if delivery_hold else "pending_callback",
@@ -2823,6 +2964,12 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
+            if priced_quote is not None:
+                callback_payload.update({
+                    "net_total_gbp": priced_quote["net_total_gbp"],
+                    "vat_total_gbp": priced_quote["vat_total_gbp"],
+                    "gross_total_gbp": priced_quote["gross_total_gbp"],
+                })
             # Initialize every callback result before branching. HOLD paths must never
             # leave locals unbound, and still send the review payload to Apps Script.
             cb_ok = False

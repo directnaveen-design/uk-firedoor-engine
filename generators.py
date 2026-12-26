@@ -4,6 +4,7 @@ import math
 import os
 import re
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from xml.sax.saxutils import escape
 import openpyxl
 from openpyxl.formatting.rule import FormulaRule
@@ -678,7 +679,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     hourly_rate = _safe_float(building_info.get("hourly_rate"), None)
     material_markup = _safe_float(building_info.get("material_markup"), None)
     vat_rate = _safe_float(building_info.get("vat_rate"), None)
-    site_fee = _safe_float(building_info.get("site_fee"), None)
+    site_fee = _safe_float(building_info.get("site_fee"), 0.0)
 
     quote_rows = [
         ("Joiner Hourly Rate (\u00a3/hr)", hourly_rate, GBP_FMT, True),
@@ -692,9 +693,9 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ("Base Material Cost (\u00a3)", f"=SUM(Material_Breakdown!F5:F{mb_max_row})", GBP_FMT, False),
         ("Material Total with Markup (\u00a3)", "=ROUND(C11*(1+C6), 2)", GBP_FMT, False),
         ("Site Setup / Admin Fee (GBP)", site_fee, GBP_FMT, True),
-        ("NET QUOTE SUBTOTAL (Excl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", C10+C12+C13)', GBP_FMT, False),
+        ("NET QUOTE SUBTOTAL (Excl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", ROUND(C10+C12+C13, 2))', GBP_FMT, False),
         ("UK VAT Amount (\u00a3)", f'=IF({qa_block_expr}, "QUOTE BLOCKED", IF(C17="VAT", ROUND(C14*C7, 2), 0))', GBP_FMT, False),
-        ("GROSS CLIENT QUOTE (Incl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED — REVIEW / PRICE ITEMS", C14+C15)', GBP_FMT, False),
+        ("GROSS CLIENT QUOTE (Incl. VAT)", f'=IF({qa_block_expr}, "QUOTE BLOCKED — REVIEW / PRICE ITEMS", ROUND(C14+C15, 2))', GBP_FMT, False),
         ("VAT / DRC / Non-VAT Treatment (not CIS)", safe_excel_text(building_info.get("vat_treatment"), ""), "General", True),
     ]
     for offset, (label, val, num_fmt, is_input) in enumerate(quote_rows):
@@ -792,7 +793,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         c4 = ws_mb.cell(r, 4, m_qty)
         c5 = ws_mb.cell(r, 5, m_cost)
         # Guarded line total: rejects negative or non-numeric manual entries cleanly
-        c6 = ws_mb.cell(r, 6, f"=IF(AND(ISNUMBER(D{r}),ISNUMBER(E{r}),D{r}>0,E{r}>0), D{r}*E{r}, 0)")
+        c6 = ws_mb.cell(r, 6, f"=IF(AND(ISNUMBER(D{r}),ISNUMBER(E{r}),D{r}>0,E{r}>0), ROUND(D{r}*E{r}, 2), 0)")
         c7 = ws_mb.cell(r, 7, row_uid)
 
         c5.number_format = GBP_FMT
@@ -1072,6 +1073,28 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
             Spacer(1, 5),
             Paragraph(f"<b>Quarantined / Out-of-Scope Doors (Excluded from Carpentry Quote):</b> {excl_text}", sub_style),
         ])
+
+    quote_totals = building_info.get("quote_totals")
+    if isinstance(quote_totals, dict) and all(
+        quote_totals.get(key) not in (None, "") for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")
+    ):
+        try:
+            net_total = Decimal(str(quote_totals["net_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            vat_total = Decimal(str(quote_totals["vat_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            gross_total = Decimal(str(quote_totals["gross_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if all(value.is_finite() and value >= 0 for value in (net_total, vat_total, gross_total)) and net_total + vat_total == gross_total:
+                elements.extend([
+                    Spacer(1, 8),
+                    Paragraph("<b>QUOTE TOTALS — QS REVIEW</b>", sub_style),
+                    Paragraph(
+                        f"<b>Net:</b> £{net_total:,.2f} &nbsp; | &nbsp; "
+                        f"<b>VAT:</b> £{vat_total:,.2f} &nbsp; | &nbsp; "
+                        f"<b>Gross:</b> £{gross_total:,.2f}",
+                        sub_style,
+                    ),
+                ])
+        except (InvalidOperation, TypeError, ValueError):
+            pass
 
     elements.extend([
         Spacer(1, 8),
