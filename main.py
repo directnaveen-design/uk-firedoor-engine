@@ -611,6 +611,104 @@ async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: 
         return None
 
 
+def _rate_match_key(value: object) -> str:
+    raw = re.sub(r"^UNMAPPED\\s*[:—-]?\\s*", "", str(value or ""), flags=re.I)
+    return re.sub(r"[^a-z0-9]+", "", raw.casefold())
+
+
+def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], customer_id: str | None) -> dict:
+    """Apply only active, confirmed item rows belonging to this exact customer."""
+    index = {}
+    for row in rate_rows or []:
+        if str(row.get("customer_id") or "") != str(customer_id or ""):
+            continue
+        if row.get("active") is not True or not row.get("confirmed_at"):
+            continue
+        canonical = str(row.get("canonical_sku") or "").strip()
+        for alias in [canonical, str(row.get("description") or ""), *(row.get("match_aliases") or [])]:
+            key = _rate_match_key(alias)
+            if key and key in index and index[key].get("canonical_sku") != canonical:
+                index[key] = {"_ambiguous": True}
+            elif key:
+                index[key] = row
+    unmapped = []
+    for door in failed_doors:
+        total, labour_minutes, door_unmapped = Decimal("0.00"), 0, False
+        for material in door.get("materials") or []:
+            try:
+                q = Decimal(str(material.get("qty")))
+                if not q.is_finite() or q <= 0 or q != q.to_integral_value():
+                    raise InvalidOperation
+                qty = int(q)
+            except (InvalidOperation, TypeError, ValueError):
+                qty = 0
+            keys = [_rate_match_key(material.get(k)) for k in ("part_code", "part_needed", "custom_description")]
+            matches = [index[k] for k in keys if k and k in index]
+            unique = {str(row.get("canonical_sku")): row for row in matches if not row.get("_ambiguous")}
+            if len(unique) != 1 or any(row.get("_ambiguous") for row in matches) or qty <= 0:
+                material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                door_unmapped = True
+                continue
+            row = next(iter(unique.values()))
+            try:
+                rate, raw_minutes = Decimal(str(row.get("unit_material_rate_gbp"))), row.get("labour_minutes")
+                if not rate.is_finite() or rate < 0 or raw_minutes is None or isinstance(raw_minutes, bool) or int(raw_minutes) < 0:
+                    raise InvalidOperation
+                minutes = int(raw_minutes)
+                line = (rate * qty).quantize(MONEY, rounding=ROUND_HALF_UP)
+            except (InvalidOperation, TypeError, ValueError):
+                material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                door_unmapped = True
+                continue
+            material.update({"part_code": row["canonical_sku"], "part_needed": row.get("description") or row["canonical_sku"],
+                "unit": row.get("unit") or material.get("unit") or "Item",
+                "unit_cost_gbp": float(rate.quantize(MONEY, rounding=ROUND_HALF_UP)),
+                "line_total_gbp": float(line), "is_unmapped": False})
+            total += line
+            labour_minutes += minutes * qty
+        if door_unmapped or not (door.get("materials") or []):
+            door.update({"is_unmapped": True, "total_parts_gbp": None, "labour_mins": None,
+                         "has_est_time": False, "labour_manual_review": False})
+            unmapped.append(str(door.get("door_id") or "Unknown"))
+        else:
+            door.update({"is_unmapped": False, "total_parts_gbp": float(total.quantize(MONEY, rounding=ROUND_HALF_UP)),
+                         "labour_mins": labour_minutes, "has_est_time": True, "labour_manual_review": False})
+            door["materials_summary"] = "; ".join(f"{x.get('qty')}x {x.get('part_needed')}" for x in door["materials"])
+            primary = door["materials"][0]
+            door.update({"part_code": primary["part_code"], "part_needed": primary["part_needed"],
+                         "qty": primary["qty"], "unit_cost_gbp": primary["unit_cost_gbp"]})
+    return {"ready": bool(failed_doors) and not unmapped, "unmapped_door_ids": unmapped,
+            "release_state": "READY" if failed_doors and not unmapped else "QUOTE_BLOCKED"}
+
+
+async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str | None) -> tuple[list[dict], dict | None]:
+    """Read only this customer's active, confirmed item rates and confirmed contractor profile."""
+    if not customer_id:
+        return [], None
+    try:
+        r = await client.get(f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
+            params={"select":"customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,active,confirmed_at",
+                    "customer_id":f"eq.{customer_id}","active":"eq.true","confirmed_at":"not.is.null"},
+            headers=sb_headers(content_type=""), timeout=8.0)
+        r.raise_for_status()
+        rows = r.json()
+        if not isinstance(rows, list):
+            return [], None
+        profile_response = await client.get(f"{SUPABASE_URL}/rest/v1/contractor_profiles",
+            params={"select":"customer_id,hourly_rate,material_markup,vat_rate,site_fee,active,confirmed_at",
+                    "customer_id":f"eq.{customer_id}","active":"eq.true","confirmed_at":"not.is.null","limit":"2"},
+            headers=sb_headers(content_type=""), timeout=8.0)
+        profile_response.raise_for_status()
+        profiles = profile_response.json()
+        if not isinstance(profiles, list) or len(profiles) != 1 or str(profiles[0].get("customer_id") or "") != str(customer_id):
+            return rows, None
+        return rows, profiles[0]
+    except Exception as exc:
+        sentry_breadcrumb("Customer-scoped rate-card lookup unavailable; pricing held",
+            category="pipeline.rate_cards", level="warning", data={"error_type": type(exc).__name__})
+        return [], None
+
+
 def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | None:
     """Price only fully mapped doors with explicit survey labour and approved rates."""
     if not failed_doors or any(
@@ -1635,43 +1733,10 @@ def _missing_required_material_categories(req_works: str, materials: list[dict])
     return missing
 
 
-STANDARD_LABOUR_MINS = {
-    "DOORSET_FD60S_DBL": 300,
-    "DOORSET_FD30S_DBL": 300,
-    "DOORSET_FD60S_SGL": 240,
-    "DOORSET_FD30S_SGL": 240,
-    "DAMPER_600X300_60": 60,
-    "CLOSER_OH_EN3": 45,
-    "DROP_SEAL_838": 45,
-    "DROP_SEAL_915": 45,
-    "DROP_SEAL_1000": 45,
-    "ASTRAGAL_SET_2100": 45,
-    "LOCK_INTUM_JACKET": 30,
-    "HINGE_GRADE13_PAIR": 30,
-    "HINGE_GRADE13_EACH": 15,
-    "INTUM_STRIP_15X4_2100": 15,
-    "INTUM_STRIP_15X4_SMOKE_2100": 15,
-    "INTUM_STRIP_20X4_2100": 15,
-    "INTUM_STRIP_15X4": 8,
-    "INTUM_STRIP_20X4": 8,
-    "SIGN_FD60_RIGID": 10,
-    "SIGN_FD30_RIGID": 10,
-    "SIGN_KEEP_LOCKED_PVC": 10,
-    "SIGN_KEEP_LOCKED": 10,
-    "SIGN_KEEP_CLEAR": 10,
-    "HINGE_PAD_1MM": 5,
-}
-
-
-def estimate_standard_labour_mins(mats: list[dict]) -> int:
-    """Deterministic UK BS 8214 joinery time fallback when survey PDF omits est_time_minutes."""
-    total = 0
-    for m in mats:
-        code = str(m.get("part_code") or "").upper()
-        qty = max(1, safe_int(m.get("qty"), 1) or 1)
-        per_unit = STANDARD_LABOUR_MINS.get(code, 30)
-        total += per_unit * qty
-    return max(30, min(total, 600))
+# No platform-level labour-time defaults are permitted.
+def estimate_standard_labour_mins(_materials: list[dict]) -> None:
+    """Deprecated compatibility shim; only a customer's confirmed rate card may supply time."""
+    return None
 
 
 def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, list, list[str]]:
@@ -1764,17 +1829,12 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 if q_dist[idx] <= 0:
                     continue
                 if code in PARTS_CATALOG:
+                    # Catalogue is identification-only; customer rate cards price it later.
                     cat_item = PARTS_CATALOG[code]
-                    unit_price = Decimal(str(cat_item["unit_price_gbp"])).quantize(MONEY, rounding=ROUND_HALF_UP)
-                    line_total = (unit_price * Decimal(q_dist[idx])).quantize(MONEY, rounding=ROUND_HALF_UP)
                     per_door_mats[idx].append({
-                        "part_code": code,
-                        "part_needed": cat_item["description"],
-                        "unit": cat_item["unit"],
-                        "qty": q_dist[idx],
-                        "unit_cost_gbp": float(unit_price),
-                        "line_total_gbp": float(line_total),
-                        "is_unmapped": False,
+                        "part_code": code, "part_needed": cat_item["description"],
+                        "unit": cat_item["unit"], "qty": q_dist[idx],
+                        "unit_cost_gbp": None, "line_total_gbp": None, "is_unmapped": True,
                     })
                 else:
                     custom_desc = str(rm.get("custom_description") or "").strip()
@@ -1857,6 +1917,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "floor": floor,
                     "rating": rating,
                     "status": "pass",
+                    "findings": findings, "defect": findings, "required_works": req_works,
                     "page": page_num,
                 })
                 seen_door_page[page_key] = None
@@ -1937,7 +1998,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             est_m = mins_per_door[idx]
             has_explicit_time = est_m is not None and est_m > 0
             if not has_explicit_time:
-                est_m = None if not PRODUCTION_AI_ENABLED else estimate_standard_labour_mins(mats)
+                est_m = None
             labour_manual_review = any(
                 bool(PARTS_CATALOG.get(str(material.get("part_code") or "").upper(), {}).get("labour_review_required"))
                 for material in mats
@@ -2158,8 +2219,8 @@ def run_track1_client_output_audit(
         review_reasons.append("No approved contractor rate profile supplied; quote held.")
     if unmapped_count:
         review_reasons.append(f"{unmapped_count} failed door(s) need a written specification before catalogue mapping.")
-    if excluded_doors:
-        review_reasons.append(f"{len(excluded_doors)} safety / excluded door(s) remain quarantined.")
+    if hazard_holds:
+        review_reasons.append(f"{len(hazard_holds)} genuine hazard exclusion(s) remain quarantined for competent assessment.")
     if not integrity_pass:
         review_reasons.extend(excel_errors + pdf_errors)
     review_reasons = list(dict.fromkeys(review_reasons))[:10]
@@ -2259,7 +2320,7 @@ def run_predraft_xray_audit(
         details.append("SAFETY / SCOPE HOLDS: no safety hazard quarantines detected.")
     if missing_time_doors:
         details.append(
-            f"SILENT LABOUR FALLBACKS: {len(missing_time_doors)}/{len(failed_doors)} failed doors used standard UK minutes: "
+            f"CUSTOMER RATE CARD LABOUR: {len(missing_time_doors)}/{len(failed_doors)} failed doors have no confirmed customer labour minutes: "
             + ", ".join(_door_page_label(door) for door in missing_time_doors)
         )
     else:
@@ -2629,6 +2690,19 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = "; ".join(chunk_errors)
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
             failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
+            customer_rate_rows, confirmed_profile = await fetch_customer_rate_card(client, job.customer_id)
+            customer_pricing = apply_customer_rate_cards(failed_doors, customer_rate_rows, job.customer_id)
+            pricing_rates_source = "profile_confirmed" if confirmed_profile else "missing"
+            commercial = {**commercial,
+                "hourly_rate": confirmed_profile.get("hourly_rate") if confirmed_profile else None,
+                "material_markup": confirmed_profile.get("material_markup") if confirmed_profile else None,
+                "vat_rate": confirmed_profile.get("vat_rate") if confirmed_profile else None,
+                "setup_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None,
+                "site_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None}
+            if not customer_pricing["ready"]:
+                proc_warnings.append("One or more failed-door items are not covered by this customer's active, confirmed rate card; quote held.")
+            if not confirmed_profile:
+                proc_warnings.append("No unique active, confirmed contractor profile exists for this customer; quote held.")
             if (bool(job.is_trial)):
                 failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = apply_trial_cap(
                     failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings, trial_orig_pages
@@ -2714,7 +2788,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             needs_review, reasons = shared_review_decision(
                 reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(bool(job.is_trial)),
-                rates_source=job.rates_source, needs_review_hint=job.needs_review_hint,
+                rates_source=pricing_rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
 
@@ -2727,7 +2801,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "standard_version": effective_standard,
                 "survey_standard": survey_standard,
                 "pricing_basis": job.pricing_basis,
-                "hold_no_rate": (job.rates_source != "profile_confirmed" or not all(value is not None for value in (job.hourly_rate, job.material_markup, job.vat_rate))),
+                "hold_no_rate": (pricing_rates_source != "profile_confirmed" or not all(value is not None for value in (commercial.get("hourly_rate"), commercial.get("material_markup"), commercial.get("vat_rate")))),
                 "estimate_reference_standard": estimate_reference_standard,
                 "job_id": job.job_id,
                 "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
@@ -2924,7 +2998,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             try:
                 priced_quote = (
                     build_priced_quote(failed_doors, commercial)
-                    if job.rates_source == "profile_confirmed" else None
+                    if pricing_rates_source == "profile_confirmed" else None
                 )
             except (ValueError, InvalidOperation, TypeError):
                 priced_quote = None
