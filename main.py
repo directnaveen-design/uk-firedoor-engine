@@ -2091,7 +2091,7 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
     if hazard_holds:
         final_reasons.append(f"{len(hazard_holds)} safety/scope hold record(s) require competent assessment.")
     if missing_time:
-        final_reasons.append(f"{len(missing_time)} failed door(s) use inferred labour minutes — manual confirmation required.")
+        final_reasons.append(f"{len(missing_time)} failed door(s) lack confirmed customer rate-card labour minutes — quote held.")
     if unmapped:
         final_reasons.append(f"{len(unmapped)} failed door(s) contain UNMAPPED material rows — quote blocked.")
     if is_trial:
@@ -2117,8 +2117,8 @@ def sanitize_telegram_xray_details(details):
             safe.append("Quote-blocking material detected — inspect secured job artefacts.")
         elif "SAFETY / SCOPE HOLD:" in upper and "NO EXCLUDED" not in upper:
             safe.append("Safety / scope hold detected — inspect secured job artefacts.")
-        elif "SILENT LABOUR FALLBACKS:" in upper and "NONE" not in upper:
-            safe.append("Inferred labour time requires manual confirmation — inspect secured job artefacts.")
+        elif "CUSTOMER RATE CARD LABOUR:" in upper and "ALL FAILED DOORS" not in upper:
+            safe.append("Customer rate-card labour minutes are missing — inspect secured job artefacts.")
         elif "DOOR COUNT PARITY:" in upper and "DECLARED" in upper:
             safe.append("Declared/extracted door-count parity requires review — inspect secured job artefacts.")
         elif "GROUP / OVERLAP / OWNERSHIP:" in upper and "NO SPECIFIC WARNINGS" not in upper:
@@ -2324,7 +2324,7 @@ def run_predraft_xray_audit(
             + ", ".join(_door_page_label(door) for door in missing_time_doors)
         )
     else:
-        details.append("SILENT LABOUR FALLBACKS: none.")
+        details.append("CUSTOMER RATE CARD LABOUR: all failed doors have confirmed customer minutes.")
 
     grouped_warnings = [
         warning for warning in processing_warnings
