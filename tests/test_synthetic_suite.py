@@ -691,10 +691,10 @@ def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
         "materials": [
             {"part_code": "CLOSER_OH_EN3", "part_needed": "Customer-confirmed overhead closer",
              "unit": "Each", "qty": 1,
-             "unit_cost_gbp": str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"]), "is_unmapped": False},
+             "unit_cost_gbp": "68.00", "is_unmapped": False},
             {"part_code": "DROP_SEAL_915", "part_needed": "Customer-confirmed drop seal",
              "unit": "Each", "qty": 2,
-             "unit_cost_gbp": str(catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit_price_gbp"]), "is_unmapped": False},
+             "unit_cost_gbp": "48.00", "is_unmapped": False},
         ],
     }]
     quote = calculate_quote({
