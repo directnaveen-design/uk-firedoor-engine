@@ -2934,7 +2934,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     with open(xlsx_local, "rb") as sf: b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
                     b_info["output_sha256"] = b_info["output_xlsx_sha256"]
                     await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local, client_schedule_sha256=b_info["output_xlsx_sha256"])
-                    xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    try:
+                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    except Exception as audit_exc:
+                        xray_result = {"integrity_pass": False, "needs_review": True, "review_reasons": [f"Priced X-Ray raised {type(audit_exc).__name__}."], "risk": "🔴 OUTPUT INTEGRITY HOLD", "details": ["Priced X-Ray raised an exception; priced files must not be uploaded."]}
                     if not xray_result.get("integrity_pass") or xray_result.get("needs_review") or xray_result.get("review_reasons"):
                         b_info["_priced_pack"] = False
                         b_info.pop("quote_totals", None)
