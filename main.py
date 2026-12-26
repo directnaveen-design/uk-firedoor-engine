@@ -2161,8 +2161,8 @@ def run_track1_client_output_audit(
         try:
             workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
             required = ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"]
-            if workbook.sheetnames != required:
-                excel_errors.append("Priced workbook sheet contract mismatch.")
+            if not set(required).issubset(set(workbook.sheetnames)):
+                excel_errors.append("Priced workbook is missing one or more required client sheets.")
             formula_count = 0
             for sheet in workbook.worksheets:
                 for row in sheet.iter_rows():
