@@ -86,6 +86,7 @@ def test_catalog_never_supplies_global_material_price_or_labour_minutes():
 def test_disclaimer_footer_line_1_is_above_line_2(tmp_path):
     class Capture:
         _pagesize = (842, 595)
+        _pageNumber = 1
         def __init__(self): self.lines = []
         def saveState(self): pass
         def restoreState(self): pass
