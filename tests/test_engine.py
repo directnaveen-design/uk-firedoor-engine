@@ -242,7 +242,7 @@ def test_upper_bounds_overlap_and_empty_materials():
     ]
     failed, _, _, _, _, warnings = main.process_extracted_doors(raw)
     d50 = next(d for d in failed if d["door_id"] == "D-50")
-    assert d50["has_est_time"] is False and 30 <= d50["labour_mins"] <= 600
+    assert d50["has_est_time"] is False and d50["labour_mins"] is None
     assert d50["is_unmapped"] is True
     assert len([d for d in failed if d["door_id"] == "D-60"]) == 1
     d70 = next(d for d in failed if d["door_id"] == "D-70")
