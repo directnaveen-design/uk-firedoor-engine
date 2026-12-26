@@ -241,7 +241,7 @@ def test_pipeline_unmapped_customer_uploads_only_static_unpriced_hold_pack(monke
     assert any("Replace closer" in str(cell.value) for row in wb.active.iter_rows() for cell in row)
     wb.close()
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages).split())
-    assert "QUOTE BLOCKED" in pdf_text and "Replace closer" in pdf_text
+    assert "UNMAPPED — spec required" in pdf_text and "Replace closer" in pdf_text
     assert "Net: £" not in pdf_text and "Gross: £" not in pdf_text
     assert _callback.payload["release_state"] == "QUOTE_BLOCKED"
     assert _callback.payload["needs_review"] is True
@@ -251,6 +251,7 @@ def test_pipeline_unmapped_customer_uploads_only_static_unpriced_hold_pack(monke
 def test_pipeline_discards_priced_bytes_and_uploads_static_hold_after_xray_failure(monkeypatch):
     _install_pipeline_fakes(monkeypatch, customer_ready=True, audit_mode="fail_priced_once")
     asyncio.run(main._execute_pipeline_core(_job(), {}))
+    assert "fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx" in _FakeClient.uploads, (_status_updates, _Tracker.last_failure)
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
