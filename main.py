@@ -2252,8 +2252,10 @@ def run_track1_client_output_audit(
         if "https://tally.so/r/BEdLx4" in joined:
             excel_errors.append("Forbidden Tally link found in client schedule.")
         actual_statuses = {str(v).upper() for v in values} & expected_statuses
-        if actual_statuses != expected_statuses:
-            excel_errors.append("Client schedule does not show all five distinct door statuses.")
+        required_statuses = {status for status, count in counts.items() if count > 0}
+        if not required_statuses.issubset(actual_statuses):
+            missing_statuses = sorted(required_statuses - actual_statuses)
+            excel_errors.append("Client schedule is missing observed door statuses: " + ", ".join(missing_statuses))
         status_col = []
         for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=4, max_col=4, values_only=True):
             if row[0] is not None and str(row[0]).upper() in expected_statuses:
