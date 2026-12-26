@@ -59,6 +59,8 @@ class _FakeClient:
 
 
 class _Tracker:
+    last_failure = None
+
     def __init__(self, *_args):
         pass
 
@@ -69,6 +71,7 @@ class _Tracker:
         return True
 
     async def publish_xray(self, *_args, **_kwargs):
+        self.__class__.last_failure = _args
         return True
 
 
@@ -95,6 +98,8 @@ def _records(unmapped=False):
 
 def _install_pipeline_fakes(monkeypatch, *, customer_ready, audit_mode="normal"):
     _FakeClient.uploads = {}
+    _status_updates.clear()
+    _Tracker.last_failure = None
     monkeypatch.setattr(main.httpx, "AsyncClient", _FakeClient)
     monkeypatch.setattr(main, "TelegramJobTracker", _Tracker)
     monkeypatch.setattr(main, "claim_job_processing", _claim)
@@ -134,8 +139,10 @@ async def _stop(*_args):
     return None
 
 
-async def _update_status(*_args, **_kwargs):
-    return None
+_status_updates = []
+
+async def _update_status(_client, _job_id, payload):
+    _status_updates.append(dict(payload))
 
 
 async def _commercial(*_args):
@@ -201,6 +208,7 @@ def _job():
 def test_pipeline_ready_customer_uploads_priced_formula_pack_and_matching_callback(monkeypatch):
     _install_pipeline_fakes(monkeypatch, customer_ready=True)
     asyncio.run(main._execute_pipeline_core(_job(), {}))
+    assert "fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx" in _FakeClient.uploads, (_status_updates, _Tracker.last_failure)
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
