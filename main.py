@@ -2961,7 +2961,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                             b_info["output_xlsx_sha256"] = b_info["output_sha256"]
                         await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
                         xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
-                        if not xray_result.get("integrity_pass"): raise RuntimeError("Fallback unpriced HOLD pack failed X-Ray.")
+                        if not xray_result.get("integrity_pass"):
+                            raise RuntimeError("Fallback unpriced HOLD pack failed X-Ray: " + "; ".join(xray_result.get("details", [])[:8]))
                         xray_result["needs_review"], xray_result["quote_blocked"], xray_result["review_reasons"] = True, True, reasons
                     else:
                         needs_review, quote_blocked, release_state, reasons = False, False, "READY", []
