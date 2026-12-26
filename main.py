@@ -2875,7 +2875,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             quote_blocked_pre = bool(pricing_rates_source != "profile_confirmed" or not customer_pricing.get("ready") or not failed_doors or priced_quote is None or unmapped_door_ids or missing_parts_total_ids)
             pre_audit_hold_reasons = list(reasons)
             if quote_blocked_pre: pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
-            if excluded_doors: pre_audit_hold_reasons.append("Excluded survey records require manual review.")
             if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"): pre_audit_hold_reasons.append("Explicit review or commercial hold.")
             eligible_for_priced_pack = not job.is_trial and not quote_blocked_pre and priced_quote is not None and len(pre_audit_hold_reasons) == 0
 
@@ -2979,7 +2978,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
                     quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids)
                     needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial)
-                    release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review or excluded_doors else "READY")
+                    release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review else "READY")
                 with open(pdf_local, "rb") as pf: b_info["output_pdf_sha256"] = hashlib.sha256(pf.read()).hexdigest()
                 with open(xlsx_local, "rb") as xf: b_info["output_xlsx_sha256"] = hashlib.sha256(xf.read()).hexdigest()
                 if not xray_result.get("integrity_pass"): raise RuntimeError("Pre-Draft X-Ray failed; upload and callback blocked.")
@@ -3054,7 +3053,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 b_info.get("hold_no_rate") or xray_result.get("quote_blocked")
                 or unmapped_door_ids or missing_parts_total_ids
             )
-            delivery_hold = bool(quote_blocked or excluded_doors or needs_review)
+            delivery_hold = bool(quote_blocked or needs_review)
             release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
             completion_contract = {
                 "release_state": release_state,
