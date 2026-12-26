@@ -2157,6 +2157,63 @@ def run_track1_client_output_audit(
     excel_errors: list[str] = []
     pdf_errors: list[str] = []
     expected_statuses = {"PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"}
+    if building_info.get("_priced_pack") is True:
+        try:
+            workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
+            required = ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"]
+            if workbook.sheetnames != required:
+                excel_errors.append("Priced workbook sheet contract mismatch.")
+            formula_count = 0
+            for sheet in workbook.worksheets:
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        if cell.data_type == "f":
+                            formula_count += 1
+                        if cell.data_type == "e" or (isinstance(cell.value, str) and any(t in cell.value.upper() for t in ("#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#N/A"))):
+                            excel_errors.append(f"Excel formula error at {sheet.title}!{cell.coordinate}.")
+            if formula_count == 0:
+                excel_errors.append("Priced workbook contains no live formulas.")
+            quote_sheet = workbook["1Click_Quote_Calculator"] if "1Click_Quote_Calculator" in workbook.sheetnames else None
+            if quote_sheet:
+                for cell_ref in ("C14", "C15", "C16"):
+                    if quote_sheet[cell_ref].data_type != "f":
+                        excel_errors.append(f"Missing live quote formula at {cell_ref}.")
+            workbook.close()
+        except Exception as exc:
+            excel_errors.append(f"Priced workbook inspection failed: {type(exc).__name__}")
+        try:
+            reader = PdfReader(pdf_path)
+            pdf_text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
+            expected_hash = str(building_info.get("output_xlsx_sha256") or "")
+            if not expected_hash or f"Output SHA-256 (client schedule): {expected_hash}" not in pdf_text:
+                pdf_errors.append("PDF schedule SHA-256 does not match the generated workbook.")
+            for status in expected_statuses:
+                if status not in pdf_text:
+                    pdf_errors.append(f"Priced PDF missing {status} status.")
+            totals = building_info.get("quote_totals") or {}
+            amounts = {key: Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
+                       for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")}
+            if amounts["net_total_gbp"] + amounts["vat_total_gbp"] != amounts["gross_total_gbp"]:
+                pdf_errors.append("Net + VAT does not equal Gross to the penny.")
+            for key, label in (("net_total_gbp", "Net"), ("vat_total_gbp", "VAT"), ("gross_total_gbp", "Gross")):
+                if f"{label}: £{amounts[key]:,.2f}" not in pdf_text:
+                    pdf_errors.append(f"PDF {label} total does not match the Decimal quote.")
+        except Exception as exc:
+            pdf_errors.append(f"Priced PDF inspection failed: {type(exc).__name__}")
+        integrity_pass = not excel_errors and not pdf_errors
+        details.extend([
+            f"TRACK 1 PRICED FILE INTEGRITY: {'PASS' if integrity_pass else 'FAIL'} (XLSX {'PASS' if not excel_errors else 'FAIL'}; PDF {'PASS' if not pdf_errors else 'FAIL'}).",
+            "LIVE FORMULAS / SCHEDULE HASH / PENNY TOTALS: " + ("PASS" if integrity_pass else "FAIL"),
+        ])
+        details.extend(f"OUTPUT CHECK FAILURE: {item}" for item in (excel_errors + pdf_errors)[:10])
+        return {
+            "risk": "🟢 CLEAN" if integrity_pass else "🔴 OUTPUT INTEGRITY HOLD",
+            "integrity_pass": integrity_pass, "excel_integrity": not excel_errors,
+            "pdf_integrity": not pdf_errors, "quote_blocked": False,
+            "needs_review": not integrity_pass, "review_reasons": list(dict.fromkeys(excel_errors + pdf_errors))[:10],
+            "unmapped_count": 0, "wpu": int(total_pages or 0) + int(scanned_pages or 0),
+            "planned_slots": 1, "hybrid_multiplier": 1.0 if total_pages else 0.0, "details": details,
+        }
     counts = {
         "PASS": int(building_info.get("passed_count") or 0),
         "FAIL": len(failed_doors),
@@ -3052,12 +3109,16 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
-            if priced_quote is not None:
+            if release_state == "READY" and priced_quote is not None:
                 callback_payload.update({
                     "net_total_gbp": priced_quote["net_total_gbp"],
                     "vat_total_gbp": priced_quote["vat_total_gbp"],
                     "gross_total_gbp": priced_quote["gross_total_gbp"],
                 })
+            else:
+                callback_payload.pop("net_total_gbp", None)
+                callback_payload.pop("vat_total_gbp", None)
+                callback_payload.pop("gross_total_gbp", None)
             # Initialize every callback result before branching. HOLD paths must never
             # leave locals unbound, and still send the review payload to Apps Script.
             cb_ok = False
