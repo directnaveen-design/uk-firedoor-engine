@@ -2157,6 +2157,74 @@ def run_track1_client_output_audit(
     excel_errors: list[str] = []
     pdf_errors: list[str] = []
     expected_statuses = {"PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"}
+    if building_info.get("_priced_pack") is True:
+        try:
+            workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
+            required = ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"]
+            if not set(required).issubset(set(workbook.sheetnames)):
+                excel_errors.append("Priced workbook is missing one or more required client sheets.")
+            formula_count = 0
+            for sheet in workbook.worksheets:
+                for row in sheet.iter_rows():
+                    for cell in row:
+                        if cell.data_type == "f":
+                            formula_count += 1
+                        if cell.data_type == "e" or (isinstance(cell.value, str) and any(t in cell.value.upper() for t in ("#REF!", "#VALUE!", "#NAME?", "#DIV/0!", "#N/A"))):
+                            excel_errors.append(f"Excel formula error at {sheet.title}!{cell.coordinate}.")
+            if formula_count == 0:
+                excel_errors.append("Priced workbook contains no live formulas.")
+            quote_sheet = workbook["1Click_Quote_Calculator"] if "1Click_Quote_Calculator" in workbook.sheetnames else None
+            if quote_sheet:
+                for cell_ref in ("C14", "C15", "C16"):
+                    if quote_sheet[cell_ref].data_type != "f":
+                        excel_errors.append(f"Missing live quote formula at {cell_ref}.")
+            workbook.close()
+        except Exception as exc:
+            excel_errors.append(f"Priced workbook inspection failed: {type(exc).__name__}")
+        try:
+            reader = PdfReader(pdf_path)
+            pdf_text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
+            expected_hash = str(building_info.get("output_xlsx_sha256") or "")
+            if not expected_hash or f"Output SHA-256 (client schedule): {expected_hash}" not in pdf_text:
+                pdf_errors.append("PDF schedule SHA-256 does not match the generated workbook.")
+            status_counts = {
+                "PASS": int(building_info.get("passed_count") or 0),
+                "FAIL": len(failed_doors),
+                "NO ACCESS": int(building_info.get("no_access_count") or 0),
+                "NOT INSPECTED": int(building_info.get("not_inspected_count") or 0),
+                "EXCLUDED": len(excluded_doors),
+            }
+            for status, expected_count in status_counts.items():
+                if not re.search(rf"{re.escape(status)}:\s*{expected_count}(?:\s|\|)", pdf_text):
+                    pdf_errors.append(f"Priced PDF status count mismatch for {status}.")
+            for record in building_info.get("all_status_records") or []:
+                door_id = str(record.get("door_id") or "").strip()
+                if door_id and door_id not in pdf_text:
+                    pdf_errors.append(f"Priced PDF is missing surveyed door {door_id}.")
+            totals = building_info.get("quote_totals") or {}
+            amounts = {key: Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
+                       for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")}
+            if amounts["net_total_gbp"] + amounts["vat_total_gbp"] != amounts["gross_total_gbp"]:
+                pdf_errors.append("Net + VAT does not equal Gross to the penny.")
+            for key, label in (("net_total_gbp", "Net"), ("vat_total_gbp", "VAT"), ("gross_total_gbp", "Gross")):
+                if f"{label}: £{amounts[key]:,.2f}" not in pdf_text:
+                    pdf_errors.append(f"PDF {label} total does not match the Decimal quote.")
+        except Exception as exc:
+            pdf_errors.append(f"Priced PDF inspection failed: {type(exc).__name__}")
+        integrity_pass = not excel_errors and not pdf_errors
+        details.extend([
+            f"TRACK 1 PRICED FILE INTEGRITY: {'PASS' if integrity_pass else 'FAIL'} (XLSX {'PASS' if not excel_errors else 'FAIL'}; PDF {'PASS' if not pdf_errors else 'FAIL'}).",
+            "LIVE FORMULAS / SCHEDULE HASH / PENNY TOTALS: " + ("PASS" if integrity_pass else "FAIL"),
+        ])
+        details.extend(f"OUTPUT CHECK FAILURE: {item}" for item in (excel_errors + pdf_errors)[:10])
+        return {
+            "risk": "🟢 CLEAN" if integrity_pass else "🔴 OUTPUT INTEGRITY HOLD",
+            "integrity_pass": integrity_pass, "excel_integrity": not excel_errors,
+            "pdf_integrity": not pdf_errors, "quote_blocked": False,
+            "needs_review": not integrity_pass, "review_reasons": list(dict.fromkeys(excel_errors + pdf_errors))[:10],
+            "unmapped_count": 0, "wpu": int(total_pages or 0) + int(scanned_pages or 0),
+            "planned_slots": 1, "hybrid_multiplier": 1.0 if total_pages else 0.0, "details": details,
+        }
     counts = {
         "PASS": int(building_info.get("passed_count") or 0),
         "FAIL": len(failed_doors),
@@ -2184,8 +2252,10 @@ def run_track1_client_output_audit(
         if "https://tally.so/r/BEdLx4" in joined:
             excel_errors.append("Forbidden Tally link found in client schedule.")
         actual_statuses = {str(v).upper() for v in values} & expected_statuses
-        if actual_statuses != expected_statuses:
-            excel_errors.append("Client schedule does not show all five distinct door statuses.")
+        required_statuses = {status for status, count in counts.items() if count > 0}
+        if not required_statuses.issubset(actual_statuses):
+            missing_statuses = sorted(required_statuses - actual_statuses)
+            excel_errors.append("Client schedule is missing observed door statuses: " + ", ".join(missing_statuses))
         status_col = []
         for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=4, max_col=4, values_only=True):
             if row[0] is not None and str(row[0]).upper() in expected_statuses:
@@ -2798,6 +2868,15 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 rates_source=pricing_rates_source, needs_review_hint=job.needs_review_hint,
                 email_rate_mismatch=commercial.get("email_rate_mismatch", False),
             )
+            try:
+                priced_quote = build_priced_quote(failed_doors, commercial) if pricing_rates_source == "profile_confirmed" and customer_pricing.get("ready") else None
+            except (ValueError, InvalidOperation, TypeError):
+                priced_quote = None
+            quote_blocked_pre = bool(pricing_rates_source != "profile_confirmed" or not customer_pricing.get("ready") or not failed_doors or priced_quote is None or unmapped_door_ids or missing_parts_total_ids)
+            pre_audit_hold_reasons = list(reasons)
+            if quote_blocked_pre: pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
+            if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"): pre_audit_hold_reasons.append("Explicit review or commercial hold.")
+            eligible_for_priced_pack = not job.is_trial and not quote_blocked_pre and priced_quote is not None and len(pre_audit_hold_reasons) == 0
 
             b_info = {
                 "contractor_company": contractor_company,
@@ -2837,6 +2916,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
             }
+            if eligible_for_priced_pack:
+                b_info["quote_totals"] = priced_quote
 
             raw_chunk_outputs.clear()
             chunk_results.clear()
@@ -2851,54 +2932,57 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             gc.collect()
 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
-            current_location = "Generating separate client-safe tender files."
-            await tracker.update(client, "🧰 Generating separate client tender schedule and white-label PDF.", parse_mode=None)
-            xlsx_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_SCHEDULE"
-            pdf_suffix = "SAMPLE_PREVIEW" if (bool(job.is_trial)) else "CLIENT_TENDER_PACK"
+            current_location = "Generate and X-Ray both client outputs before upload."
+            xlsx_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_SCHEDULE"
+            pdf_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_PACK"
             xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
             pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
-
-            stage = "BUILD_EXCEL_AND_PDF"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
                 xlsx_local = os.path.join(tmpdir, f"{job.job_id}_{xlsx_suffix}_v1.xlsx")
                 pdf_local = os.path.join(tmpdir, f"{job.job_id}_{pdf_suffix}_v1.pdf")
-                current_location = "Building static client tender schedule."
-                await tracker.update(client, "📊 Building client-safe static tender schedule.", parse_mode=None)
-                await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
-                with open(xlsx_local, "rb") as schedule_file:
-                    b_info["output_sha256"] = hashlib.sha256(schedule_file.read()).hexdigest()
-
-                stage = "BUILD_PDF"
-                current_location = "Building white-label Stage 1 client tender PDF."
-                await tracker.update(client, "📑 Building white-label client tender PDF.", parse_mode=None)
-                await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
-                with open(pdf_local, "rb") as tender_pdf:
-                    b_info["output_pdf_sha256"] = hashlib.sha256(tender_pdf.read()).hexdigest()
-                with open(xlsx_local, "rb") as tender_xlsx:
-                    b_info["output_xlsx_sha256"] = hashlib.sha256(tender_xlsx.read()).hexdigest()
-
-                stage = "PREDRAFT_XRAY_AUDIT"
-                current_location = "Checking client schedule and PDF output integrity."
-                await tracker.update(client, "🩻 Verifying static client files, statuses, disclaimer, metadata and QR.", parse_mode=None)
-                xray_result = await asyncio.to_thread(
-                    run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors,
-                    commercial, provider_trail, audit_total_pages, scanned_pdf_pages,
-                )
-                needs_review = xray_result["needs_review"]
-                reasons = list(xray_result["review_reasons"])
-                if needs_review or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"):
-                    _schedule_ops_alert(
-                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="PREDRAFT_XRAY_AUDIT", severity="WARN",
-                        summary="; ".join(reasons[:12]) or "Review, rate mismatch or commercial overrun hold is active.",
-                    )
-                if not xray_result["integrity_pass"]:
-                    await tracker.publish_xray(
-                        client,
-                        f"{xray_result['risk']} — {job.job_id}",
-                        xray_result["details"],
-                        reply_markup={"inline_keyboard": [[{"text": "Sentry Issue", "url": SENTRY_ISSUE_URL}]]} if SENTRY_ISSUE_URL else None,
-                    )
-                    raise RuntimeError("Pre-Draft X-Ray failed Excel/PDF integrity; Gmail draft callback blocked.")
+                if eligible_for_priced_pack:
+                    b_info["_priced_pack"] = True
+                    await asyncio.to_thread(generate_excel_pack, b_info, failed_doors, xlsx_local)
+                    with open(xlsx_local, "rb") as sf: b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                    b_info["output_sha256"] = b_info["output_xlsx_sha256"]
+                    await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local, client_schedule_sha256=b_info["output_xlsx_sha256"])
+                    try:
+                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    except Exception as audit_exc:
+                        xray_result = {"integrity_pass": False, "needs_review": True, "review_reasons": [f"Priced X-Ray raised {type(audit_exc).__name__}."], "risk": "🔴 OUTPUT INTEGRITY HOLD", "details": ["Priced X-Ray raised an exception; priced files must not be uploaded."]}
+                    if not xray_result.get("integrity_pass") or xray_result.get("needs_review") or xray_result.get("review_reasons"):
+                        b_info["_priced_pack"] = False
+                        b_info.pop("quote_totals", None)
+                        b_info["needs_review"] = True
+                        needs_review, quote_blocked, release_state = True, True, "QUOTE_BLOCKED"
+                        reasons = list(dict.fromkeys(pre_audit_hold_reasons + xray_result.get("review_reasons", []) + ["Priced pack failed X-Ray; priced files discarded."]))
+                        await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                        with open(xlsx_local, "rb") as sf:
+                            b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                            b_info["output_xlsx_sha256"] = b_info["output_sha256"]
+                        await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                        if not xray_result.get("integrity_pass"):
+                            raise RuntimeError("Fallback unpriced HOLD pack failed X-Ray: " + "; ".join(xray_result.get("details", [])[:8]))
+                        xray_result["needs_review"], xray_result["quote_blocked"], xray_result["review_reasons"] = True, True, reasons
+                    else:
+                        needs_review, quote_blocked, release_state, reasons = False, False, "READY", []
+                else:
+                    b_info["_priced_pack"] = False
+                    b_info.pop("quote_totals", None)
+                    await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                    with open(xlsx_local, "rb") as sf:
+                        b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                        b_info["output_xlsx_sha256"] = b_info["output_sha256"]
+                    await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                    xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                    quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids)
+                    needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial)
+                    release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review else "READY")
+                with open(pdf_local, "rb") as pf: b_info["output_pdf_sha256"] = hashlib.sha256(pf.read()).hexdigest()
+                with open(xlsx_local, "rb") as xf: b_info["output_xlsx_sha256"] = hashlib.sha256(xf.read()).hexdigest()
+                if not xray_result.get("integrity_pass"): raise RuntimeError("Pre-Draft X-Ray failed; upload and callback blocked.")
+                if release_state != "READY": b_info.pop("quote_totals", None)
 
                 stage = "UPLOAD_STORAGE"
                 current_location = "Uploading X-Ray-passed XLSX and PDF to Supabase deliverables storage."
@@ -2969,7 +3053,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 b_info.get("hold_no_rate") or xray_result.get("quote_blocked")
                 or unmapped_door_ids or missing_parts_total_ids
             )
-            delivery_hold = bool(quote_blocked or excluded_doors or needs_review)
+            delivery_hold = bool(quote_blocked or needs_review)
             release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
             completion_contract = {
                 "release_state": release_state,
@@ -2985,6 +3069,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "pdf_path": pdf_remote,
                 "output_pdf_sha256": b_info.get("output_pdf_sha256"),
                 "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
+                "net_total_gbp": priced_quote.get("net_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "vat_total_gbp": priced_quote.get("vat_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "gross_total_gbp": priced_quote.get("gross_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
             }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
@@ -3002,13 +3089,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             # A missing customer or Supabase lookup failure never blocks the job.
             customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
             customer_credit_status = credit_status_for_balance(customer_credit_balance)
-            try:
-                priced_quote = (
-                    build_priced_quote(failed_doors, commercial)
-                    if pricing_rates_source == "profile_confirmed" else None
-                )
-            except (ValueError, InvalidOperation, TypeError):
-                priced_quote = None
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
@@ -3045,12 +3125,16 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
-            if priced_quote is not None:
+            if release_state == "READY" and not job.is_trial and priced_quote is not None:
                 callback_payload.update({
                     "net_total_gbp": priced_quote["net_total_gbp"],
                     "vat_total_gbp": priced_quote["vat_total_gbp"],
                     "gross_total_gbp": priced_quote["gross_total_gbp"],
                 })
+            else:
+                callback_payload.pop("net_total_gbp", None)
+                callback_payload.pop("vat_total_gbp", None)
+                callback_payload.pop("gross_total_gbp", None)
             # Initialize every callback result before branching. HOLD paths must never
             # leave locals unbound, and still send the review payload to Apps Script.
             cb_ok = False
