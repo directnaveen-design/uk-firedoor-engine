@@ -96,11 +96,9 @@ def test_python_files_compile():
 def test_catalog_prices_and_bs8214_skus():
     assert "INTUM_STRIP_15X4_SMOKE_2100" in catalog.PARTS_CATALOG
     assert "HINGE_GRADE13_EACH" in catalog.PARTS_CATALOG
-    for code, item in catalog.PARTS_CATALOG.items():
-        if code == "NO_PARTS_REQ":
-            assert float(item["unit_price_gbp"]) == 0.0
-        else:
-            assert float(item["unit_price_gbp"]) > 0, f"Invalid price for {code}"
+    for item in catalog.PARTS_CATALOG.values():
+        assert item["unit_price_gbp"] is None
+        assert item["labour_minutes"] is None
 
 
 def test_safety_hold_reverse_traps_and_precedence():
@@ -123,7 +121,7 @@ def test_safety_hold_reverse_traps_and_precedence():
     assert len(no_access) == 0
     assert {e["door_id"] for e in excluded} == {"D-01", "D-02"}
     d3 = next(d for d in failed if d["door_id"] == "D-03")
-    assert d3["total_parts_gbp"] == 68.0
+    assert d3["total_parts_gbp"] is None and d3["is_unmapped"] is True
     d4 = next(d for d in failed if d["door_id"] == "D-04")
     assert len(d4["materials"]) == 1 and d4["materials"][0]["part_code"] == "DOORSET_FD60S_SGL"
     cch6 = next(d for d in failed if d["door_id"] == "CCH-02-06")
