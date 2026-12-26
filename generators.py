@@ -1298,7 +1298,7 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
             status,
             safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
             safe_plain_text(action + (" (customer rate/labour time required)" if status == "FAIL" and rec.get("is_unmapped") else "")),
-            "UNMAPPED — customer rate/labour time required" if status == "FAIL" and rec.get("is_unmapped") else "",
+            "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else "",
             safe_plain_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
             str(rec.get("source_page") or rec.get("page") or ""),
         ])
