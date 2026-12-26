@@ -1231,7 +1231,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         note = {"NO ACCESS": "Re-attendance / access required",
                 "NOT INSPECTED": "Inspection not undertaken; no defect inferred",
                 "EXCLUDED": "Quarantined / excluded from active remedial scope"}.get(status, "")
-        line_item = "UNMAPPED — customer rate/labour time required" if status == "FAIL" and rec.get("is_unmapped") else ""
+        line_item = "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else ""
         ws.append([
             safe_excel_text(rec.get("door_id"), "Unknown"),
             safe_excel_text(rec.get("floor") or rec.get("location"), "Not supplied"),
