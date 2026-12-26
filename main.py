@@ -2214,6 +2214,7 @@ def run_track1_client_output_audit(
     hold_no_rate = bool(building_info.get("hold_no_rate"))
     unmapped_count = sum(1 for door in failed_doors if door.get("is_unmapped"))
     quote_blocked = hold_no_rate or unmapped_count > 0
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold") is True]
     review_reasons = []
     if hold_no_rate:
         review_reasons.append("No approved contractor rate profile supplied; quote held.")
