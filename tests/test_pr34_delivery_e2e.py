@@ -216,7 +216,7 @@ def test_pipeline_ready_customer_uploads_priced_formula_pack_and_matching_callba
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
-    assert wb.sheetnames == ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"]
+    assert wb.sheetnames == ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"], _audit_results
     assert any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     assert not any(cell.data_type == "e" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     wb.close()
