@@ -880,7 +880,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
         leftMargin=20,
         rightMargin=20,
         topMargin=20,
-        bottomMargin=28,
+        bottomMargin=62,
     )
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle("TitleStyle", parent=styles["Heading1"], fontSize=14, textColor=colors.HexColor("#1B365D"), spaceAfter=3)
