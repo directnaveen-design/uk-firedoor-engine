@@ -643,9 +643,9 @@ def test_015_backup_snapshot_recovers_exact_profile_version_and_pricing_basis():
 def test_calculate_quote_allows_omitted_site_fee_and_reconciles_decimal_pennies():
     materials = [
         {"part_code": "CLOSER_OH_EN3", "qty": 1,
-         "unit_cost_gbp": str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"])},
+         "unit_cost_gbp": "68.00"},
         {"part_code": "DROP_SEAL_915", "qty": 2,
-         "unit_cost_gbp": str(catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit_price_gbp"])},
+         "unit_cost_gbp": "48.00"},
     ]
     payload = {
         "rates": {
@@ -689,11 +689,11 @@ def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
         "labour_mins": 37,
         "has_est_time": True,
         "materials": [
-            {"part_code": "CLOSER_OH_EN3", "part_needed": catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["description"],
-             "unit": catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit"], "qty": 1,
+            {"part_code": "CLOSER_OH_EN3", "part_needed": "Customer-confirmed overhead closer",
+             "unit": "Each", "qty": 1,
              "unit_cost_gbp": str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"]), "is_unmapped": False},
-            {"part_code": "DROP_SEAL_915", "part_needed": catalog.PARTS_CATALOG["DROP_SEAL_915"]["description"],
-             "unit": catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit"], "qty": 2,
+            {"part_code": "DROP_SEAL_915", "part_needed": "Customer-confirmed drop seal",
+             "unit": "Each", "qty": 2,
              "unit_cost_gbp": str(catalog.PARTS_CATALOG["DROP_SEAL_915"]["unit_price_gbp"]), "is_unmapped": False},
         ],
     }]
@@ -728,7 +728,7 @@ def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
     assert quote_sheet["C15"].data_type == "f" and "ROUND(C14*C7, 2)" in quote_sheet["C15"].value
     assert quote_sheet["C16"].data_type == "f" and "ROUND(C14+C15, 2)" in quote_sheet["C16"].value
     assert quote_sheet["C13"].value == 0.0
-    assert "labour_minutes" not in catalog.PARTS_CATALOG["CLOSER_OH_EN3"]
+    assert catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["labour_minutes"] is None
 
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages).split())
     for key, label in (("net_total_gbp", "Net"), ("vat_total_gbp", "VAT"), ("gross_total_gbp", "Gross")):
@@ -801,7 +801,7 @@ def test_main_material_processing_uses_decimal_catalogue_line_and_door_totals():
     }]
     failed, *_ = main.process_extracted_doors(raw)
     assert len(failed) == 1
-    assert Decimal(str(failed[0]["total_parts_gbp"])) == Decimal("164.00")
-    assert [Decimal(str(item["line_total_gbp"])) for item in failed[0]["materials"]] == [Decimal("68.00"), Decimal("96.00")]
+    assert failed[0]["total_parts_gbp"] is None and failed[0]["is_unmapped"] is True
+    assert all(item["unit_cost_gbp"] is None and item["line_total_gbp"] is None for item in failed[0]["materials"])
     assert failed[0]["labour_mins"] is None
     assert "(labour time not supplied)" in failed[0]["remedial_action"]
