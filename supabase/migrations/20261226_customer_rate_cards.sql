@@ -7,7 +7,7 @@ create table if not exists public.customer_rate_cards (
     description text not null check (btrim(description) <> ''),
     unit text not null check (btrim(unit) <> ''),
     unit_material_rate_gbp numeric(12,2) not null check (unit_material_rate_gbp >= 0),
-    labour_minutes integer null check (labour_minutes is null or labour_minutes >= 0),
+    labour_minutes integer not null check (labour_minutes >= 0),
     active boolean not null default false,
     confirmed_at timestamptz null,
     created_at timestamptz not null default now(),
@@ -19,5 +19,6 @@ create index if not exists customer_rate_cards_confirmed_lookup_idx
     where active is true and confirmed_at is not null;
 alter table public.customer_rate_cards enable row level security;
 revoke all on table public.customer_rate_cards from anon, authenticated;
+grant select on table public.customer_rate_cards to service_role;
 comment on table public.customer_rate_cards is
     'Customer-isolated confirmed material and labour rates; no platform default pricing.';
