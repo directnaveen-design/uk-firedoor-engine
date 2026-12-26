@@ -642,7 +642,13 @@ def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], c
                 qty = int(q)
             except (InvalidOperation, TypeError, ValueError):
                 qty = 0
-            keys = [_rate_match_key(material.get(k)) for k in ("part_code", "part_needed", "custom_description")]
+            raw_code = str(material.get("part_code") or "").strip()
+            if raw_code and raw_code.upper() != "UNMAPPED":
+                # A supplied SKU is authoritative. Never override an uncovered SKU
+                # with a coincidentally similar free-text description.
+                keys = [_rate_match_key(raw_code)]
+            else:
+                keys = [_rate_match_key(material.get(k)) for k in ("part_needed", "custom_description")]
             matches = [index[k] for k in keys if k and k in index]
             unique = {str(row.get("canonical_sku")): row for row in matches if not row.get("_ambiguous")}
             if len(unique) != 1 or any(row.get("_ambiguous") for row in matches) or qty <= 0:
