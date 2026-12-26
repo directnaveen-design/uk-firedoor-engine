@@ -857,18 +857,23 @@ class _NumberedCanvas(rl_canvas.Canvas):
         super().save()
 
     def _draw_page_number(self, page_count: int):
+        # Match the static tender-pack footer exactly: Line 1 is drawn above Line 2.
         self.saveState()
-        self.setFont("Helvetica", 7.8)
+        width = self._pagesize[0]
+        footer_lines = simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)
+        self.setFont("Helvetica", 6.2)
+        self.setFillColor(colors.HexColor("#475569"))
+        y = 16 + (len(footer_lines[:6]) - 1) * 7
+        for line in footer_lines[:6]:
+            self.drawString(20, y, line)
+            y -= 7
+        self.setFont("Helvetica", 7)
         self.setFillColor(colors.HexColor("#64748B"))
-        width = self._pagesize[0]
-        self.drawRightString(width - 20, 12, f"Page {self._pageNumber} of {page_count}")
-        width = self._pagesize[0]
-        for idx, line in enumerate(simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)[:6]):
-            self.drawString(20, 12 + idx * 7, line)
+        self.drawRightString(width - 20, 9, f"Page {self._pageNumber} of {page_count}")
         self.restoreState()
 
 
-def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
+def generate_prework_pdf(building_info: dict, doors: list, output_path: str, client_schedule_sha256: str | None = None):
     doc = SimpleDocTemplate(
         output_path,
         pagesize=landscape(A4),
@@ -924,6 +929,21 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         Paragraph(
             "<i>Desktop Estimating Aid: Generated from client-supplied survey records. Not a physical inspection, fire risk assessment, or compliance certificate. "
             "Technical compatibility and final scope require competent-person on-site verification.</i>",
+            notice_style,
+        ),
+        Paragraph(
+            f"<b>Output SHA-256 (client schedule):</b> {escape(safe_plain_text(client_schedule_sha256 or building_info.get('output_xlsx_sha256'), 'Not calculated'))}",
+            notice_style,
+        ),
+        Paragraph(
+            "<b>Status counts:</b> "
+            + " &nbsp; | &nbsp; ".join([
+                f"PASS: {_safe_int(building_info.get('passed_count', 0), 0)}",
+                f"FAIL: {len(doors)}",
+                f"NO ACCESS: {_safe_int(building_info.get('no_access_count', 0), 0)}",
+                f"NOT INSPECTED: {_safe_int(building_info.get('not_inspected_count', 0), 0)}",
+                f"EXCLUDED: {_safe_int(building_info.get('excluded_count', 0), 0)}",
+            ]),
             notice_style,
         ),
     ]
@@ -1034,7 +1054,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
             Paragraph("PASS", cell_style),
             Paragraph("N/A", cell_style),
         ])
-    main_table = Table(table_data, colWidths=[72, 65, 45, 165, 185, 138, 58, 72], repeatRows=1, splitInRow=1)
+    main_table = Table(table_data, colWidths=[65, 58, 42, 150, 175, 130, 58, 67], repeatRows=1, splitInRow=1)
     main_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2C5282")),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1072,6 +1092,37 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str):
         elements.extend([
             Spacer(1, 5),
             Paragraph(f"<b>Quarantined / Out-of-Scope Doors (Excluded from Carpentry Quote):</b> {excl_text}", sub_style),
+        ])
+
+    # Full survey-status ledger: priced schedule still exposes every surveyed door,
+    # not only failed/remedial rows.
+    status_records = list(building_info.get("all_status_records") or [])
+    if status_records:
+        status_labels = {"pass": "PASS", "fail": "FAIL", "no_access": "NO ACCESS",
+                         "not_inspected": "NOT INSPECTED", "excluded": "EXCLUDED"}
+        status_data = [[Paragraph(escape(v), head_style) for v in
+                        ["Door ID", "Floor / Location", "Rating", "Status", "Recorded Finding", "Proposed Action", "Page"]]]
+        for record in sorted(status_records, key=lambda x: (int(x.get("source_page") or x.get("page") or 0), str(x.get("door_id") or ""))):
+            raw_status = str(record.get("status") or "").strip().lower()
+            status = status_labels.get(raw_status, "FAIL")
+            action = (record.get("remedial_action") or record.get("required_works") or "Specification required"
+                      if status == "FAIL" else
+                      ("Safety hold — competent assessment required" if status == "EXCLUDED" and record.get("hazard_hold")
+                       else "Outside agreed fire-door scope" if status == "EXCLUDED"
+                       else "No remedial action recorded"))
+            status_data.append([
+                Paragraph(escape(safe_plain_text(record.get("door_id"), "Unknown")), cell_style),
+                Paragraph(escape(safe_plain_text(record.get("floor") or record.get("location"), "Not supplied")), cell_style),
+                Paragraph(escape(safe_plain_text(record.get("rating"), "Not supplied")), cell_style),
+                Paragraph(escape(status), cell_style),
+                Paragraph(escape(safe_plain_text(record.get("defect") or record.get("findings") or record.get("reason"), "")), cell_style),
+                Paragraph(escape(safe_plain_text(action, "Not supplied")), cell_style),
+                Paragraph(escape(str(record.get("source_page") or record.get("page") or "")), cell_style),
+            ])
+        elements.extend([
+            Spacer(1, 10),
+            Paragraph("<b>Complete Survey Door Status Register</b>", sub_style),
+            Table(status_data, colWidths=[55, 95, 55, 65, 170, 300, 45], repeatRows=1, splitInRow=1),
         ])
 
     quote_totals = building_info.get("quote_totals")
