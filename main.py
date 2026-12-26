@@ -1885,7 +1885,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             seen_keys.add(dedupe_key)
 
             if excluded_flag:
-                hazard_hold = bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", f"{findings} {req_works}", re.I))
+                hazard_hold = bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", f"{findings} {req_works}", re.I))
                 excluded_doors.append({
                     "door_id": single_id, "floor": floor, "rating": rating,
                     "reason": f"{findings} — {req_works}".strip(" —"),
@@ -2087,7 +2087,7 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
     unmapped=[d for d in failed_doors if d.get("is_unmapped")]
     if declared_doors is not None and declared_doors!=total_surveyed:
         final_reasons.append(f"Declared door count {declared_doors} differs from extracted count {total_surveyed} — manual reconciliation required.")
-    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
     if hazard_holds:
         final_reasons.append(f"{len(hazard_holds)} safety/scope hold record(s) require competent assessment.")
     if missing_time:
@@ -2304,7 +2304,7 @@ def run_predraft_xray_audit(
                 unmapped_rows.append(line)
     details.extend(unmapped_rows or ["UNMAPPED / £0 MATERIALS: none detected."])
 
-    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|quarantine|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
+    hazard_holds = [door for door in excluded_doors if door.get("hazard_hold", bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", str(door.get("reason") or ""), re.I)))]
     for door in hazard_holds:
         details.append(
             f"SAFETY / SCOPE HOLD: Door {door.get('door_id') or 'Unknown'} | p.{door.get('page') or '?'} | "
