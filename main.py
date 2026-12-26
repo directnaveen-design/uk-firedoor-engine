@@ -2187,9 +2187,20 @@ def run_track1_client_output_audit(
             expected_hash = str(building_info.get("output_xlsx_sha256") or "")
             if not expected_hash or f"Output SHA-256 (client schedule): {expected_hash}" not in pdf_text:
                 pdf_errors.append("PDF schedule SHA-256 does not match the generated workbook.")
-            for status in expected_statuses:
-                if status not in pdf_text:
-                    pdf_errors.append(f"Priced PDF missing {status} status.")
+            status_counts = {
+                "PASS": int(building_info.get("passed_count") or 0),
+                "FAIL": len(failed_doors),
+                "NO ACCESS": int(building_info.get("no_access_count") or 0),
+                "NOT INSPECTED": int(building_info.get("not_inspected_count") or 0),
+                "EXCLUDED": len(excluded_doors),
+            }
+            for status, expected_count in status_counts.items():
+                if not re.search(rf"{re.escape(status)}:\\s*{expected_count}(?:\\s|\\|)", pdf_text):
+                    pdf_errors.append(f"Priced PDF status count mismatch for {status}.")
+            for record in building_info.get("all_status_records") or []:
+                door_id = str(record.get("door_id") or "").strip()
+                if door_id and door_id not in pdf_text:
+                    pdf_errors.append(f"Priced PDF is missing surveyed door {door_id}.")
             totals = building_info.get("quote_totals") or {}
             amounts = {key: Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
                        for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")}
