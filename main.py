@@ -3069,9 +3069,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "pdf_path": pdf_remote,
                 "output_pdf_sha256": b_info.get("output_pdf_sha256"),
                 "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
-                "net_total_gbp": priced_quote.get("net_total_gbp") if release_state == "READY" and priced_quote else None,
-                "vat_total_gbp": priced_quote.get("vat_total_gbp") if release_state == "READY" and priced_quote else None,
-                "gross_total_gbp": priced_quote.get("gross_total_gbp") if release_state == "READY" and priced_quote else None,
+                "net_total_gbp": priced_quote.get("net_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "vat_total_gbp": priced_quote.get("vat_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "gross_total_gbp": priced_quote.get("gross_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
             }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
@@ -3125,7 +3125,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
             }
-            if release_state == "READY" and priced_quote is not None:
+            if release_state == "READY" and not job.is_trial and priced_quote is not None:
                 callback_payload.update({
                     "net_total_gbp": priced_quote["net_total_gbp"],
                     "vat_total_gbp": priced_quote["vat_total_gbp"],
