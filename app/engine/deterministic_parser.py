@@ -246,7 +246,8 @@ def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
         for values in table[header_index + 1:]:
             if not values or not any(v is not None and str(v).strip() for v in values):
                 continue
-            row = {keys[i]: (str(values[i]).strip() if keys[i] in {"door_id", "door_ref", "door_reference", "door_no", "door_number"} else _normalise_pdf_cell(values[i])) for i in range(min(len(keys), len(values))) if keys[i]}
+            text_fields = {"findings", "observation", "observations", "recorded_observation", "recorded_observations", "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action", "notes", "defect"}
+            row = {keys[i]: (_normalise_pdf_cell(values[i]) if keys[i] in text_fields else values[i]) for i in range(min(len(keys), len(values))) if keys[i]}
             id_key = next((key for key in ("door_id", "door_ref", "door_reference", "door_no", "door_number") if row.get(key)), None)
             if not id_key:
                 continue
