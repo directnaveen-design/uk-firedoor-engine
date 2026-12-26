@@ -228,13 +228,11 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
 def _normalise_pdf_cell(value: Any) -> Any:
     if not isinstance(value, str):
         return value
-    text = value.replace("\\r\\n", "\\n").replace("\\r", "\\n")
-    # Preserve hyphenated compounds split by a PDF line break.
-    text = re.sub(r"(?<=\\w)-\\s*\\n\\s*(?=\\w)", "-", text)
-    # Join a short trailing fragment to a long word stem (e.g. compartmentati / on).
-    text = re.sub(r"(?<=[A-Za-z]{7})\\n(?=[a-z]{1,3}\\b)", "", text)
-    text = re.sub(r"\\n+", " ", text)
-    return re.sub(r"[ \\t]+", " ", text).strip()
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "-", text)
+    text = re.sub(r"(?<=[A-Za-z]{7})\n(?=[a-z]{1,3}\b)", "", text)
+    text = re.sub(r"\n+", " ", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
 
 
 def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
