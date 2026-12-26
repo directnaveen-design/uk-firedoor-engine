@@ -99,6 +99,7 @@ def _records(unmapped=False):
 def _install_pipeline_fakes(monkeypatch, *, customer_ready, audit_mode="normal"):
     _FakeClient.uploads = {}
     _status_updates.clear()
+    _audit_results.clear()
     _Tracker.last_failure = None
     monkeypatch.setattr(main.httpx, "AsyncClient", _FakeClient)
     monkeypatch.setattr(main, "TelegramJobTracker", _Tracker)
@@ -140,6 +141,7 @@ async def _stop(*_args):
 
 
 _status_updates = []
+_audit_results = []
 
 async def _update_status(_client, _job_id, payload):
     _status_updates.append(dict(payload))
@@ -193,7 +195,9 @@ def _audit_mode(mode):
                     "risk": "HOLD", "details": ["synthetic X-Ray hold"], "quote_blocked": False,
                     "unmapped_count": 0, "excel_integrity": False, "pdf_integrity": False,
                     "wpu": 0, "planned_slots": 1, "hybrid_multiplier": 1.0}
-        return real(xlsx, pdf, info, *args)
+        result = real(xlsx, pdf, info, *args)
+        _audit_results.append((bool(info.get("_priced_pack")), result))
+        return result
     return _audit
 
 
@@ -208,7 +212,7 @@ def _job():
 def test_pipeline_ready_customer_uploads_priced_formula_pack_and_matching_callback(monkeypatch):
     _install_pipeline_fakes(monkeypatch, customer_ready=True)
     asyncio.run(main._execute_pipeline_core(_job(), {}))
-    assert "fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx" in _FakeClient.uploads, (_status_updates, _Tracker.last_failure)
+    assert "fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx" in _FakeClient.uploads, (_status_updates, _Tracker.last_failure, _audit_results)
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
