@@ -1,0 +1,145 @@
+from decimal import Decimal
+
+import openpyxl
+from pypdf import PdfReader
+
+import main
+from app.engine.deterministic_parser import _normalise_pdf_cell
+from generators import generate_excel_pack, generate_prework_pdf, _QRFooterCanvas
+
+
+CUSTOMER_A = "00000000-0000-4000-8000-00000000000a"
+CUSTOMER_B = "00000000-0000-4000-8000-00000000000b"
+
+
+def _row(customer_id=CUSTOMER_A, sku="HINGE_GRADE13_EACH", rate="7.25", minutes=15):
+    return {"customer_id": customer_id, "canonical_sku": sku,
+            "match_aliases": ["hinge grade 13", "grade 13 hinge"],
+            "description": "Customer-confirmed Grade 13 hinge", "unit": "Each",
+            "unit_material_rate_gbp": rate, "labour_minutes": minutes,
+            "active": True, "confirmed_at": "2026-12-26T10:00:00Z"}
+
+
+def _door(door_id="A-01", sku="HINGE_GRADE13_EACH", qty=2):
+    return {"door_id": door_id, "labour_mins": None, "has_est_time": False,
+            "labour_manual_review": False, "is_unmapped": True,
+            "materials": [{"part_code": sku, "part_needed": "Grade 13 hinge",
+                           "custom_description": None, "qty": qty, "unit": "Each",
+                           "unit_cost_gbp": None, "line_total_gbp": None, "is_unmapped": True}]}
+
+
+def test_customer_a_confirmed_rate_card_prices_and_penny_reconciles_excel_pdf(tmp_path):
+    doors = [_door()]
+    assert main.apply_customer_rate_cards(doors, [_row()], CUSTOMER_A)["ready"] is True
+    quote = main.calculate_quote({"rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20"}, "doors": doors})
+    assert quote["status"] == "REQUOTE_READY"
+    assert Decimal(quote["net_total_gbp"]) + Decimal(quote["vat_total_gbp"]) == Decimal(quote["gross_total_gbp"])
+    info = {"job_id": "fd_customer_a", "client_company": "Customer A", "contractor_company": "Customer A",
+            "building_name": "Rate Card Test", "survey_date": "2026-12-26", "survey_standard": "BS 8214:2026",
+            "standard_version": "BS 8214:2026", "estimate_reference_standard": "BS 8214:2026",
+            "hourly_rate": 60.0, "material_markup": 0.15, "vat_rate": 0.20, "site_fee": None,
+            "vat_treatment": "VAT", "needs_review": False, "quote_totals": quote}
+    xlsx, pdf = tmp_path / "customer-a.xlsx", tmp_path / "customer-a.pdf"
+    generate_excel_pack(info, doors, str(xlsx))
+    generate_prework_pdf(info, doors, str(pdf))
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    assert wb["Material_Breakdown"]["F5"].data_type == "f"
+    assert "ROUND(D5*E5, 2)" in wb["Material_Breakdown"]["F5"].value
+    assert wb["1Click_Quote_Calculator"]["C16"].data_type == "f"
+    wb.close()
+    pdf_text = " ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
+    assert f"Net: £{Decimal(quote['net_total_gbp']):,.2f}" in pdf_text
+    assert f"VAT: £{Decimal(quote['vat_total_gbp']):,.2f}" in pdf_text
+    assert f"Gross: £{Decimal(quote['gross_total_gbp']):,.2f}" in pdf_text
+
+
+def test_customer_b_never_inherits_customer_a_rate_and_missing_item_holds():
+    doors = [_door()]
+    result = main.apply_customer_rate_cards(doors, [_row(customer_id=CUSTOMER_A)], CUSTOMER_B)
+    assert result["release_state"] == "QUOTE_BLOCKED"
+    assert doors[0]["materials"][0]["unit_cost_gbp"] is None
+    assert doors[0]["labour_mins"] is None
+    partial = [_door(), _door("A-02", "DROP_SEAL_915")]
+    result = main.apply_customer_rate_cards(partial, [_row()], CUSTOMER_A)
+    assert result["release_state"] == "QUOTE_BLOCKED"
+    assert partial[0]["materials"][0]["is_unmapped"] is False
+    assert partial[1]["materials"][0]["is_unmapped"] is True
+
+
+def test_unconfirmed_inactive_and_ambiguous_rows_fail_closed():
+    inactive, unconfirmed = _row(), _row()
+    inactive["active"], unconfirmed["confirmed_at"] = False, None
+    ambiguous = _row(sku="OTHER_SKU")
+    ambiguous["match_aliases"] = ["hinge grade 13", "grade 13 hinge"]
+    doors = [_door(sku="UNMAPPED")]
+    result = main.apply_customer_rate_cards(doors, [inactive, unconfirmed, _row(), ambiguous], CUSTOMER_A)
+    assert result["release_state"] == "QUOTE_BLOCKED"
+    assert doors[0]["materials"][0]["is_unmapped"] is True
+
+
+def test_catalog_never_supplies_global_material_price_or_labour_minutes():
+    import catalog
+    assert all(item["unit_price_gbp"] is None and item["labour_minutes"] is None
+               for item in catalog.PARTS_CATALOG.values())
+
+
+def test_disclaimer_footer_line_1_is_above_line_2(tmp_path):
+    class Capture:
+        _pagesize = (842, 595)
+        _pageNumber = 1
+        def __init__(self): self.lines = []
+        def saveState(self): pass
+        def restoreState(self): pass
+        def setTitle(self, *_): pass
+        def setAuthor(self, *_): pass
+        def setSubject(self, *_): pass
+        def setFont(self, *_): pass
+        def setFillColor(self, *_): pass
+        def drawRightString(self, *_): pass
+        def drawString(self, x, y, value): self.lines.append((value, y))
+    capture = Capture()
+    _QRFooterCanvas._draw_footer(capture, 1)
+    assert capture.lines[0][1] > capture.lines[1][1]
+    from generators import generate_client_tender_pack_pdf
+    pdf = tmp_path / "footer.pdf"
+    generate_client_tender_pack_pdf({"job_id": "fd_footer", "building_name": "Footer",
+        "all_status_records": [{"door_id": "A-01", "status": "pass", "findings": "PASS finding"}]}, str(pdf))
+    assert "Stage 1 Desktop Estimating Aid only" in " ".join(
+        page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
+
+
+def test_wrapped_words_and_pass_findings_are_preserved():
+    assert _normalise_pdf_cell("compartmentati\non") == "compartmentation"
+    assert _normalise_pdf_cell("non-\nfire-rated") == "non-fire-rated"
+    _, passed, *_ = main.process_extracted_doors([
+        {"door_id": "A-GF-04", "status": "pass", "findings": "Door leaf and frame recorded satisfactory.",
+         "required_works": "No remedial action", "page": 4},
+        {"door_id": "A-L1-09", "status": "pass", "findings": "Door closer and latch recorded satisfactory.",
+         "required_works": "No remedial action", "page": 7},
+    ])
+    by_id = {door["door_id"]: door for door in passed}
+    assert by_id["A-GF-04"]["findings"] == "Door leaf and frame recorded satisfactory."
+    assert by_id["A-L1-09"]["findings"] == "Door closer and latch recorded satisfactory."
+
+
+def test_unmapped_proposed_action_survives_client_files(tmp_path):
+    from generators import generate_client_tender_schedule, generate_client_tender_pack_pdf
+    action = "Replace damaged smoke seal and adjust latch."
+    info = {"job_id": "fd_action", "building_name": "Action Test",
+        "all_status_records": [{"door_id": "A-01", "status": "fail", "findings": "Smoke seal damaged",
+            "required_works": action, "remedial_action": action, "is_unmapped": True, "page": 1}]}
+    xlsx, pdf = tmp_path / "action.xlsx", tmp_path / "action.pdf"
+    generate_client_tender_schedule(info, str(xlsx))
+    generate_client_tender_pack_pdf(info, str(pdf))
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    values = [str(c.value or "") for row in wb.active.iter_rows() for c in row]
+    assert any(action in value for value in values)
+    wb.close()
+    assert action in " ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
+
+
+def test_scope_only_excluded_door_has_no_safety_quarantine_reason():
+    _, reasons = main.shared_review_decision([], [], [
+        {"door_id": "A-L1-10", "reason": "External non-fire-rated timber door", "hazard_hold": False}
+    ], None, 1, rates_source="profile_confirmed")
+    assert not any("safety" in r.lower() or "quarantin" in r.lower() for r in reasons)

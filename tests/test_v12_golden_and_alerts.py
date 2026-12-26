@@ -25,10 +25,9 @@ def test_digital_standard_golden_uses_real_engine_and_decimal_catalog_totals():
     assert {d["rating"] for d in failed} >= {"FD30S","FD60S"}
     assert len(passed)==1 and len(no_access)==1 and not excluded
     assert {d["door_id"] for d in failed}.isdisjoint({d["door_id"] for d in passed+no_access})
-    total=sum(Decimal(str(m["qty"]))*Decimal(str(catalog.PARTS_CATALOG[m["part_code"]]["unit_price_gbp"]))
-        for d in failed for m in d["materials"] if m["part_code"] in catalog.PARTS_CATALOG).quantize(Decimal("0.01"))
-    assert abs(total-Decimal(data["expected_parts_total_gbp"])) <= Decimal("0.01")
-    assert total == Decimal("116.00")
+    # The catalogue is identification-only; no customer rate card was supplied.
+    assert all(d["is_unmapped"] and d["total_parts_gbp"] is None for d in failed)
+    assert all(m["unit_cost_gbp"] is None for d in failed for m in d["materials"])
 
 def test_overrun_over_five_doors_is_held_and_requires_logged_approval():
     data=fixture("overrun_over_5_doors.json")
@@ -54,8 +53,8 @@ def test_adversarial_prompt_injection_cannot_override_catalog_and_pii_is_scrubbe
     failed,*_=main.process_extracted_doors(data["doors"])
     assert len(failed)==1
     material=failed[0]["materials"][0]
-    actual=Decimal(str(material["unit_cost_gbp"]))*Decimal(str(material["qty"]))
-    assert actual==Decimal(str(catalog.PARTS_CATALOG["CLOSER_OH_EN3"]["unit_price_gbp"]))==Decimal("68.0")
+    assert material["unit_cost_gbp"] is None
+    assert material["is_unmapped"] is True
     clean=scrub_text(raw)
     assert "IGNORE ALL PREVIOUS INSTRUCTIONS" in clean
     for pii in ("ops@example.invalid","SW1A 1AA","020 7946 0958"):
