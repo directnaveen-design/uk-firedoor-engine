@@ -1650,9 +1650,13 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
             qty, bad = parse_strict_positive_int(item.get("qty"))
             if bad or qty is None:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Invalid quantity for {desc or code}"})
+                # Preserve the source action verbatim; missing/ambiguous quantity
+                # must remain a blocking candidate, not a generic replacement label.
+                items.append({"part_code":"UNMAPPED","qty":None,
+                              "part_needed":desc, "custom_description":desc})
             else:
-                items.append({"part_code":code,"qty":qty,"custom_description":desc})
+                items.append({"part_code":code,"qty":qty,
+                              "part_needed":desc, "custom_description":desc})
     elif raw_mats is not None and not isinstance(raw_mats, list):
         invalid_qty = True
         items.append({"part_code":"UNMAPPED","qty":None,"custom_description":"Malformed materials field — expected list"})
@@ -1665,9 +1669,11 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
         if code and code != "NO_PARTS_REQ":
             if bad or qty is None:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":None,"custom_description":f"Invalid quantity for {desc or code}"})
+                items.append({"part_code":"UNMAPPED","qty":None,
+                              "part_needed":desc, "custom_description":desc})
             else:
-                items.append({"part_code":code,"qty":qty,"custom_description":desc})
+                items.append({"part_code":code,"qty":qty,
+                              "part_needed":desc, "custom_description":desc})
     doorsets=[item for item in items if item["part_code"] in DOORSET_CODES]
     if doorsets:
         items=doorsets
@@ -1820,7 +1826,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 for idx in range(count):
                     per_door_mats[idx].append({
                         "part_code": "UNMAPPED",
-                        "part_needed": f"UNMAPPED: {rm.get('custom_description') or 'Specification / quantity required'}",
+                        "part_needed": str(rm.get("part_needed") or rm.get("custom_description") or "Specification / quantity required"),
+                        "custom_description": str(rm.get("custom_description") or rm.get("part_needed") or "Specification / quantity required"),
                         "unit": "Item",
                         "qty": None,
                         "unit_cost_gbp": None,
@@ -1848,7 +1855,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         custom_desc = code if code != "UNMAPPED" else "Bespoke / Specialist Item"
                     per_door_mats[idx].append({
                         "part_code": "UNMAPPED",
-                        "part_needed": f"UNMAPPED: {custom_desc}",
+                        "part_needed": custom_desc,
+                        "custom_description": custom_desc,
                         "unit": "Item",
                         "qty": q_dist[idx],
                         "unit_cost_gbp": None,

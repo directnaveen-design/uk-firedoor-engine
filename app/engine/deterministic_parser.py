@@ -68,6 +68,22 @@ def _is_door_id(value: Any) -> bool:
     return bool(candidate and not _BLOCKED_DOOR_REF.match(candidate) and _DOOR_ID.fullmatch(candidate))
 
 
+def _explicit_action_quantity(action: str) -> int | None:
+    """Return a quantity only when the action states one unambiguous item count."""
+    text = str(action or "")
+    candidates = []
+    # Explicit parenthetical counts: (1 set), (3 units), (1 doorset).
+    for match in re.finditer(r"\(\s*(\d+)\s+(?:sets?|units?|doorsets?)\s*\)", text, re.I):
+        candidates.append(int(match.group(1)))
+    # Explicit item multiplier: 3x hinges. Requiring whitespace after x avoids
+    # interpreting dimensions such as 15x4mm as quantities.
+    for match in re.finditer(r"\b(\d+)\s*x\s+(?=[A-Za-z])", text, re.I):
+        candidates.append(int(match.group(1)))
+    if not candidates or any(value <= 0 for value in candidates):
+        return None
+    return candidates[0] if len(set(candidates)) == 1 else None
+
+
 def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip()
     if not _is_door_id(door_id):
@@ -81,7 +97,8 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     status = _status(_first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result"))
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
-    required = str(_first(record, "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action") or "").strip()
+    proposed_action = str(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action") or "").strip()
+    required = proposed_action
     hold_text = f"{findings} {required}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
         status = "excluded"
@@ -93,13 +110,21 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
             minutes = None
     except (TypeError, ValueError):
         minutes = None
+    materials = []
+    if status == "fail" and proposed_action:
+        materials = [{
+            "part_code": "UNMAPPED",
+            "part_needed": proposed_action,
+            "custom_description": proposed_action,
+            "qty": _explicit_action_quantity(proposed_action),
+        }]
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
         "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
-        "status": status, "findings": findings,
+        "status": status, "findings": findings, "proposed_action": proposed_action or None,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
-        "est_time_minutes": minutes, "client_supplied": False, "materials": [], "page": page or 1,
+        "est_time_minutes": minutes, "client_supplied": False, "materials": materials, "page": page or 1,
     }
 
 
