@@ -73,11 +73,11 @@ def _explicit_action_quantity(action: str) -> int | None:
     text = str(action or "")
     candidates = []
     # Explicit parenthetical counts: (1 set), (3 units), (1 doorset).
-    for match in re.finditer(r"\\(\\s*(\\d+)\\s+(?:sets?|units?|doorsets?)\\s*\\)", text, re.I):
+    for match in re.finditer(r"\(\s*(\d+)\s+(?:sets?|units?|doorsets?)\s*\)", text, re.I):
         candidates.append(int(match.group(1)))
     # Explicit item multiplier: 3x hinges. Requiring whitespace after x avoids
     # interpreting dimensions such as 15x4mm as quantities.
-    for match in re.finditer(r"\\b(\\d+)\\s*x\\s+(?=[A-Za-z])", text, re.I):
+    for match in re.finditer(r"\b(\d+)\s*x\s+(?=[A-Za-z])", text, re.I):
         candidates.append(int(match.group(1)))
     if not candidates or any(value <= 0 for value in candidates):
         return None
