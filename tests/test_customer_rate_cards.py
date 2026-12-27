@@ -143,3 +143,104 @@ def test_scope_only_excluded_door_has_no_safety_quarantine_reason():
         {"door_id": "A-L1-10", "reason": "External non-fire-rated timber door", "hazard_hold": False}
     ], None, 1, rates_source="profile_confirmed")
     assert not any("safety" in r.lower() or "quarantin" in r.lower() for r in reasons)
+
+
+def test_deterministic_fail_actions_become_unmapped_candidates_with_strict_quantities():
+    from app.engine.deterministic_parser import _door, _explicit_action_quantity
+
+    cases = [
+        ("A-GF-01", "Supply and fit 15x4mm combined fire & smoke perimeter seal (1 set).", 1),
+        ("A-GF-02", "Supply and fit replacement EN 3-5 overhead fire door closer (1 unit).", 1),
+        ("A-GF-03", "Replace 3x Grade 13 stainless steel fire hinges with intumescent pads (3 units).", 3),
+        ("A-L1-07", "Supply and install new FD30S fire door leaf and frame assembly (1 doorset).", 1),
+        ("A-L1-08", "Supply and fit drop-down acoustic/smoke threshold seal (1 unit).", 1),
+    ]
+    parsed = []
+    for door_id, action, expected_qty in cases:
+        record = _door({
+            "door_id": door_id, "status": "FAIL", "proposed_action": action,
+            "findings": "Synthetic finding",
+        })
+        assert record["proposed_action"] == action
+        assert record["materials"] == [{
+            "part_code": "UNMAPPED", "part_needed": action,
+            "custom_description": action, "qty": expected_qty,
+        }]
+        parsed.append(record)
+
+    failed, *_ = main.process_extracted_doors(parsed)
+    by_id = {door["door_id"]: door for door in failed}
+    assert [by_id[door_id]["materials"][0]["qty"] for door_id, _, _ in cases] == [1, 1, 3, 1, 1]
+    assert [by_id[door_id]["materials"][0]["part_needed"] for door_id, action, _ in cases] == [action for _, action, _ in cases]
+    assert _explicit_action_quantity("Supply and fit new EN 3-5 overhead closer") is None
+    assert _explicit_action_quantity("Replace 2x Grade 13 hinges (3 units)") is None
+    assert _explicit_action_quantity("Fit 15x4mm perimeter seal") is None
+    assert _explicit_action_quantity("Replace FD30S leaf") is None
+    assert _explicit_action_quantity("Replace 3x Grade 13 hinges (3 units)") == 3
+
+
+def test_unmapped_action_alias_prices_only_after_exact_customer_confirmation():
+    actions = [
+        ("A-GF-01", "Supply and fit 15x4mm combined fire & smoke perimeter seal (1 set).", "RATE_TEST_A", "Set", "25.20", 30, 1),
+        ("A-GF-02", "Supply and fit replacement EN 3-5 overhead fire door closer (1 unit).", "RATE_TEST_B", "Each", "68.00", 45, 1),
+        ("A-GF-03", "Replace 3x Grade 13 stainless steel fire hinges with intumescent pads (3 units).", "RATE_TEST_C", "Each", "9.75", 15, 3),
+        ("A-L1-07", "Supply and install new FD30S fire door leaf and frame assembly (1 doorset).", "RATE_TEST_D", "Doorset", "580.00", 240, 1),
+        ("A-L1-08", "Supply and fit drop-down acoustic/smoke threshold seal (1 unit).", "RATE_TEST_E", "Each", "42.00", 45, 1),
+    ]
+    raw = []
+    rows = []
+    for door_id, action, sku, unit, rate, minutes, qty in actions:
+        raw.append({
+            "door_id": door_id, "status": "fail", "floor": "Synthetic",
+            "rating": "FD30S", "findings": "Synthetic finding",
+            "required_works": action, "proposed_action": action,
+            "materials": [{"part_code": "UNMAPPED", "part_needed": action,
+                           "custom_description": action, "qty": qty}],
+        })
+        rows.append({
+            "customer_id": CUSTOMER_A, "canonical_sku": sku,
+            "match_aliases": [action], "description": action, "unit": unit,
+            "unit_material_rate_gbp": rate, "labour_minutes": minutes,
+            "active": True, "confirmed_at": "2026-12-27T00:00:00Z",
+        })
+    failed, *_ = main.process_extracted_doors(raw)
+    result = main.apply_customer_rate_cards(failed, rows, CUSTOMER_A)
+    assert result["release_state"] == "READY"
+    assert result["ready"] is True
+    quote = main.calculate_quote({
+        "rates": {"labour_rate_gbp": "50.00", "material_markup": "0.15",
+                  "vat_rate": "0.20", "site_fee_gbp": None},
+        "doors": failed,
+    })
+    assert quote["material_base_gbp"] == "744.45"
+    assert quote["material_total_gbp"] == "856.12"
+    assert quote["labour_minutes"] == 405
+    assert quote["labour_gbp"] == "337.50"
+    assert quote["net_total_gbp"] == "1193.62"
+    assert quote["vat_total_gbp"] == "238.72"
+    assert quote["gross_total_gbp"] == "1432.34"
+
+
+def test_missing_or_conflicting_action_quantity_and_missing_customer_card_hold():
+    from app.engine.deterministic_parser import _door
+
+    for action in (
+        "Supply and fit new EN 3-5 overhead closer",
+        "Replace 2x Grade 13 hinges (3 units)",
+    ):
+        record = _door({"door_id": "A-HOLD-01", "status": "fail",
+                        "proposed_action": action, "findings": "Synthetic"})
+        assert record["materials"][0]["qty"] is None
+        failed, *_ = main.process_extracted_doors([record])
+        result = main.apply_customer_rate_cards(failed, [], CUSTOMER_A)
+        assert result["release_state"] == "QUOTE_BLOCKED"
+        assert failed[0]["materials"][0]["part_code"] == "UNMAPPED"
+        assert failed[0]["materials"][0]["qty"] is None
+        assert failed[0]["materials"][0]["part_needed"] == action
+
+    action = "Supply and fit new EN 3-5 overhead closer"
+    record = _door({"door_id": "A-HOLD-02", "status": "fail",
+                    "proposed_action": action, "findings": "Synthetic"})
+    failed, *_ = main.process_extracted_doors([record])
+    assert failed[0]["materials"][0]["part_needed"] == action
+    assert main.apply_customer_rate_cards(failed, [], CUSTOMER_A)["release_state"] == "QUOTE_BLOCKED"
