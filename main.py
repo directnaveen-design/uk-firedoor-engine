@@ -29,7 +29,7 @@ import sentry_sdk
 from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
-from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prework_pdf,
+from generators import (stage1_boundary_text, generate_excel_pack, generate_prework_pdf,
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
 from app.engine.deterministic_parser import parse_source_bytes, has_pass_status_defect_contradiction
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
@@ -65,6 +65,71 @@ MAX_PDF_PAGES = 200
 MAX_GEMINI_RAW_CHUNK_BYTES = 14_500_000  # ~19.3 MB base64, safely under 20 MB limit
 JOB_SEM = asyncio.Semaphore(1)  # Serialize heavy PDF jobs on 512MB Railway tier
 JOB_HEARTBEATS: dict[str, asyncio.Task] = {}
+
+UK_POSTCODE_RE = re.compile(r"(?i)\b(?:GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b")
+SITE_LABEL_RE = re.compile(r"(?i)\b(?:site\s*name(?:\s*&\s*postcode)?|building\s*name)\s*[:=]\s*([^\r\n]+)")
+JURISDICTION_LABEL_RE = re.compile(r"(?im)^\s*jurisdiction\s*[:=]\s*(England\s*(?:&|and)\s*Wales|England|Wales|Scotland|Northern\s+Ireland|NI)\s*$")
+
+
+def _clean_site_name_candidate(value: str | None) -> str:
+    candidate = re.sub(r"\s+", " ", str(value or "")).strip()
+    candidate = re.sub(r"(?i)^\s*subject\s*:\s*", "", candidate)
+    candidate = re.sub(r"^\s*\[TEST\]\s*[.]?\s*", "", candidate)
+    candidate = re.sub(
+        r"(?i)^\s*(?:new\s+)?fire\s+door\s+survey(?:\s+for\s+stage\s+\d+\s+estimate)?\s*[—–:-]\s*",
+        "", candidate,
+    )
+    candidate = re.sub(r"\s*[\[(]TEST-[^)\]]*[)\]]\s*$", "", candidate, flags=re.IGNORECASE)
+    candidate = UK_POSTCODE_RE.sub("", candidate)
+    candidate = candidate.strip(" \t,;|—–-")
+    return re.sub(r"\s+", " ", candidate).strip()
+
+
+def extract_building_name(extracted_site: str | None, fallback_name: str | None, email_text: str | None = None) -> str:
+    """Prefer an explicit site label in the email body, then clean PDF/subject metadata."""
+    body = str(email_text or "")
+    match = SITE_LABEL_RE.search(body)
+    if match:
+        labelled = _clean_site_name_candidate(match.group(1))
+        if labelled:
+            return labelled
+    cleaned_extracted = _clean_site_name_candidate(extracted_site)
+    if cleaned_extracted:
+        return cleaned_extracted
+    subject_match = re.search(r"(?im)^\s*subject\s*:\s*([^\r\n]+)", body)
+    if subject_match:
+        cleaned_subject = _clean_site_name_candidate(subject_match.group(1))
+        if cleaned_subject:
+            return cleaned_subject
+    cleaned_fallback = _clean_site_name_candidate(fallback_name)
+    if cleaned_fallback:
+        return cleaned_fallback
+    return "Commercial Site"
+
+
+def extract_jurisdiction(email_text: str | None) -> str:
+    """Use an explicit email jurisdiction label; default conservatively to England & Wales."""
+    match = JURISDICTION_LABEL_RE.search(str(email_text or ""))
+    if not match:
+        return "England & Wales"
+    value = re.sub(r"\s+", " ", match.group(1)).strip().casefold()
+    if value == "scotland":
+        return "Scotland"
+    if value in {"ni", "northern ireland"}:
+        return "Northern Ireland"
+    if value == "wales":
+        return "Wales"
+    return "England & Wales"
+
+
+def summarize_door_ids(door_ids, max_items: int = 12) -> str:
+    """Summarize complete identifiers; never character-slice a door ID."""
+    values = [str(item).strip() for item in (door_ids or []) if str(item).strip()]
+    if len(values) <= max_items:
+        return ", ".join(values)
+    return f"{', '.join(values[:max_items])} (+{len(values) - max_items} more)"
+
+
 
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_SECRET_KEY = (os.getenv("SUPABASE_SECRET_KEY") or "").strip()
@@ -2381,7 +2446,7 @@ def run_track1_client_output_audit(
         joined = "\n".join(values)
         if "Indicative remedial action (for QS review)" not in joined:
             excel_errors.append("Client schedule remedial action header is missing.")
-        if STAGE1_BOUNDARY_TEXT not in joined:
+        if stage1_boundary_text(building_info.get("jurisdiction")) not in joined:
             excel_errors.append("Exact Stage 1 boundary wording is missing from client schedule.")
         if "https://tally.so/r/BEdLx4" in joined:
             excel_errors.append("Forbidden Tally link found in client schedule.")
@@ -2407,7 +2472,7 @@ def run_track1_client_output_audit(
             pdf_errors.append("Client PDF contains no pages.")
         pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
         normalized = " ".join(pdf_text.split())
-        if " ".join(STAGE1_BOUNDARY_TEXT.split()) not in normalized:
+        if " ".join(stage1_boundary_text(building_info.get("jurisdiction")).split()) not in normalized:
             pdf_errors.append("Exact Stage 1 boundary wording is missing from PDF footer.")
         if "Indicative remedial action (for QS review)" not in pdf_text:
             pdf_errors.append("Client PDF remedial action header is missing.")
@@ -2532,7 +2597,7 @@ def run_predraft_xray_audit(
     if missing_time_doors:
         details.append(
             f"CUSTOMER RATE CARD LABOUR: {len(missing_time_doors)}/{len(failed_doors)} failed doors have no confirmed customer labour minutes: "
-            + ", ".join(_door_page_label(door) for door in missing_time_doors)
+            + summarize_door_ids([_door_page_label(door) for door in missing_time_doors])
         )
     else:
         details.append("CUSTOMER RATE CARD LABOUR: all failed doors have confirmed customer minutes.")
@@ -2877,7 +2942,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             first_chunk = chunk_results[0] if chunk_results else {}
             end_client_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
             contractor_company = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
-            site_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
+            site_name = extract_building_name(first_chunk.get("site_name"), job.building_name, job.email_text)
+            jurisdiction = extract_jurisdiction(job.email_text)
             extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
             report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
             display_date = extracted_survey_date or report_generated_at
@@ -2979,18 +3045,18 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 if str(d.get("rating") or "").strip().lower() in ("", "unknown", "n/a")
             ]
             if unknown_id_doors:
-                reasons.append(f"{len(unknown_id_doors)} record(s) have Unknown/missing Door IDs: {', '.join(unknown_id_doors)}")
+                reasons.append(f"{len(unknown_id_doors)} record(s) have Unknown/missing Door IDs: {summarize_door_ids(unknown_id_doors)}")
             if unknown_rating_doors:
-                reasons.append(f"{len(unknown_rating_doors)} record(s) have Unknown/missing fire ratings: {', '.join(unknown_rating_doors)}")
+                reasons.append(f"{len(unknown_rating_doors)} record(s) have Unknown/missing fire ratings: {summarize_door_ids(unknown_rating_doors)}")
             if failed_doors:
                 missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
                 if missing_time_ids:
                     reasons.append(
-                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) had no printed labour time (standard UK joinery mins applied — verify): {', '.join(missing_time_ids)}"
+                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) had no printed labour time (standard UK joinery mins applied — verify): {summarize_door_ids(missing_time_ids)}"
                     )
                 if unmapped_door_ids:
                     reasons.append(
-                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {', '.join(unmapped_door_ids)}"
+                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {summarize_door_ids(unmapped_door_ids)}"
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
                 reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
@@ -3022,6 +3088,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "contractor_company": contractor_company,
                 "client_company": end_client_name,
                 "building_name": site_name,
+                "jurisdiction": jurisdiction,
                 "survey_date": display_date,
                 "report_generated_at": report_generated_at,
                 "standard_version": effective_standard,

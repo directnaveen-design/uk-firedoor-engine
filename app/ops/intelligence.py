@@ -613,6 +613,8 @@ def advisor_answer(question: str, facts: dict) -> str:
     return "\n".join([f"Finding: {finding}", f"Evidence: {evidence}", f"Impact: {impact}", f"Recommended Fix: {fix}", f"Action: {action}", f"Freshness: {freshness}", f"Unavailable: {', '.join(missing) if missing else 'none'}"])
 
 async def answer_ops_question(client, question: str) -> tuple[str, dict]:
+    if not str(question or "").strip():
+        return _screen("Ask Ops AI", ["Usage: send <code>/ask your question</code>. Example: <code>/ask are there any stuck jobs?</code>"], "ask")
     q = (question or "").lower()
     facts: dict[str, Any] = {}
     if "incident" in q:
