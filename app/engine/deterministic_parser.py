@@ -340,7 +340,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     schedule_header_pages = 0
     rejected_schedule_rows = 0
     inherited_schedule_keys: list[str] | None = None
-    metadata: dict[str, Any] = {"end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
+    metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
+        "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
@@ -427,7 +428,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
             if page_no == 1 and page_offset == 0:
                 for key, pattern in {
                     "site_name": r"Project:\s*(.+)", "site_address": r"Site:\s*(.+)",
-                    "end_client_name": r"Client:\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
+                    "end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
                 }.items():
                     match = re.search(pattern, page_text, re.I)
                     if match:
