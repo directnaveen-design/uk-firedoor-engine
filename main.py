@@ -1884,9 +1884,19 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         status = normalize_status(d.get("status") or "fail")
         floor = str(d.get("floor") or "Unknown").strip() or "Unknown"
         rating = str(d.get("rating") or "Unknown").strip() or "Unknown"
-        findings = str(d.get("findings") or "").strip() or "Unspecified finding"
-        req_works = str(d.get("required_works") or "").strip() or findings
+        findings = str(d.get("findings") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or "Unspecified finding"
+        req_works = str(d.get("required_works") or d.get("proposed_action") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or findings
         raw_prio = str(d.get("priority_text") or "").strip()
+        pass_contradiction = status == "pass" and any(
+            text and not re.fullmatch(
+                r"(?i)(?:none|no defects?(?: found)?|no remedials?(?: required)?|compliant|n/?a|gaps? within tolerance|all good|satisfactory)[.!; ]*",
+                text.strip(),
+            )
+            for text in (findings if findings != "Unspecified finding" else "", req_works if req_works != "Unspecified finding" else "")
+        )
+        if pass_contradiction:
+            status = "fail"
+            processing_warnings.append(f"Door {raw_id.upper()}: PASS_STATUS_DEFECT_CONTRADICTION — substantive defect/notes text; forced unpriced HOLD.")
         prio, prio_note = (
             (raw_prio or "Not stated", "")
             if not PRODUCTION_AI_ENABLED
@@ -1901,6 +1911,11 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         # STRICT PRECEDENCE: Evaluate safety/excluded hold FIRST above pass and no_access
         excluded_flag, mixed_me_warn = is_excluded_door(status, findings, req_works)
         raw_materials, invalid_qty_flag, cs_conflict_flag = normalize_raw_materials(d, client_supplied)
+        if pass_contradiction:
+            raw_materials.append({
+                "part_code": "UNMAPPED", "qty": None,
+                "custom_description": "PASS status contradicts substantive defect/notes; QS review required",
+            })
         if cs_conflict_flag:
             client_supplied = False
         missing_categories = (
@@ -2843,9 +2858,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             models_used = sorted(models_used_set)
             first_chunk = chunk_results[0] if chunk_results else {}
-            end_client_name = str(first_chunk.get("end_client_name") or "").strip() or job.client_name
-            contractor_company = str(first_chunk.get("contractor_company") or "").strip() or job.client_name
-            site_name = str(first_chunk.get("site_name") or job.building_name or "Commercial Site").lstrip("–-— ").strip()
+            end_client_name = re.sub(r"^\s*[.:-–—]+\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
+            contractor_company = re.sub(r"^\s*[.:-–—]+\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
+            site_name = re.sub(r"^\s*[.:-–—]+\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
             extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
             report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
             display_date = extracted_survey_date or report_generated_at
@@ -2869,6 +2884,12 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = "; ".join(chunk_errors)
                 raise RuntimeError(f"Aborted due to invalid extraction schema: {'; '.join(chunk_errors)}")
             failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = process_extracted_doors(all_raw_doors)
+            # Client-facing schedule records are scrubbed before any generator receives them.
+            failed_doors = scrub_pii(failed_doors)
+            passed_doors = scrub_pii(passed_doors)
+            no_access_doors = scrub_pii(no_access_doors)
+            not_inspected_doors = scrub_pii(not_inspected_doors)
+            excluded_doors = scrub_pii(excluded_doors)
             customer_rate_rows, confirmed_profile = await fetch_customer_rate_card(client, job.customer_id)
             customer_pricing = apply_customer_rate_cards(failed_doors, customer_rate_rows, job.customer_id)
             pricing_rates_source = "profile_confirmed" if confirmed_profile else "missing"
