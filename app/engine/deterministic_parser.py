@@ -70,14 +70,14 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
     for pattern in measurement_patterns:
         for match in pattern.finditer(text):
             clause_start = max(
-                text.rfind(mark, 0, match.start()) for mark in (";", ".", ",", "\\n")
+                text.rfind(mark, 0, match.start()) for mark in (";", ".", ",")
             ) + 1
             clause_ends = [
                 position for mark in (";", ".", ",", "\\n")
                 if (position := text.find(mark, match.end())) >= 0
             ]
             clause = text[clause_start:min(clause_ends) if clause_ends else len(text)]
-            if re.search(r"(?i)\\b(?:within\\s+(?:the\\s+)?tolerance|compliant|within\\s+specification)\\b", clause):
+            if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|compliant|within\s+specification)\b", clause):
                 continue
             try:
                 measurement = float(match.group("number"))
