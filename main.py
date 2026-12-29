@@ -1889,7 +1889,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         raw_prio = str(d.get("priority_text") or "").strip()
         pass_contradiction = status == "pass" and any(
             text and not re.fullmatch(
-                r"(?i)(?:none|no defects?(?: found)?|no remedials?(?: required)?|compliant|n/?a|gaps? within tolerance|all good|satisfactory)[.!; ]*",
+                r"(?i)(?:none|no defects?(?: found)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action listed|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory)[.!; ]*",
                 text.strip(),
             )
             for text in (findings if findings != "Unspecified finding" else "", req_works if req_works != "Unspecified finding" else "")
