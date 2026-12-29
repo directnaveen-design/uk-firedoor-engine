@@ -342,7 +342,6 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     inherited_schedule_keys: list[str] | None = None
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
-        "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
             page_text = page.extract_text() or ""
