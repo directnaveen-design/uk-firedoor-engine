@@ -31,6 +31,18 @@ STAGE1_BOUNDARY_TEXT = (
     "and rates require review and written sign-off by the contractor's qualified QS before tender submission."
 )
 
+def stage1_boundary_text(jurisdiction: str | None = None) -> str:
+    """Return a jurisdiction-aware Stage 1 limitation without misapplying England-only legislation."""
+    value = re.sub(r"[^a-z]+", " ", str(jurisdiction or "England & Wales").casefold()).strip()
+    if value in {"scotland", "northern ireland", "ni", "wales"}:
+        return (
+            "Stage 1 Desktop Estimating Aid only. Not a physical fire-door inspection, Fire Risk Assessment (FRA), "
+            "BM TRADA/FIRAS certification, or statutory building/fire-safety compliance sign-off under the "
+            "applicable national framework. All schedules, quantities, and rates require review and written "
+            "sign-off by the contractor's qualified QS before tender submission."
+        )
+    return STAGE1_BOUNDARY_TEXT
+
 
 def _brand_operator_name() -> str:
     raw = safe_plain_text(os.getenv("BRAND_OPERATOR_NAME"), "")
@@ -461,7 +473,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash.row_dimensions[22].height = 34
 
     ws_dash.merge_cells("B26:C26")
-    ws_dash["B26"] = STAGE1_BOUNDARY_TEXT
+    ws_dash["B26"] = stage1_boundary_text(building_info.get("jurisdiction"))
     ws_dash["B26"].font = Font(name="Calibri", size=9, italic=True, color="475569")
     ws_dash["B26"].alignment = Alignment(wrap_text=True, vertical="top")
     ws_dash.row_dimensions[26].height = 54
@@ -876,7 +888,7 @@ class _NumberedCanvas(rl_canvas.Canvas):
         # Match the static tender-pack footer exactly: Line 1 is drawn above Line 2.
         self.saveState()
         width = self._pagesize[0]
-        footer_lines = simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(building_info.get("jurisdiction")), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
@@ -1200,7 +1212,7 @@ class _QRFooterCanvas(rl_canvas.Canvas):
         self.setAuthor(_brand_operator_name())
         self.setSubject("Survey-derived tender schedule for contractor QS review")
         width = self._pagesize[0]
-        footer_lines = simpleSplit(STAGE1_BOUNDARY_TEXT, "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(building_info.get("jurisdiction")), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
@@ -1398,7 +1410,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         schedule.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
     disclaimer_row = schedule.max_row + 2
     schedule.merge_cells(start_row=disclaimer_row, start_column=1, end_row=disclaimer_row, end_column=10)
-    schedule.cell(disclaimer_row, 1, STAGE1_BOUNDARY_TEXT)
+    schedule.cell(disclaimer_row, 1, stage1_boundary_text(building_info.get("jurisdiction")))
     schedule.cell(disclaimer_row, 1).font = Font(name="Calibri", size=9, italic=True, color="475569")
     schedule.cell(disclaimer_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
     schedule.row_dimensions[disclaimer_row].height = 60
