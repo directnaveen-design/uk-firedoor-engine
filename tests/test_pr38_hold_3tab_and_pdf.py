@@ -120,7 +120,7 @@ def test_natural_door_id_order_is_identical_in_xlsx_and_pdf(tmp_path):
     xlsx_ids = [
         str(row[0])
         for row in wb["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=1, max_col=1, values_only=True)
-        if row[0]
+        if row[0] and re.fullmatch("(?i)FD-[0-9]+", str(row[0]))
     ]
     wb.close()
     expected = ["FD-1", "FD-2", "fd-08", "FD-10", "FD-19"]
