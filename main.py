@@ -2861,8 +2861,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             end_client_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
             contractor_company = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
             site_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
-            contractor_company = re.sub(r"^\s*[.:-–—]+\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
-            site_name = re.sub(r"^\s*[.:-–—]+\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
             extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
             report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
             display_date = extracted_survey_date or report_generated_at
