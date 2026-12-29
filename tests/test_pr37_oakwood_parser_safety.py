@@ -1,6 +1,6 @@
 import pytest
 
-from app.engine.deterministic_parser import _door, _header_kind, _table_records
+from app.engine.deterministic_parser import _door, _header_kind, _table_records, parse_pdf_bytes
 from app.security.pii_scrubber import scrub_text
 import main
 
@@ -110,3 +110,39 @@ def test_unmapped_or_unquantified_actions_remain_unpriced(door_id, action):
     assert failed[0]["is_unmapped"] is True
     assert failed[0]["total_parts_gbp"] is None
     assert failed[0]["primary_unit_cost_gbp"] is None
+
+def test_clean_pass_and_no_access_statuses_are_preserved():
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors([
+        {"door_id": "FD-02", "status": "pass", "findings": "No defects found",
+         "required_works": "No remedial scope recorded", "rating": "FD30S"},
+        {"door_id": "FD-14", "status": "pass", "findings": "Compliant",
+         "required_works": "N/A", "rating": "FD30"},
+        {"door_id": "FD-03", "status": "no_access", "findings": "No access", "rating": "FD30S"},
+    ])
+    assert not failed
+    assert {row["door_id"] for row in passed} == {"FD-02", "FD-14"}
+    assert [row["door_id"] for row in no_access] == ["FD-03"]
+
+
+def test_pdf_site_and_client_end_user_metadata_are_cleaned():
+    import io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Table
+    from reportlab.lib.styles import getSampleStyleSheet
+
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4)
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("Door Schedule", styles["Normal"]),
+        Paragraph("Project: [TEST]. Oakwood House", styles["Normal"]),
+        Paragraph("Client / End-User: Example Estates", styles["Normal"]),
+        Table([
+            ["Door ID", "Status", "Defects / Remedials", "Door Type"],
+            ["FD-01", "PASS", "No defects found", "FD30S"],
+        ]),
+    ]
+    doc.build(story)
+    parsed = parse_pdf_bytes(output.getvalue())
+    assert parsed["site_name"] == "Oakwood House"
+    assert parsed["end_client_name"] == "Example Estates"
