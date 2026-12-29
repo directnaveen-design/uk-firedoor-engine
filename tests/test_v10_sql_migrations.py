@@ -90,3 +90,17 @@ def test_lease_functions_restrict_execution_to_service_role():
     ):
         assert f"revoke all on function public.{signature} from public, anon, authenticated" in sql
         assert f"grant execute on function public.{signature} to service_role" in sql
+
+
+def test_compliance_jobs_totals_migration_is_additive_and_non_negative():
+    migration = ROOT / "supabase" / "migrations" / "20261229_compliance_jobs_totals.sql"
+    assert migration.is_file(), f"Missing migration: {migration}"
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert "alter table public.compliance_jobs" in sql
+    for column in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp"):
+        assert f"add column if not exists {column} numeric(12,2)" in sql
+        assert f"check ({column} is null or {column} >= 0)" in sql
+    assert "notify pgrst, 'reload schema'" in sql
+    assert "enable row level security" not in sql
+    assert "create policy" not in sql
+    assert "drop policy" not in sql
