@@ -1405,24 +1405,38 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
     schedule.freeze_panes = "A7"
     schedule.auto_filter.ref = f"A6:J{max(6, disclaimer_row - 2)}"
 
-    # Tab 3 — explicit door-level unresolved work for QS action.
+    # Tab 3 — complete door-level triage plus all job-level HOLD/review reasons.
     actions.sheet_view.showGridLines = False
     actions.append(["Door ID", "Status", "Fire Rating", "Unresolved item / QS action", "Source Page"])
     action_rows = []
+    action_keys = set()
     defect_terms = ("defective", "damaged", "failed", "faulty", "missing", "disconnected", "not latch",
                     "not close", "broken", "cracked", "leak", "unserviceable", "out of tolerance")
+
+    def add_action(door_id, status, rating, reason, source_page="—"):
+        reason_text = safe_plain_text(reason, "")
+        door_text = safe_plain_text(door_id, "Unknown")
+        key = (door_text.casefold(), reason_text.casefold())
+        if not reason_text or key in action_keys:
+            return
+        action_keys.add(key)
+        action_rows.append([door_text, status, rating or "Not supplied", reason_text, source_page or "—"])
+
     for rec in records:
         door_id = safe_plain_text(rec.get("door_id"), "Unknown")
-        status = labels.get(str(rec.get("status") or "").lower(), "FAIL")
-        if status not in ("FAIL", "PASS"):
-            continue
+        raw_status = str(rec.get("status") or "").lower()
+        status = labels.get(raw_status, "REVIEW")
         rating = safe_plain_text(rec.get("rating"), "")
         materials = rec.get("materials") if isinstance(rec.get("materials"), list) else []
         findings = safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), "")
         action = safe_plain_text(rec.get("remedial_action") or rec.get("required_works"), "")
-        text_blob = " ".join([findings, action] + [safe_plain_text(m.get("part_needed") or m.get("custom_description"), "") for m in materials if isinstance(m, dict)])
+        text_blob = " ".join([findings, action] + [
+            safe_plain_text(m.get("part_needed") or m.get("custom_description"), "")
+            for m in materials if isinstance(m, dict)
+        ])
         low = text_blob.casefold()
         reasons_for_door = []
+
         if status == "FAIL" and (rec.get("is_unmapped") or any(isinstance(m, dict) and m.get("is_unmapped") for m in materials)):
             reasons_for_door.append("Unmapped material/specification — obtain customer-confirmed SKU or written trade specification.")
         if status == "FAIL" and not rating:
@@ -1433,10 +1447,45 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
             reasons_for_door.append("Bespoke doorset replacement — obtain project-specific competent trade specification and quotation.")
         if status == "PASS" and (rec.get("pass_defect_contradiction") or rec.get("status_contradiction") or any(term in low for term in defect_terms)):
             reasons_for_door.append("PASS status conflicts with recorded defect/action — reconcile survey status before release.")
+        if status == "EXCLUDED":
+            reasons_for_door.append("Excluded door — QS to confirm the exclusion is within the agreed fire-door scope; no remedial pricing.")
+        elif status == "NO ACCESS":
+            reasons_for_door.append("No access — arrange re-attendance/access and complete the required survey.")
+        elif status == "NOT INSPECTED":
+            reasons_for_door.append("Not inspected — arrange competent inspection; do not infer condition or remedial scope.")
+        elif status == "REVIEW":
+            reasons_for_door.append("Unrecognized or missing survey status — QS to reconcile the record before release.")
         if rec.get("requires_qs_review") and not reasons_for_door:
             reasons_for_door.append("Explicit QS review flag — resolve the recorded survey/commercial ambiguity.")
+
         for reason in reasons_for_door:
-            action_rows.append([door_id, status, rating or "Not supplied", reason, rec.get("source_page") or rec.get("page")])
+            add_action(door_id, status, rating, reason, rec.get("source_page") or rec.get("page"))
+
+    # Match the exact building-level sources used in QS_Review_Summary.
+    job_reasons = []
+    for key in ("review_reasons", "hold_reasons", "processing_warnings"):
+        value = building_info.get(key) or []
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, (list, tuple)):
+            job_reasons.extend(safe_plain_text(item, "") for item in value if safe_plain_text(item, ""))
+    if building_info.get("needs_review"):
+        job_reasons.append("Manual QS review is required before release.")
+    if building_info.get("hold_no_rate"):
+        job_reasons.append("No approved customer rate profile supplied; commercial output remains on hold.")
+
+    door_reason_text = [row[3].casefold() for row in action_rows]
+    for reason in dict.fromkeys(job_reasons):
+        normalized = safe_plain_text(reason, "")
+        if not normalized:
+            continue
+        if any(normalized.casefold() in existing or existing in normalized.casefold() for existing in door_reason_text):
+            continue
+        # Remove monetary values from free-text warnings while preserving the reason.
+        normalized = re.sub(r"(?i)(?:£|GBP\\s*)\\s*\\d[\\d,]*(?:\\.\\d{1,2})?", "[amount redacted]", normalized)
+        normalized = normalized.replace("£", "")
+        add_action("JOB-LEVEL", "HOLD / REVIEW", "", normalized, "—")
+
     if not action_rows:
         action_rows.append(["—", "CLEAR", "—", "No unpriced remedial actions required", "—"])
     for row in action_rows:
