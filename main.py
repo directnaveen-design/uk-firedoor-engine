@@ -1890,6 +1890,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
             findings if findings != "Unspecified finding" else "",
             req_works if req_works != "Unspecified finding" else "",
+            d.get("notes"), d.get("surveyor_notes"), d.get("inspector_notes"), d.get("site_notes"),
         )
         if pass_contradiction:
             status = "fail"
