@@ -107,7 +107,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
     proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
     benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
-    failure_signal_pattern = r"(?i)\b(?:defect(?:ive)?s?|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
+    failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
     pass_contradiction = status == "pass" and any(
         value and bool(re.search(failure_signal_pattern, value))
         or value and not re.search(benign_pass_pattern, value)
@@ -437,7 +437,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 }.items():
                     match = re.search(pattern, page_text, re.I | re.S)
                     if match:
-                        metadata[key] = re.sub(r"\s+", " ", re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", match.group(1).strip()))
+                        metadata[key] = re.sub(r"\s+", " ", re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", match.group(1).strip()))
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
