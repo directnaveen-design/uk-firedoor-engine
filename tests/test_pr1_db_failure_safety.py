@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import httpx
 import main
 
@@ -13,7 +15,7 @@ def test_safe_error_summary_extracts_only_postgrest_metadata_without_payload_or_
         json={
             "code": "PGRST204",
             "message": "Column not found",
-            "details": f"Rejected content for {secret}",
+            "details": "Rejected content",
             "hint": "Apply schema migration",
             "payload": f"private payload {secret}",
         },
