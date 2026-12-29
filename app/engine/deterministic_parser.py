@@ -24,11 +24,19 @@ _STATUS = {
 }
 
 
+def _clean_text(value: Any) -> str:
+    text = str(value or "").replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
+    text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    text = text.replace("•", "; ")
+    return re.sub(r"\s+", " ", text).strip(" ;")
+
+
 def _norm_header(value: Any) -> str:
     raw = str(value or "").strip().lower()
+    raw = raw.replace(chr(0xF0B7), " ").replace(chr(0xF0A7), " ")
+    raw = raw.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     raw = re.sub(r"(?<=[a-z])\s*\n\s*(?=[a-z])", "", raw)
     return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
-
 
 def _first(row: dict[str, Any], *names: str) -> Any:
     for name in names:
@@ -36,6 +44,50 @@ def _first(row: dict[str, Any], *names: str) -> Any:
         if value is not None and str(value).strip() != "":
             return value
     return None
+
+
+def has_pass_status_defect_contradiction(*values: Any) -> bool:
+    """Detect substantive defects or measured out-of-tolerance gaps in PASS notes only."""
+    text = " ".join(str(value or "") for value in values).strip()
+    if not text:
+        return False
+    failure_pattern = re.compile(
+        r"(?i)\b(?:fails?\s+to\s+(?:latch|close|seal)|not\s+(?:latching|closing|sealing)|"
+        r"does\s+not\s+(?:latch|close|seal)|disconnected|leaking|detached|"
+        r"cracked|damaged|split|broken|defective|faulty|failed|missing\s+"
+        r"(?:seals?|hinges?|glazing|closers?|ironmongery)|"
+        r"(?:seals?|hinges?|glazing|closers?|ironmongery)\s+(?:is\s+)?(?:missing|damaged|broken|detached|disconnected)|"
+        r"excessive\s+gap|oversized\s+gap|out[- ]of[- ]tolerance\s+gap|"
+        r"gap\s+(?:failed|excessive|oversized))\b"
+    )
+    if failure_pattern.search(text):
+        return True
+    measurement_patterns = (
+        re.compile(r"(?i)(?P<number>\d+(?:\.\d+)?)\s*mm\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)?\s*gap"),
+        re.compile(r"(?i)(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)\s*gap(?:\s*(?:of|=|:))?\s*(?P<number>\d+(?:\.\d+)?)\s*mm"),
+        re.compile(r"(?i)gap\s*(?:of|=|:)?\s*(?P<number>\d+(?:\.\d+)?)\s*mm(?:\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold))?"),
+    )
+    for pattern in measurement_patterns:
+        for match in pattern.finditer(text):
+            clause_start = max(
+                text.rfind(mark, 0, match.start()) for mark in (";", ".", ",")
+            ) + 1
+            clause_ends = [
+                position for mark in (";", ".", ",")
+                if (position := text.find(mark, match.end())) >= 0
+            ]
+            clause = text[clause_start:min(clause_ends) if clause_ends else len(text)]
+            if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|compliant|within\s+specification)\b", clause):
+                continue
+            try:
+                measurement = float(match.group("number"))
+            except (TypeError, ValueError):
+                continue
+            where = (match.groupdict().get("where") or "").lower()
+            threshold = 10.0 if where in {"bottom", "threshold"} else 4.0
+            if (measurement >= threshold) if threshold == 10.0 else (measurement > threshold):
+                return True
+    return False
 
 
 def _status(value: Any) -> str:
@@ -85,7 +137,7 @@ def _explicit_action_quantity(action: str) -> int | None:
 
 
 def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
-    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip()
+    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip().upper()
     if not _is_door_id(door_id):
         raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
     location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip()
@@ -93,11 +145,17 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         floor = str(_first(record, "floor", "level") or "").strip()
         room = str(_first(record, "room", "room_name", "area") or "").strip()
         location = " - ".join(part for part in (floor, room) if part)
-    findings = str(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defect", "notes") or "").strip()
+    findings = _clean_text(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defects_remedials", "defects_and_remedials", "defect_remedial", "defect", "surveyor_notes", "inspector_notes", "site_notes", "notes"))
     status = _status(_first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result"))
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
-    proposed_action = str(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action") or "").strip()
+    proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
+    pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
+        findings, proposed_action,
+        record.get("notes"), record.get("surveyor_notes"), record.get("inspector_notes"), record.get("site_notes"),
+    )
+    if pass_contradiction:
+        status = "fail"
     required = proposed_action
     hold_text = f"{findings} {required}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
@@ -120,8 +178,9 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         }]
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
-        "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
+        "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if any(key in record for key in ("rating", "fire_rating", "doorset_rating")) else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
         "status": status, "findings": findings, "proposed_action": proposed_action or None,
+        "_review_reason": "PASS_STATUS_DEFECT_CONTRADICTION" if pass_contradiction else None,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
         "est_time_minutes": minutes, "client_supplied": False, "materials": materials, "page": page or 1,
@@ -144,12 +203,12 @@ def _header_kind(value: Any) -> str:
         "location": "location", "floor": "floor", "room": "room",
         "rating": "rating", "fire_rating": "fire_rating", "findings": "findings",
         "observation": "observation", "observations": "observations", "defect": "defect",
-        "notes": "notes", "priority": "priority", "priority_text": "priority_text",
+        "notes": "notes", "surveyor_notes": "surveyor_notes", "inspector_notes": "inspector_notes", "site_notes": "site_notes", "defects_remedials": "defects_remedials", "defects_and_remedials": "defects_and_remedials", "defect_remedial": "defect_remedial", "priority": "priority", "priority_text": "priority_text",
         "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
         "quantity": "quantity", "qty": "qty",
         "level_location": "location", "observation_finding": "observation",
         "proposed_contractor_action": "proposed_action",
-        "door_type_marking": "fire_rating", "door_type": "fire_rating", "size_as_recorded": "size_recorded",
+        "door_type_marking": "door_type", "door_type": "door_type", "size_as_recorded": "size_recorded",
     }
     if key in aliases:
         return aliases[key]
@@ -254,21 +313,29 @@ def _normalise_pdf_cell(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
+    text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "-", text)
     text = re.sub(r"(?<=[A-Za-z]{7})\n(?=[a-z]{1,3}\b)", "", text)
     text = re.sub(r"\n+", " ", text)
     return re.sub(r"[ \t]+", " ", text).strip()
 
 
-def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
+def _table_records(table: list[list[Any]], inherited_keys: list[str] | None = None) -> list[dict[str, Any]] | None:
     if not table:
         return None
+    keys = None
+    start_index = 0
     for header_index, header in enumerate(table[:5]):
-        if not _is_schedule_header(header):
-            continue
-        keys = [_header_kind(cell) for cell in header]
+        if _is_schedule_header(header):
+            keys = [_header_kind(cell) for cell in header]
+            start_index = header_index + 1
+            break
+    if keys is None and inherited_keys and table and len(table[0]) >= len(inherited_keys):
+        keys = inherited_keys
+    if keys is not None:
         records = []
-        for values in table[header_index + 1:]:
+        for values in table[start_index:]:
             if not values or not any(v is not None and str(v).strip() for v in values):
                 continue
             text_fields = {"findings", "observation", "observations", "recorded_observation", "recorded_observations", "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action", "notes", "defect"}
@@ -317,6 +384,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     schedule_marker_pages = 0
     schedule_header_pages = 0
     rejected_schedule_rows = 0
+    inherited_schedule_keys: list[str] | None = None
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
@@ -343,11 +411,15 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
             page_has_schedule_header = False
             for table in tables:
-                records = _table_records(table)
+                has_header = any(_is_schedule_header(row) for row in table[:5])
+                records = _table_records(table, inherited_schedule_keys)
                 if records is None:
                     continue
                 page_has_schedule_header = True
-                schedule_header_pages += 1
+                if has_header:
+                    header_row = next(row for row in table[:5] if _is_schedule_header(row))
+                    inherited_schedule_keys = [_header_kind(cell) for cell in header_row]
+                    schedule_header_pages += 1
                 if not records:
                     reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
                 for row in records:
@@ -357,7 +429,10 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         reasons.append(f"{review_reason} Page {page_no}.")
                         continue
                     # A genuine single-door schedule row with an invalid status remains fatal.
-                    doors.append(_door(row, page_no + page_offset))
+                    parsed_door = _door(row, page_no + page_offset)
+                    if parsed_door.get("_review_reason"):
+                        reasons.append(f"{parsed_door['_review_reason']}: substantive defect/notes text on PASS door; manual review required.")
+                    doors.append(parsed_door)
             # Never let a coordinate heuristic override an explicitly detected but
             # ambiguous table schedule. Use it only when this page has no table header.
             if not page_has_schedule_header and page_text:
@@ -396,12 +471,14 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         }, page_no + page_offset))
             if page_no == 1 and page_offset == 0:
                 for key, pattern in {
-                    "site_name": r"Project:\s*(.+)", "site_address": r"Site:\s*(.+)",
-                    "end_client_name": r"Client:\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
+                    "site_name": r"Project:\s*(.*?)(?=\s+(?:Site:|Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "site_address": r"Site:\s*(.*?)(?=\s+(?:Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.*?)(?=\s+(?:Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "survey_date": r"Survey date:\s*(.*?)(?=\s+(?:Total door records:|Door Schedule|Door ID)|$)",
                 }.items():
-                    match = re.search(pattern, page_text, re.I)
+                    match = re.search(pattern, page_text, re.I | re.S)
                     if match:
-                        metadata[key] = match.group(1).strip()
+                        metadata[key] = re.sub(r"\s+", " ", re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", match.group(1).strip()))
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
