@@ -28,9 +28,11 @@ def test_door_id_summary_never_cuts_an_identifier_mid_token():
     door_ids = [f"FD-{number:02d}" for number in range(1, 20)]
     summary = summarize_door_ids(door_ids, max_items=18)
     assert "FD-18" in summary
-    assert "FD-19" in summary
+    assert "FD-19" not in summary
     assert "(+1 more)" in summary
-    assert not re.search(r"(?:^|,\s)FD(?:,|$)", summary)
+    full_summary = summarize_door_ids(door_ids, max_items=19)
+    assert "FD-19" in full_summary
+    assert not re.search(r"(?:^|,\s)FD(?:,|$)", summary + full_summary)
 
 
 def test_subject_wrapper_is_reduced_to_clean_building_name():
