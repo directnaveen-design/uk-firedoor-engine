@@ -73,7 +73,7 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
                 text.rfind(mark, 0, match.start()) for mark in (";", ".", ",")
             ) + 1
             clause_ends = [
-                position for mark in (";", ".", ",", "\\n")
+                position for mark in (";", ".", ",")
                 if (position := text.find(mark, match.end())) >= 0
             ]
             clause = text[clause_start:min(clause_ends) if clause_ends else len(text)]
