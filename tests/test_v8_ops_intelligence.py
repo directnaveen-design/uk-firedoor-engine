@@ -833,3 +833,21 @@ def test_webhook_shows_read_error_unverified_instead_of_empty_results(monkeypatc
     assert result == {"ok": True}
     assert sent and "Read error — result unverified" in sent[0]
     assert "No empty result was assumed" in sent[0]
+
+
+def test_queue_failed_uses_newest_first_legacy_order():
+    client = FakeReadClient([])
+    run(ops._query_jobs(client, "failed"))
+    legacy = next(call for call in client.calls if call[1].endswith("/compliance_jobs"))
+    assert legacy[2]["status"] == "eq.failed"
+    assert legacy[2]["order"] == "updated_at.desc"
+
+
+def test_queue_deadletter_queries_quarantined_newest_first():
+    rows = [{"job_id": f"dead-{i}", "status": "quarantined", "updated_at": f"2026-12-29T00:0{i}:00Z"} for i in range(7)]
+    client = FakeReadClient(rows)
+    text, _ = run(ops.resolve_screen(client, "queue", sub="deadletter", page=1))
+    call = next(call for call in client.calls if call[1].endswith("/compliance_jobs"))
+    assert call[2]["status"] == "eq.quarantined"
+    assert call[2]["order"] == "updated_at.desc"
+    assert text.count("•") == 2
