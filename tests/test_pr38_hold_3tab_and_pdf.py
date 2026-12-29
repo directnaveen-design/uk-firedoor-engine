@@ -83,6 +83,7 @@ def test_hold_workbook_has_exact_three_tabs_zero_formulas_and_no_currency(tmp_pa
         _record("FD-10", rating=""),
         _record("FD-11", quantity_unresolved=True),
         _record("FD-12", remedial_action="Bespoke complete doorset replacement required"),
+        _record("FD-13", status="fail", rating="FD30S", materials=[{"part_needed": "Approved closer", "qty": 1}]),
         _record("FD-15", status="pass", findings="Closer failed to latch; recorded as PASS", pass_defect_contradiction=True),
     ]
     info, xlsx, pdf, failed, excluded = _build(tmp_path, records)
@@ -125,7 +126,7 @@ def test_job_level_reasons_are_carried_to_actions_without_false_clean_placeholde
             "needs_review": False, "hold_no_rate": False,
             "review_reasons": ["Manual source reconciliation required."],
             "hold_reasons": ["Customer specification confirmation is outstanding."],
-            "processing_warnings": ["Source page classification requires QS review."],
+            "processing_warnings": ["Source page classification requires QS review; indicative cost £1,234.50 must be independently verified."],
         },
     )
     wb = openpyxl.load_workbook(xlsx, data_only=False)
@@ -136,6 +137,8 @@ def test_job_level_reasons_are_carried_to_actions_without_false_clean_placeholde
     for expected in ("Manual source reconciliation", "Customer specification confirmation",
                      "Source page classification"):
         assert expected in joined
+    assert "£" not in joined
+    assert "1,234.50" not in joined
     assert "No unpriced remedial actions required" not in joined
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     assert not any("£" in str(cell.value or "") for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
@@ -161,7 +164,7 @@ def test_all_non_pass_statuses_receive_qs_triage_rows_and_existing_defects_remai
     by_door = {}
     for row in actions:
         by_door.setdefault(row[0], []).append(str(row[3]))
-    for door_id in ("FD-09", "FD-10", "FD-11", "FD-12", "FD-15", "FD-20", "FD-21", "FD-22"):
+    for door_id in ("FD-09", "FD-10", "FD-11", "FD-12", "FD-13", "FD-15", "FD-20", "FD-21", "FD-22"):
         assert door_id in by_door
     assert any("exclusion" in value.lower() for value in by_door["FD-20"])
     assert any("re-attendance" in value.lower() or "access" in value.lower() for value in by_door["FD-21"])
