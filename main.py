@@ -2355,15 +2355,28 @@ def run_track1_client_output_audit(
     }
     try:
         workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
-        if workbook.sheetnames != ["Client_Tender_Schedule"]:
-            excel_errors.append("Client workbook is not a single-sheet client schedule.")
+        required_hold_sheets = ["QS_Review_Summary", "Client_Tender_Schedule", "QS_Unpriced_Actions"]
+        if workbook.sheetnames != required_hold_sheets:
+            excel_errors.append("Static HOLD workbook sheet order/names do not match the required three-tab structure.")
+        for required_sheet in required_hold_sheets:
+            if required_sheet not in workbook.sheetnames:
+                excel_errors.append(f"Static HOLD workbook is missing required tab: {required_sheet}.")
         for sheet in workbook.worksheets:
             for row in sheet.iter_rows():
                 for cell in row:
                     if cell.data_type == "f":
-                        excel_errors.append(f"Client workbook contains a formula at {sheet.title}!{cell.coordinate}.")
+                        excel_errors.append(f"Static HOLD workbook contains a formula at {sheet.title}!{cell.coordinate}.")
                     if getattr(cell, "hyperlink", None):
-                        excel_errors.append(f"Client workbook contains an external hyperlink at {cell.coordinate}.")
+                        excel_errors.append(f"Static HOLD workbook contains an external hyperlink at {sheet.title}!{cell.coordinate}.")
+                    if isinstance(cell.value, str) and "£" in cell.value:
+                        excel_errors.append(f"Static HOLD workbook contains a forbidden currency symbol at {sheet.title}!{cell.coordinate}.")
+        if "QS_Unpriced_Actions" in workbook.sheetnames:
+            action_sheet = workbook["QS_Unpriced_Actions"]
+            if not any(
+                any(cell.value not in (None, "") for cell in row)
+                for row in action_sheet.iter_rows(min_row=2)
+            ):
+                excel_errors.append("QS_Unpriced_Actions is empty; an explicit clean placeholder row is required.")
         values = [str(cell.value or "") for sheet in workbook.worksheets for row in sheet.iter_rows() for cell in row]
         joined = "\n".join(values)
         if "Indicative remedial action (for QS review)" not in joined:

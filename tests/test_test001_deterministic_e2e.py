@@ -251,7 +251,7 @@ def test_trial_client_files_are_watermarked_and_not_named_as_tender_pack(tmp_pat
     generate_client_tender_pack_pdf(building, str(pdf))
 
     wb = openpyxl.load_workbook(xlsx, data_only=True)
-    values = [str(cell.value or "") for row in wb.active.iter_rows() for cell in row]
+    values = [str(cell.value or "") for row in wb["Client_Tender_Schedule"].iter_rows() for cell in row]
     assert "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION" in values
     wb.close()
 

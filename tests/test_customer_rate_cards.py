@@ -132,7 +132,7 @@ def test_unmapped_proposed_action_survives_client_files(tmp_path):
     generate_client_tender_schedule(info, str(xlsx))
     generate_client_tender_pack_pdf(info, str(pdf))
     wb = openpyxl.load_workbook(xlsx, data_only=False)
-    values = [str(c.value or "") for row in wb.active.iter_rows() for c in row]
+    values = [str(c.value or "") for row in wb["Client_Tender_Schedule"].iter_rows() for c in row]
     assert any(action in value for value in values)
     wb.close()
     assert action in " ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
