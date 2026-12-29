@@ -29,7 +29,7 @@ import sentry_sdk
 from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
-from generators import (STAGE1_BOUNDARY_TEXT, stage1_boundary_text, generate_excel_pack, generate_prework_pdf,
+from generators import (stage1_boundary_text, generate_excel_pack, generate_prework_pdf,
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
 from app.engine.deterministic_parser import parse_source_bytes, has_pass_status_defect_contradiction
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
@@ -93,15 +93,17 @@ def extract_building_name(extracted_site: str | None, fallback_name: str | None,
         labelled = _clean_site_name_candidate(match.group(1))
         if labelled:
             return labelled
-    for candidate in (extracted_site, fallback_name):
-        cleaned = _clean_site_name_candidate(candidate)
-        if cleaned:
-            return cleaned
+    cleaned_extracted = _clean_site_name_candidate(extracted_site)
+    if cleaned_extracted:
+        return cleaned_extracted
     subject_match = re.search(r"(?im)^\s*subject\s*:\s*([^\r\n]+)", body)
     if subject_match:
-        cleaned = _clean_site_name_candidate(subject_match.group(1))
-        if cleaned:
-            return cleaned
+        cleaned_subject = _clean_site_name_candidate(subject_match.group(1))
+        if cleaned_subject:
+            return cleaned_subject
+    cleaned_fallback = _clean_site_name_candidate(fallback_name)
+    if cleaned_fallback:
+        return cleaned_fallback
     return "Commercial Site"
 
 
