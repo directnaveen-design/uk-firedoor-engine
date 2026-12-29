@@ -126,7 +126,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         }]
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
-        "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if _first(record, "rating", "fire_rating", "doorset_rating") is not None else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
+        "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if any(key in record for key in ("rating", "fire_rating", "doorset_rating")) else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
         "status": status, "findings": findings, "proposed_action": proposed_action or None,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
