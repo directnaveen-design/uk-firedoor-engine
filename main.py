@@ -554,15 +554,57 @@ async def _iter_file_chunks(file_obj, chunk_size: int = 65536):
 
 def safe_error_summary(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTPStatusError: HTTP {exc.response.status_code}"
+        response = exc.response
+        metadata = {"status_code": int(response.status_code)}
+        try:
+            payload = response.json()
+        except (ValueError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            for key in ("code", "message", "details", "hint"):
+                value = payload.get(key)
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    metadata[key] = redact_sensitive(str(value))[:300]
+        return json.dumps(metadata, ensure_ascii=True, separators=(",", ":"))[:1300]
     raw = redact_sensitive(str(exc or "")).strip()
-    # Avoid RuntimeError: RuntimeError: ... when an exception embeds its own type prefix.
     prefix = f"{type(exc).__name__}:"
     while raw.lower().startswith(prefix.lower()):
         raw = raw[len(prefix):].strip()
     if isinstance(exc, ValueError) and raw.startswith(("ZeroDoorsError:", "PDFValidationError:", "ScannedPDFError:", "SurveyValidationError:")):
         return raw[:250]
     return f"{type(exc).__name__}: {raw[:200]}"
+
+
+def is_permanent_db_write_error(exc: Exception, stage: str = "") -> bool:
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    response = exc.response
+    request = getattr(response, "request", None)
+    path = str(getattr(request, "url", "")).split("?", 1)[0]
+    if "/rest/v1/compliance_jobs" not in path and stage != "UPDATE_DB_COMPLETED":
+        return False
+    if response.status_code in {400, 422}:
+        return True
+    if response.status_code in {408, 429} or response.status_code >= 500:
+        return False
+    try:
+        payload = response.json()
+    except (ValueError, json.JSONDecodeError):
+        return False
+    code = str(payload.get("code") or "").upper() if isinstance(payload, dict) else ""
+    return code == "PGRST204" or code.startswith("22") or code.startswith("23")
+
+
+def safe_nonnegative_money(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount < 0:
+            return None
+        return float(amount.quantize(MONEY, rounding=ROUND_HALF_UP))
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return None
 
 
 def credit_status_for_balance(balance, credit_required: int = CREDIT_REQUIRED_PER_JOB) -> str | None:
@@ -926,7 +968,7 @@ async def stop_job_heartbeat(job_id: str):
 
 async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dict):
     body = dict(payload)
-    if body.get("status") in {"completed", "failed"}:
+    if body.get("status") in {"completed", "failed", "quarantined"}:
         await stop_job_heartbeat(job_id)
     body["updated_at"] = datetime.now(timezone.utc).isoformat()
     response = await client.patch(
@@ -937,6 +979,58 @@ async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dic
         timeout=30.0,
     )
     response.raise_for_status()
+
+
+async def persist_job_failure(client, job, stage: str, err_msg: str, permanent_db_failure: bool) -> bool:
+    """Persist one failure transition and issue the existing single Apps Script failure callback."""
+    if permanent_db_failure:
+        status_payload = {
+            "status": "quarantined",
+            "delivery_status": "callback_failed",
+            "error_message": f"[{stage}] {err_msg}"[:500],
+        }
+    else:
+        status_payload = {
+            "status": "failed",
+            "delivery_status": "pending_callback",
+            "error_message": f"[{stage}] {err_msg}"[:500],
+        }
+    try:
+        await update_job_status(client, job.job_id, status_payload)
+    except Exception as status_exc:
+        sentry_breadcrumb(
+            "Failure-state database PATCH failed",
+            category="pipeline.failure",
+            level="error",
+            data={
+                "status_error": safe_error_summary(status_exc)[:300],
+                "permanent_db_failure": permanent_db_failure,
+            },
+        )
+    failure_payload = {
+        "webhook_secret": WEBHOOK_SECRET,
+        "job_id": job.job_id,
+        "event_type": "job_failed",
+        "status": "failed",
+        "delivery_status": "pending_callback",
+        "release_required": True,
+        "gmail_thread_id": job.gmail_thread_id,
+        "sender_email": job.sender_email,
+        "error": f"[{stage}] {err_msg}"[:300],
+    }
+    try:
+        failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
+            client, failure_payload, attempts=3, timeout=30.0
+        )
+        await update_job_status(
+            client,
+            job.job_id,
+            {"delivery_status": "delivered" if failure_ok else "callback_failed"},
+        )
+        return bool(failure_ok)
+    except Exception as callback_exc:
+        sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
+        return False
 
 
 async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[bool, bool]:
@@ -3077,9 +3171,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "pdf_path": pdf_remote,
                 "output_pdf_sha256": b_info.get("output_pdf_sha256"),
                 "output_xlsx_sha256": b_info.get("output_xlsx_sha256"),
-                "net_total_gbp": priced_quote.get("net_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
-                "vat_total_gbp": priced_quote.get("vat_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
-                "gross_total_gbp": priced_quote.get("gross_total_gbp") if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "net_total_gbp": safe_nonnegative_money(priced_quote.get("net_total_gbp")) if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "vat_total_gbp": safe_nonnegative_money(priced_quote.get("vat_total_gbp")) if release_state == "READY" and not job.is_trial and priced_quote else None,
+                "gross_total_gbp": safe_nonnegative_money(priced_quote.get("gross_total_gbp")) if release_state == "READY" and not job.is_trial and priced_quote else None,
             }
             await update_job_status(client, job.job_id, {
                 "status": "completed",
@@ -3233,10 +3327,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     sentry_capture_exception(telegram_exc, stage="POST_CALLBACK_TELEGRAM")
                 return
             err_msg = safe_error_summary(exc)
-            _schedule_ops_alert(
-                "ENGINE_PIPELINE_CRASH", job_id=job.job_id, stage=stage, severity="CRITICAL",
-                summary=f"{err_msg}; location={current_location}; provider_trail={' ; '.join(provider_trail[-8:])}",
-            )
             sentry_capture_exception(exc, stage=stage)
             sentry_breadcrumb(
                 f"Job failed at stage {stage}",
@@ -3261,36 +3351,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
             except Exception as telegram_exc:
                 sentry_capture_exception(telegram_exc, stage="TELEGRAM_FAILURE_CARD")
-            try:
-                await update_job_status(client, job.job_id, {
-                    "status": "failed",
-                    "delivery_status": "pending_callback",
-                    "error_message": f"[{stage}] {err_msg}"[:500],
-                })
-            except Exception:
-                pass
-            try:
-                failure_payload = {
-                    "webhook_secret": WEBHOOK_SECRET,
-                    "job_id": job.job_id,
-                    "event_type": "job_failed",
-                    "status": "failed",
-                    "delivery_status": "pending_callback",
-                    "release_required": True,
-                    "gmail_thread_id": job.gmail_thread_id,
-                    "sender_email": job.sender_email,
-                    "error": f"[{stage}] {err_msg}"[:300],
-                }
-                failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
-                    client, failure_payload, attempts=3, timeout=30.0
-                )
-                await update_job_status(
-                    client,
-                    job.job_id,
-                    {"delivery_status": "delivered" if failure_ok else "callback_failed"},
-                )
-            except Exception as callback_exc:
-                sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
+            permanent_db_failure = is_permanent_db_write_error(exc, stage)
+            await persist_job_failure(client, job, stage, err_msg, permanent_db_failure)
         finally:
             await stop_job_heartbeat(job.job_id)
 
