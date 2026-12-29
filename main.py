@@ -966,7 +966,7 @@ async def stop_job_heartbeat(job_id: str):
 
 async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dict):
     body = dict(payload)
-    if body.get("status") in {"completed", "failed"}:
+    if body.get("status") in {"completed", "failed", "quarantined"}:
         await stop_job_heartbeat(job_id)
     body["updated_at"] = datetime.now(timezone.utc).isoformat()
     response = await client.patch(
@@ -977,6 +977,58 @@ async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dic
         timeout=30.0,
     )
     response.raise_for_status()
+
+
+async def persist_job_failure(client, job, stage: str, err_msg: str, permanent_db_failure: bool) -> bool:
+    """Persist one failure transition and issue the existing single Apps Script failure callback."""
+    if permanent_db_failure:
+        status_payload = {
+            "status": "quarantined",
+            "delivery_status": "callback_failed",
+            "error_message": f"[{stage}] {err_msg}"[:500],
+        }
+    else:
+        status_payload = {
+            "status": "failed",
+            "delivery_status": "pending_callback",
+            "error_message": f"[{stage}] {err_msg}"[:500],
+        }
+    try:
+        await update_job_status(client, job.job_id, status_payload)
+    except Exception as status_exc:
+        sentry_breadcrumb(
+            "Failure-state database PATCH failed",
+            category="pipeline.failure",
+            level="error",
+            data={
+                "status_error": safe_error_summary(status_exc)[:300],
+                "permanent_db_failure": permanent_db_failure,
+            },
+        )
+    failure_payload = {
+        "webhook_secret": WEBHOOK_SECRET,
+        "job_id": job.job_id,
+        "event_type": "job_failed",
+        "status": "failed",
+        "delivery_status": "pending_callback",
+        "release_required": True,
+        "gmail_thread_id": job.gmail_thread_id,
+        "sender_email": job.sender_email,
+        "error": f"[{stage}] {err_msg}"[:300],
+    }
+    try:
+        failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
+            client, failure_payload, attempts=3, timeout=30.0
+        )
+        await update_job_status(
+            client,
+            job.job_id,
+            {"delivery_status": "delivered" if failure_ok else "callback_failed"},
+        )
+        return bool(failure_ok)
+    except Exception as callback_exc:
+        sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
+        return False
 
 
 async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[bool, bool]:
@@ -3302,49 +3354,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             except Exception as telegram_exc:
                 sentry_capture_exception(telegram_exc, stage="TELEGRAM_FAILURE_CARD")
             permanent_db_failure = is_permanent_db_write_error(exc, stage)
-            try:
-                if permanent_db_failure:
-                    await update_job_status(client, job.job_id, {
-                        "status": "quarantined",
-                        "delivery_status": "callback_failed",
-                        "error_message": f"[{stage}] {err_msg}"[:500],
-                    })
-                else:
-                    await update_job_status(client, job.job_id, {
-                        "status": "failed",
-                        "delivery_status": "pending_callback",
-                        "error_message": f"[{stage}] {err_msg}"[:500],
-                    })
-            except Exception as status_exc:
-                status_summary = safe_error_summary(status_exc)
-                sentry_breadcrumb(
-                    "Failure-state database PATCH failed",
-                    category="pipeline.failure",
-                    level="error",
-                    data={"status_error": status_summary[:300], "permanent_db_failure": permanent_db_failure},
-                )
-            try:
-                failure_payload = {
-                    "webhook_secret": WEBHOOK_SECRET,
-                    "job_id": job.job_id,
-                    "event_type": "job_failed",
-                    "status": "failed",
-                    "delivery_status": "pending_callback",
-                    "release_required": True,
-                    "gmail_thread_id": job.gmail_thread_id,
-                    "sender_email": job.sender_email,
-                    "error": f"[{stage}] {err_msg}"[:300],
-                }
-                failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
-                    client, failure_payload, attempts=3, timeout=30.0
-                )
-                await update_job_status(
-                    client,
-                    job.job_id,
-                    {"delivery_status": "delivered" if failure_ok else "callback_failed"},
-                )
-            except Exception as callback_exc:
-                sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
+            await persist_job_failure(client, job, stage, err_msg, permanent_db_failure)
         finally:
             await stop_job_heartbeat(job.job_id)
 
