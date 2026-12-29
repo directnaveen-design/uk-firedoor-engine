@@ -106,8 +106,8 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
     proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
-    benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
-    failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
+    benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial defect recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
+    failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )(?<!no remedial )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
     pass_contradiction = status == "pass" and any(
         value and bool(re.search(failure_signal_pattern, value))
         or value and not re.search(benign_pass_pattern, value)
