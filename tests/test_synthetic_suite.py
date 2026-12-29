@@ -412,7 +412,7 @@ def test_012_track1_default_emits_only_two_static_client_files(tmp_path):
     assert formula_cells == []
     sheet_text = "\n".join(
         str(cell.value or "")
-        for row in workbook.active.iter_rows()
+        for row in workbook["Client_Tender_Schedule"].iter_rows()
         for cell in row
     )
     pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(client_pdf)).pages)
