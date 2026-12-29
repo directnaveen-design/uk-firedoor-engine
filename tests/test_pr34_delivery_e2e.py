@@ -242,7 +242,7 @@ def test_pipeline_unmapped_customer_uploads_only_static_unpriced_hold_pack(monke
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
     assert wb.sheetnames == ["QS_Review_Summary", "Client_Tender_Schedule", "QS_Unpriced_Actions"]
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
-    assert any("Replace closer" in str(cell.value) for row in wb.active.iter_rows() for cell in row)
+    assert any("Replace closer" in str(cell.value) for row in wb["Client_Tender_Schedule"].iter_rows() for cell in row)
     wb.close()
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages).split())
     assert "UNMAPPED — spec required" in pdf_text and "Replace closer" in pdf_text
