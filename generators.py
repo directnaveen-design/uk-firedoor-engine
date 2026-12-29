@@ -56,23 +56,20 @@ def build_tally_link(building: str, door_id: str, defect: str) -> str:
 
 
 def safe_plain_text(val, default: str = "") -> str:
-    """Normalize plain display text and remove only an Excel escape apostrophe."""
+    """Normalize control chars, stray HTML entity semicolons, and whitespace."""
     if val is None:
         return default
     s = _CTRL_RE.sub(" ", str(val)).strip()
-    s = re.sub(r"\b(R&D|M&E);", r"\1", s)
-    if len(s) > 1 and s[0] == "'" and s[1] in _FORMULA_PREFIXES:
-        s = s[1:]
+    s = re.sub(r"\\b(R&D|M&E);", r"\\1", s)
     return s if s else default
 
 
-def natural_door_id_sort_key(value) -> tuple:
-    """Case-insensitive natural sort key for mixed and unpadded door identifiers."""
-    return tuple(
-        (1, int(token)) if token.isdigit() else (0, token.casefold())
-        for token in re.split(r"(\d+)", safe_plain_text(value, ""))
-        if token
-    )
+def safe_pdf_display_text(val, default: str = "") -> str:
+    """Remove only a single Excel escape apostrophe before a formula prefix for PDF display."""
+    s = safe_plain_text(val, default)
+    if len(s) > 1 and s[0] == "'" and s[1] in _FORMULA_PREFIXES:
+        s = s[1:]
+    return s
 
 def safe_excel_text(val, default: str = "") -> str:
     """Sanitize control chars and neutralize Excel formula / DDE injection."""
@@ -1283,6 +1280,27 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         reasons.append("Manual QS review is required before release.")
     if building_info.get("hold_no_rate"):
         reasons.append("No approved customer rate profile supplied; commercial output remains on hold.")
+    for rec in records:
+        door_id = safe_plain_text(rec.get("door_id"), "Unknown")
+        status = str(rec.get("status") or "").lower()
+        rating = safe_plain_text(rec.get("rating"), "")
+        materials = rec.get("materials") if isinstance(rec.get("materials"), list) else []
+        findings = safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), "")
+        action = safe_plain_text(rec.get("remedial_action") or rec.get("required_works"), "")
+        blob = " ".join([findings, action] + [
+            safe_plain_text(m.get("part_needed") or m.get("custom_description"), "")
+            for m in materials if isinstance(m, dict)
+        ]).casefold()
+        if status == "fail" and (rec.get("is_unmapped") or any(isinstance(m, dict) and m.get("is_unmapped") for m in materials)):
+            reasons.append(f"Door {door_id}: unmapped material/specification requires customer-confirmed mapping.")
+        if status == "fail" and not rating:
+            reasons.append(f"Door {door_id}: fire rating is missing and requires competent confirmation.")
+        if status == "fail" and (rec.get("quantity_unresolved") or rec.get("unquantified_scope") or any(isinstance(m, dict) and m.get("qty") in (None, "", 0, "0") for m in materials)):
+            reasons.append(f"Door {door_id}: remedial scope/quantity remains unquantified.")
+        if status == "fail" and any(term in blob for term in ("bespoke", "doorset replacement", "replace complete doorset", "specialist doorset")):
+            reasons.append(f"Door {door_id}: bespoke doorset replacement requires a project-specific specification.")
+        if status == "pass" and (rec.get("pass_defect_contradiction") or rec.get("status_contradiction") or any(term in blob for term in ("defect", "damaged", "failed", "fault", "disconnected", "not latch", "broken", "cracked"))):
+            reasons.append(f"Door {door_id}: PASS status conflicts with recorded defect/action and must be reconciled.")
     reasons = list(dict.fromkeys(reasons))
     if not reasons:
         reasons = ["Static non-priced HOLD review; verify unresolved door-level actions below."]
@@ -1460,7 +1478,7 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
             action = "No remedial action recorded"
         rows.append([
             safe_plain_text(rec.get("door_id"), "Unknown"),
-            safe_plain_text(rec.get("floor") or rec.get("location"), "Not supplied"),
+            safe_pdf_display_text(rec.get("floor") or rec.get("location"), "Not supplied"),
             safe_plain_text(rec.get("rating"), "Not supplied"),
             status,
             safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
