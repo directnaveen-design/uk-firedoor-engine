@@ -76,7 +76,7 @@ def natural_door_id_sort_key(value) -> tuple:
     """Case-insensitive natural sort key for mixed and unpadded door identifiers."""
     return tuple(
         (1, int(token)) if token.isdigit() else (0, token.casefold())
-        for token in re.split(r"(\\d+)", safe_plain_text(value, ""))
+        for token in re.split(r"(\d+)", safe_plain_text(value, ""))
         if token
     )
 
