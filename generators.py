@@ -1308,7 +1308,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
             reasons.append(f"Door {door_id}: remedial scope/quantity remains unquantified.")
         if status == "fail" and any(term in blob for term in ("bespoke", "doorset replacement", "replace complete doorset", "specialist doorset")):
             reasons.append(f"Door {door_id}: bespoke doorset replacement requires a project-specific specification.")
-        if status == "pass" and (rec.get("pass_defect_contradiction") or rec.get("status_contradiction") or any(term in blob for term in ("defect", "damaged", "failed", "fault", "disconnected", "not latch", "broken", "cracked"))):
+        if status == "pass" and (rec.get("pass_defect_contradiction") or rec.get("status_contradiction") or any(term in blob for term in ("defective", "damaged", "failed", "faulty", "disconnected", "not latch", "broken", "cracked"))):
             reasons.append(f"Door {door_id}: PASS status conflicts with recorded defect/action and must be reconciled.")
     reasons = list(dict.fromkeys(reasons))
     if not reasons:
@@ -1409,7 +1409,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
     actions.sheet_view.showGridLines = False
     actions.append(["Door ID", "Status", "Fire Rating", "Unresolved item / QS action", "Source Page"])
     action_rows = []
-    defect_terms = ("defect", "damaged", "failed", "fault", "missing", "disconnected", "not latch",
+    defect_terms = ("defective", "damaged", "failed", "faulty", "missing", "disconnected", "not latch",
                     "not close", "broken", "cracked", "leak", "unserviceable", "out of tolerance")
     for rec in records:
         door_id = safe_plain_text(rec.get("door_id"), "Unknown")
