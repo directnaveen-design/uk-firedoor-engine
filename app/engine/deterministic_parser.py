@@ -25,21 +25,16 @@ _STATUS = {
 
 
 def _clean_text(value: Any) -> str:
-    text = str(value or "")
-    text = text.replace("\\uf0b7", "•").replace("\\uf0a7", "•")
+    text = str(value or "").replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
     text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = text.replace("•", "; ")
-    return re.sub(r"\\s+", " ", text).strip(" ;")
+    return re.sub(r"\s+", " ", text).strip(" ;")
 
 
 def _norm_header(value: Any) -> str:
     raw = _clean_text(value).lower()
-    raw = re.sub(r"(?<=[a-z])\\s*\\n\\s*(?=[a-z])", "", raw)
-    return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
-    raw = str(value or "").strip().lower()
     raw = re.sub(r"(?<=[a-z])\s*\n\s*(?=[a-z])", "", raw)
     return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
-
 
 def _first(row: dict[str, Any], *names: str) -> Any:
     for name in names:
@@ -131,7 +126,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         }]
     return {
         "door_id": door_id, "floor": location or None, "location": location or None,
-        "rating": str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip() or None,
+        "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if _first(record, "rating", "fire_rating", "doorset_rating") is not None else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
         "status": status, "findings": findings, "proposed_action": proposed_action or None,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
