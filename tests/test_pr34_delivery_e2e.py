@@ -240,7 +240,7 @@ def test_pipeline_unmapped_customer_uploads_only_static_unpriced_hold_pack(monke
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
-    assert wb.sheetnames == ["Client_Tender_Schedule"]
+    assert wb.sheetnames == ["QS_Review_Summary", "Client_Tender_Schedule", "QS_Unpriced_Actions"]
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     assert any("Replace closer" in str(cell.value) for row in wb.active.iter_rows() for cell in row)
     wb.close()
@@ -259,7 +259,7 @@ def test_pipeline_discards_priced_bytes_and_uploads_static_hold_after_xray_failu
     xlsx = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_SCHEDULE_v1.xlsx"]
     pdf = _FakeClient.uploads["fd_pr34e2e001/fd_pr34e2e001_CLIENT_TENDER_PACK_v1.pdf"]
     wb = openpyxl.load_workbook(io.BytesIO(xlsx), data_only=False)
-    assert wb.sheetnames == ["Client_Tender_Schedule"]
+    assert wb.sheetnames == ["QS_Review_Summary", "Client_Tender_Schedule", "QS_Unpriced_Actions"]
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     wb.close()
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages).split())
