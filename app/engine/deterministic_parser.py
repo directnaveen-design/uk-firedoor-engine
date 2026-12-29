@@ -104,6 +104,14 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
     proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
+    contradiction_text = " ".join(value for value in (findings, proposed_action) if value).strip()
+    benign_pass = re.fullmatch(
+        r"(?i)(?:none|no defects?(?: found)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action listed|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory)[.!; ]*",
+        contradiction_text,
+    )
+    pass_contradiction = status == "pass" and bool(contradiction_text) and not benign_pass
+    if pass_contradiction:
+        status = "fail"
     required = proposed_action
     hold_text = f"{findings} {required}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
@@ -128,6 +136,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         "door_id": door_id, "floor": location or None, "location": location or None,
         "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if any(key in record for key in ("rating", "fire_rating", "doorset_rating")) else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
         "status": status, "findings": findings, "proposed_action": proposed_action or None,
+        "_review_reason": "PASS_STATUS_DEFECT_CONTRADICTION" if pass_contradiction else None,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
         "est_time_minutes": minutes, "client_supplied": False, "materials": materials, "page": page or 1,
@@ -374,7 +383,10 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         reasons.append(f"{review_reason} Page {page_no}.")
                         continue
                     # A genuine single-door schedule row with an invalid status remains fatal.
-                    doors.append(_door(row, page_no + page_offset))
+                    parsed_door = _door(row, page_no + page_offset)
+                    if parsed_door.get("_review_reason"):
+                        reasons.append(f"{parsed_door['_review_reason']}: substantive defect/notes text on PASS door; manual review required.")
+                    doors.append(parsed_door)
             # Never let a coordinate heuristic override an explicitly detected but
             # ambiguous table schedule. Use it only when this page has no table header.
             if not page_has_schedule_header and page_text:
