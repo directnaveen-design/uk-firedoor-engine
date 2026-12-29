@@ -1909,7 +1909,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         # STRICT PRECEDENCE: Evaluate safety/excluded hold FIRST above pass and no_access
         excluded_flag, mixed_me_warn = is_excluded_door(status, findings, req_works)
         raw_materials, invalid_qty_flag, cs_conflict_flag = normalize_raw_materials(d, client_supplied)
-        if rating.strip().lower() in {"", "unknown", "none", "n/a", "na"}:
+        if rating.strip().lower() in {"", "unknown", "none", "n/a", "na"} and not client_supplied:
             raw_materials.append({
                 "part_code": "UNMAPPED", "qty": None,
                 "custom_description": "Fire rating not supplied; verify source schedule before quoting",
