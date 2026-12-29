@@ -62,9 +62,6 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
     )
     if failure_pattern.search(text):
         return True
-    if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|compliant|within\s+specification)\b", text):
-        return False
-
     measurement_patterns = (
         re.compile(r"(?i)(?P<number>\d+(?:\.\d+)?)\s*mm\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)?\s*gap"),
         re.compile(r"(?i)(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)\s*gap(?:\s*(?:of|=|:))?\s*(?P<number>\d+(?:\.\d+)?)\s*mm"),
@@ -72,6 +69,16 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
     )
     for pattern in measurement_patterns:
         for match in pattern.finditer(text):
+            clause_start = max(
+                text.rfind(mark, 0, match.start()) for mark in (";", ".", ",", "\\n")
+            ) + 1
+            clause_ends = [
+                position for mark in (";", ".", ",", "\\n")
+                if (position := text.find(mark, match.end())) >= 0
+            ]
+            clause = text[clause_start:min(clause_ends) if clause_ends else len(text)]
+            if re.search(r"(?i)\\b(?:within\\s+(?:the\\s+)?tolerance|compliant|within\\s+specification)\\b", clause):
+                continue
             try:
                 measurement = float(match.group("number"))
             except (TypeError, ValueError):
