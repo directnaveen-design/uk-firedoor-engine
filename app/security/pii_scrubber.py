@@ -7,8 +7,8 @@ from urllib.parse import urlsplit, urlunsplit
 EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
 POSTCODE_RE = re.compile(r"(?i)\b(?:GIR\s?0AA|(?:[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}))\b")
 PHONE_RE = re.compile(r"(?<!\w)(?:\+44\s?\(?0?\)?|0)(?:[\s().-]?\d){9,10}(?!\w)")
-RESIDENT_LABEL_RE = re.compile(r"(?i)\\b((?:resident|occupant|tenant|patient|service user)\\s*[:=-]\\s*)[A-Z][A-Za-z’' -]{1,60}")
-RESIDENT_TITLE_RE = re.compile(r"\\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\\.?\\s+[A-Z][a-z]+(?:[’'-][A-Z]?[a-z]+)?(?:\\s+[A-Z][a-z]+(?:[’'-][A-Z]?[a-z]+)?){0,2}\\b")
+RESIDENT_LABEL_RE = re.compile(r"(?i)\b((?:resident|occupant|tenant|patient|service user)\s*[:=-]\s*)[A-Z][A-Za-z’' -]{1,60}")
+RESIDENT_TITLE_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Miss|Mx|Dr)\.?\s+[A-Z][a-z]+(?:[’'-][A-Z]?[a-z]+)?(?:\s+[A-Z][a-z]+(?:[’'-][A-Z]?[a-z]+)?){0,2}\b")
 SENSITIVE_CONTEXT_RE = re.compile(r"(?i)\b(?:dementia|elderly|wheelchair(?:[- ]bound)?|alzheimer(?:'s)?|disabled resident|mobility impairment|medical condition|vulnerab(?:le|ility))\b")
 SECRET_PATTERNS = (
     re.compile(r"\bsb_secret_[A-Za-z0-9_-]+\b"),
