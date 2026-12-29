@@ -109,7 +109,7 @@ def test_unmapped_or_unquantified_actions_remain_unpriced(door_id, action):
     assert len(failed) == 1
     assert failed[0]["is_unmapped"] is True
     assert failed[0]["total_parts_gbp"] is None
-    assert failed[0]["primary_unit_cost_gbp"] is None
+    assert failed[0]["unit_cost_gbp"] is None
 
 def test_clean_pass_and_no_access_statuses_are_preserved():
     failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors([
