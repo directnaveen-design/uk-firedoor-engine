@@ -38,6 +38,7 @@ def scrub_text(value: str) -> str:
     text = POSTCODE_RE.sub("[REDACTED_POSTCODE]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)
     text = RESIDENT_LABEL_RE.sub(r"\1[REDACTED_PERSON]", text)
+    text = RESIDENT_TITLE_RE.sub("[REDACTED_PERSON]", text)
     text = SENSITIVE_CONTEXT_RE.sub("[REDACTED_SENSITIVE_CONTEXT]", text)
     for pattern in SECRET_PATTERNS:
         text = pattern.sub("[REDACTED_SECRET]", text)
