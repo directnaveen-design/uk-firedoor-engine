@@ -868,7 +868,8 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 class _NumberedCanvas(rl_canvas.Canvas):
     """Adds 'Page X of Y' footer to every page of the pre-work PDF."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, jurisdiction=None, **kwargs):
+        self._jurisdiction = jurisdiction
         super().__init__(*args, **kwargs)
         self._saved_page_states = []
 
@@ -888,7 +889,7 @@ class _NumberedCanvas(rl_canvas.Canvas):
         # Match the static tender-pack footer exactly: Line 1 is drawn above Line 2.
         self.saveState()
         width = self._pagesize[0]
-        footer_lines = simpleSplit(stage1_boundary_text(building_info.get("jurisdiction")), "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(self._jurisdiction), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
@@ -1184,13 +1185,14 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
             sub_style,
         ),
     ])
-    doc.build(elements, canvasmaker=_NumberedCanvas)
+    doc.build(elements, canvasmaker=lambda *args, **kwargs: _NumberedCanvas(*args, jurisdiction=building_info.get("jurisdiction"), **kwargs))
 
 
 
 class _QRFooterCanvas(rl_canvas.Canvas):
     """White-label Stage 1 footer and job/output-hash QR code."""
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, jurisdiction=None, **kwargs):
+        self._jurisdiction = jurisdiction
         super().__init__(*args, **kwargs)
         self._states = []
 
@@ -1212,7 +1214,7 @@ class _QRFooterCanvas(rl_canvas.Canvas):
         self.setAuthor(_brand_operator_name())
         self.setSubject("Survey-derived tender schedule for contractor QS review")
         width = self._pagesize[0]
-        footer_lines = simpleSplit(stage1_boundary_text(building_info.get("jurisdiction")), "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(self._jurisdiction), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
@@ -1612,4 +1614,4 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
         canv.drawCentredString(0, 0, "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION")
         canv.restoreState()
 
-    doc.build(flow, onFirstPage=sample_watermark, onLaterPages=sample_watermark, canvasmaker=_QRFooterCanvas)
+    doc.build(flow, onFirstPage=sample_watermark, onLaterPages=sample_watermark, canvasmaker=lambda *args, **kwargs: _QRFooterCanvas(*args, jurisdiction=building_info.get("jurisdiction"), **kwargs))
