@@ -71,6 +71,15 @@ def safe_pdf_display_text(val, default: str = "") -> str:
         s = s[1:]
     return s
 
+
+def natural_door_id_sort_key(value) -> tuple:
+    """Case-insensitive natural sort key for mixed and unpadded door identifiers."""
+    return tuple(
+        (1, int(token)) if token.isdigit() else (0, token.casefold())
+        for token in re.split(r"(\\d+)", safe_plain_text(value, ""))
+        if token
+    )
+
 def safe_excel_text(val, default: str = "") -> str:
     """Sanitize control chars and neutralize Excel formula / DDE injection."""
     s = safe_plain_text(val, default)
