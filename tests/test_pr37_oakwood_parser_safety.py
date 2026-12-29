@@ -58,11 +58,11 @@ def test_continuation_table_reuses_verified_header_map():
 
 
 def test_recursive_scrubber_preserves_door_id_rating_and_standards():
-    raw = "FD-04 FD30S BS 8214:2026 EN 1634-1 Mrs. Alex Sample; 07700 900123; +44 7700 900123; elderly resident uses wheelchair. Flat 4 Entrance; Ground Floor Lobby; Boiler Room; Stairwell Core A; Oakwood Court."
+    raw = "FD-04 FD30S BS 8214:2026 EN 1634-1 Mrs. Alex Sample; Dr Robin McKay; 07700 900123; +44 7700 900123; elderly resident uses wheelchair. Flat 4 Entrance; Ground Floor Lobby; Boiler Room; Stairwell Core A; Oakwood Court."
     safe = scrub_text(raw)
     assert "FD-04" in safe and "FD30S" in safe
     assert "BS 8214:2026" in safe and "EN 1634-1" in safe
-    assert "Alex Sample" not in safe
+    assert "Alex Sample" not in safe and "Robin McKay" not in safe
     assert "07700" not in safe and "+44 7700" not in safe
     assert "elderly" not in safe and "wheelchair" not in safe
     for location in ("Flat 4 Entrance", "Ground Floor Lobby", "Boiler Room", "Stairwell Core A", "Oakwood Court"):
