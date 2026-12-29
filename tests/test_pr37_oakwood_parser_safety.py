@@ -105,6 +105,8 @@ def test_pass_gap_measurements_are_context_sensitive():
     assert has_pass_status_defect_contradiction("9mm top gap")
     assert has_pass_status_defect_contradiction("10mm bottom gap")
     assert not has_pass_status_defect_contradiction("9mm bottom gap")
+    assert not has_pass_status_defect_contradiction("9mm top gap within tolerance")
+    assert has_pass_status_defect_contradiction("None - compliant to BS 8214:2026; 9mm top gap")
 
 
 def test_parser_pass_contradiction_is_reviewed_but_clean_pass_is_not():
