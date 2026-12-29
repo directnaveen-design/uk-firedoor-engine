@@ -1888,7 +1888,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         req_works = str(d.get("required_works") or d.get("proposed_action") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or findings
         raw_prio = str(d.get("priority_text") or "").strip()
         benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
-        failure_signal_pattern = r"(?i)\b(?:defect(?:ive)?s?|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
+        failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
         pass_contradiction = status == "pass" and any(
             text and (bool(re.search(failure_signal_pattern, text)) or not re.search(benign_pass_pattern, text))
             for text in (findings if findings != "Unspecified finding" else "", req_works if req_works != "Unspecified finding" else "")
@@ -2857,9 +2857,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             models_used = sorted(models_used_set)
             first_chunk = chunk_results[0] if chunk_results else {}
-            end_client_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
-            contractor_company = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
-            site_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
+            end_client_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
+            contractor_company = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
+            site_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("site_name") or job.building_name or "Commercial Site").strip()) or "Commercial Site"
             extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
             report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
             display_date = extracted_survey_date or report_generated_at
