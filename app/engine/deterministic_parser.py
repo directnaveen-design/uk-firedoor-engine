@@ -266,15 +266,21 @@ def _normalise_pdf_cell(value: Any) -> Any:
     return re.sub(r"[ \t]+", " ", text).strip()
 
 
-def _table_records(table: list[list[Any]]) -> list[dict[str, Any]] | None:
+def _table_records(table: list[list[Any]], inherited_keys: list[str] | None = None) -> list[dict[str, Any]] | None:
     if not table:
         return None
+    keys = None
+    start_index = 0
     for header_index, header in enumerate(table[:5]):
-        if not _is_schedule_header(header):
-            continue
-        keys = [_header_kind(cell) for cell in header]
+        if _is_schedule_header(header):
+            keys = [_header_kind(cell) for cell in header]
+            start_index = header_index + 1
+            break
+    if keys is None and inherited_keys and table and len(table[0]) >= len(inherited_keys):
+        keys = inherited_keys
+    if keys is not None:
         records = []
-        for values in table[header_index + 1:]:
+        for values in table[start_index:]:
             if not values or not any(v is not None and str(v).strip() for v in values):
                 continue
             text_fields = {"findings", "observation", "observations", "recorded_observation", "recorded_observations", "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action", "notes", "defect"}
@@ -323,6 +329,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     schedule_marker_pages = 0
     schedule_header_pages = 0
     rejected_schedule_rows = 0
+    inherited_schedule_keys: list[str] | None = None
     metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
@@ -349,11 +356,15 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
             page_has_schedule_header = False
             for table in tables:
-                records = _table_records(table)
+                has_header = any(_is_schedule_header(row) for row in table[:5])
+                records = _table_records(table, inherited_schedule_keys)
                 if records is None:
                     continue
                 page_has_schedule_header = True
-                schedule_header_pages += 1
+                if has_header:
+                    header_row = next(row for row in table[:5] if _is_schedule_header(row))
+                    inherited_schedule_keys = [_header_kind(cell) for cell in header_row]
+                    schedule_header_pages += 1
                 if not records:
                     reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
                 for row in records:
