@@ -68,11 +68,12 @@ def test_phone_redaction_and_pass_defect_contradiction_forces_unpriced_hold():
     assert any("PASS_STATUS_DEFECT_CONTRADICTION" in warning for warning in warnings)
 
 
-def test_exact_duplicate_door_rows_deduplicate():
+def test_twenty_raw_rows_deduplicate_to_nineteen_unique_doors():
     raw = [{
-        "door_id": "FD-01", "floor": "Ground", "rating": "FD30S",
-        "status": "fail", "findings": "Closer defective",
-        "required_works": "Replace closer", "materials": [],
-    }]
-    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw * 20)
-    assert len(failed) + len(passed) + len(no_access) + len(not_inspected) + len(excluded) == 1
+        "door_id": f"FD-{index:02d}", "floor": "Ground", "rating": "FD30S",
+        "status": "fail", "findings": f"Defect {index}",
+        "required_works": f"Review action {index}", "materials": [],
+    } for index in range(1, 20)]
+    raw.append(dict(raw[0]))
+    failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
+    assert len(failed) + len(passed) + len(no_access) + len(not_inspected) + len(excluded) == 19
