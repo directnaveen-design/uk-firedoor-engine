@@ -3325,10 +3325,6 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     sentry_capture_exception(telegram_exc, stage="POST_CALLBACK_TELEGRAM")
                 return
             err_msg = safe_error_summary(exc)
-            _schedule_ops_alert(
-                "ENGINE_PIPELINE_CRASH", job_id=job.job_id, stage=stage, severity="CRITICAL",
-                summary=f"{err_msg}; location={current_location}; provider_trail={' ; '.join(provider_trail[-8:])}",
-            )
             sentry_capture_exception(exc, stage=stage)
             sentry_breadcrumb(
                 f"Job failed at stage {stage}",
