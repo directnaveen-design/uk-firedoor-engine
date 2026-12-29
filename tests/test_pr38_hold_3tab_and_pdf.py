@@ -151,6 +151,7 @@ def test_all_non_pass_statuses_receive_qs_triage_rows_and_existing_defects_remai
         _record("FD-10", rating=""),
         _record("FD-11", quantity_unresolved=True),
         _record("FD-12", remedial_action="Bespoke complete doorset replacement required"),
+        _record("FD-13", status="fail", rating="FD30S", materials=[{"part_needed": "Approved closer", "qty": 1}]),
         _record("FD-15", status="pass", findings="Closer failed to latch; recorded as PASS", pass_defect_contradiction=True),
         _record("FD-20", status="excluded"),
         _record("FD-21", status="no_access"),
