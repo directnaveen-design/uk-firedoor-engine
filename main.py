@@ -31,7 +31,7 @@ from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import (STAGE1_BOUNDARY_TEXT, generate_excel_pack, generate_prework_pdf,
                          generate_client_tender_schedule, generate_client_tender_pack_pdf)
-from app.engine.deterministic_parser import parse_source_bytes
+from app.engine.deterministic_parser import parse_source_bytes, has_pass_status_defect_contradiction
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
 from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
@@ -1887,11 +1887,9 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         findings = str(d.get("findings") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or "Unspecified finding"
         req_works = str(d.get("required_works") or d.get("proposed_action") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or findings
         raw_prio = str(d.get("priority_text") or "").strip()
-        benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial defect recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
-        failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )(?<!no remedial )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
-        pass_contradiction = status == "pass" and any(
-            text and (bool(re.search(failure_signal_pattern, text)) or not re.search(benign_pass_pattern, text))
-            for text in (findings if findings != "Unspecified finding" else "", req_works if req_works != "Unspecified finding" else "")
+        pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
+            findings if findings != "Unspecified finding" else "",
+            req_works if req_works != "Unspecified finding" else "",
         )
         if pass_contradiction:
             status = "fail"
@@ -1910,6 +1908,12 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         # STRICT PRECEDENCE: Evaluate safety/excluded hold FIRST above pass and no_access
         excluded_flag, mixed_me_warn = is_excluded_door(status, findings, req_works)
         raw_materials, invalid_qty_flag, cs_conflict_flag = normalize_raw_materials(d, client_supplied)
+        if rating.strip().lower() in {"", "unknown", "none", "n/a", "na"}:
+            raw_materials.append({
+                "part_code": "UNMAPPED", "qty": None,
+                "custom_description": "Fire rating not supplied; verify source schedule before quoting",
+            })
+            processing_warnings.append(f"Door {raw_id.upper()}: fire rating missing — quote held for source verification.")
         if pass_contradiction:
             raw_materials.append({
                 "part_code": "UNMAPPED", "qty": None,
