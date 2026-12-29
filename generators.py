@@ -889,7 +889,7 @@ class _NumberedCanvas(rl_canvas.Canvas):
         # Match the static tender-pack footer exactly: Line 1 is drawn above Line 2.
         self.saveState()
         width = self._pagesize[0]
-        footer_lines = simpleSplit(stage1_boundary_text(self._jurisdiction), "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(getattr(self, "_jurisdiction", None)), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
@@ -1214,7 +1214,7 @@ class _QRFooterCanvas(rl_canvas.Canvas):
         self.setAuthor(_brand_operator_name())
         self.setSubject("Survey-derived tender schedule for contractor QS review")
         width = self._pagesize[0]
-        footer_lines = simpleSplit(stage1_boundary_text(self._jurisdiction), "Helvetica", 6.2, width - 115)
+        footer_lines = simpleSplit(stage1_boundary_text(getattr(self, "_jurisdiction", None)), "Helvetica", 6.2, width - 115)
         self.setFont("Helvetica", 6.2)
         self.setFillColor(colors.HexColor("#475569"))
         y = 16 + (len(footer_lines[:6]) - 1) * 7
