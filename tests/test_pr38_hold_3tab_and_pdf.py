@@ -126,7 +126,7 @@ def test_natural_door_id_order_is_identical_in_xlsx_and_pdf(tmp_path):
     expected = ["FD-1", "FD-2", "fd-08", "FD-10", "FD-19"]
     assert [x.casefold() for x in xlsx_ids] == [x.casefold() for x in expected]
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages).split())
-    pdf_ids = [m.group(0) for m in re.finditer(r"(?i)\\bFD-(?:1|2|08|10|19)\\b", pdf_text)]
+    pdf_ids = [m.group(0) for m in re.finditer(r"(?i)\bFD-(?:1|2|08|10|19)\b", pdf_text)]
     assert [x.casefold() for x in pdf_ids] == [x.casefold() for x in expected]
 
 
