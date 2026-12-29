@@ -60,7 +60,7 @@ def safe_plain_text(val, default: str = "") -> str:
     if val is None:
         return default
     s = _CTRL_RE.sub(" ", str(val)).strip()
-    s = re.sub(r"\\b(R&D|M&E);", r"\\1", s)
+    s = re.sub(r"\b(R&D|M&E);", r"\1", s)
     if len(s) > 1 and s[0] == "'" and s[1] in _FORMULA_PREFIXES:
         s = s[1:]
     return s if s else default
@@ -70,7 +70,7 @@ def natural_door_id_sort_key(value) -> tuple:
     """Case-insensitive natural sort key for mixed and unpadded door identifiers."""
     return tuple(
         (1, int(token)) if token.isdigit() else (0, token.casefold())
-        for token in re.split(r"(\\d+)", safe_plain_text(value, ""))
+        for token in re.split(r"(\d+)", safe_plain_text(value, ""))
         if token
     )
 
