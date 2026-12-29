@@ -259,7 +259,7 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
 def _normalise_pdf_cell(value: Any) -> Any:
     if not isinstance(value, str):
         return value
-    text = _clean_text(value).replace("\\r\\n", "\\n").replace("\\r", "\\n")
+    text = _clean_text(value).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "-", text)
     text = re.sub(r"(?<=[A-Za-z]{7})\n(?=[a-z]{1,3}\b)", "", text)
     text = re.sub(r"\n+", " ", text)
