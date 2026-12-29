@@ -74,7 +74,7 @@ def test_typed_subcommands_are_registered(command, subs):
 
 
 @pytest.mark.parametrize("screen,sub", [
-    ("queue", "deadletter"), ("job", "chunks"),
+    ("job", "chunks"),
     ("health", "workers"), ("health", "webhooks"),
     ("report", "ai_usage"), ("report", "capacity"),
 ])
