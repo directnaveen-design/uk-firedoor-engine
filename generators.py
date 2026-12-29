@@ -56,13 +56,23 @@ def build_tally_link(building: str, door_id: str, defect: str) -> str:
 
 
 def safe_plain_text(val, default: str = "") -> str:
-    """Normalize control chars, stray HTML entity semicolons, and whitespace."""
+    """Normalize plain display text and remove only an Excel escape apostrophe."""
     if val is None:
         return default
     s = _CTRL_RE.sub(" ", str(val)).strip()
-    s = re.sub(r"\b(R&D|M&E);", r"\1", s)
+    s = re.sub(r"\\b(R&D|M&E);", r"\\1", s)
+    if len(s) > 1 and s[0] == "'" and s[1] in _FORMULA_PREFIXES:
+        s = s[1:]
     return s if s else default
 
+
+def natural_door_id_sort_key(value) -> tuple:
+    """Case-insensitive natural sort key for mixed and unpadded door identifiers."""
+    return tuple(
+        (1, int(token)) if token.isdigit() else (0, token.casefold())
+        for token in re.split(r"(\\d+)", safe_plain_text(value, ""))
+        if token
+    )
 
 def safe_excel_text(val, default: str = "") -> str:
     """Sanitize control chars and neutralize Excel formula / DDE injection."""
@@ -1218,53 +1228,108 @@ class _QRBlock(Flowable):
 
 
 def generate_client_tender_schedule(building_info: dict, output_path: str):
-    """Build a static client-safe XLSX with no prices, margins, formulas or portal links."""
+    """Build a static three-tab HOLD workbook with no prices, formulas or portal links."""
     wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Client_Tender_Schedule"
-    ws.sheet_view.showGridLines = False
+    summary = wb.active
+    summary.title = "QS_Review_Summary"
+    schedule = wb.create_sheet("Client_Tender_Schedule")
+    actions = wb.create_sheet("QS_Unpriced_Actions")
     title = Font(name="Calibri", size=16, bold=True, color="1B365D")
     header = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
     body = Font(name="Calibri", size=10, color="1F2937")
+    warning = Font(name="Calibri", size=10, bold=True, color="991B1B")
     side = Side(style="thin", color="CBD5E0")
     border = Border(left=side, right=side, top=side, bottom=side)
-    ws.merge_cells("A1:J1")
-    ws["A1"] = _brand_operator_name()
-    ws["A1"].font = title
-    ws.merge_cells("A2:J2")
-    ws["A2"] = "CLIENT TENDER SCHEDULE — FOR CONTRACTOR QS REVIEW"
-    ws["A2"].font = title
-    ws.merge_cells("A3:J3")
-    if building_info.get("is_trial"):
-        ws["A3"] = "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION"
-        ws["A3"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
-        ws["A3"].fill = PatternFill("solid", fgColor="B91C1C")
-        ws["A3"].alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[3].height = 26
-    ws.append(["Job Ref", safe_excel_text(building_info.get("job_id"), "Not supplied"),
-               "Estimate Date", safe_excel_text(building_info.get("estimate_date"), "Not supplied"),
-               "Site", safe_excel_text(building_info.get("building_name"), "Not supplied"),
-               "Client", safe_excel_text(building_info.get("client_company"), "Not supplied"),
-               "Survey Standard", safe_excel_text(building_info.get("estimate_reference_standard") or building_info.get("standard_version"), "Not stated")])
-    records = list(building_info.get("all_status_records") or [])
     labels = {"pass": "PASS", "fail": "FAIL", "no_access": "NO ACCESS",
               "not_inspected": "NOT INSPECTED", "excluded": "EXCLUDED"}
-    records.sort(key=lambda item: (int(item.get("source_page") or item.get("page") or 0), str(item.get("door_id") or "")))
+    records = list(building_info.get("all_status_records") or [])
+    records.sort(key=lambda item: (
+        int(item.get("source_page") or item.get("page") or 0),
+        natural_door_id_sort_key(item.get("door_id")),
+    ))
     counts = {label: 0 for label in ("PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED")}
     for rec in records:
-        raw = str(rec.get("status") or "").lower()
-        label = labels.get(raw)
+        label = labels.get(str(rec.get("status") or "").lower())
         if label:
             counts[label] += 1
-    ws.append(["Status Counts", f"PASS {counts['PASS']}", f"FAIL {counts['FAIL']}",
-               f"NO ACCESS {counts['NO ACCESS']}", f"NOT INSPECTED {counts['NOT INSPECTED']}",
-               f"EXCLUDED {counts['EXCLUDED']}"])
+
+    # Tab 1 — internal QS review summary. Keep this strictly non-commercial.
+    summary.sheet_view.showGridLines = False
+    summary.merge_cells("A1:F1")
+    summary["A1"] = "QS REVIEW SUMMARY — STATIC HOLD / NON-PRICED"
+    summary["A1"].font = title
+    metadata = [
+        ("Job ID", safe_excel_text(building_info.get("job_id"), "Not supplied")),
+        ("Site", safe_excel_text(building_info.get("building_name"), "Not supplied")),
+        ("Client", safe_excel_text(building_info.get("client_company"), "Not supplied")),
+        ("Survey Date", safe_excel_text(building_info.get("survey_date") or building_info.get("estimate_date"), "Not supplied")),
+        ("Release State", safe_excel_text(building_info.get("release_state") or "HOLD", "HOLD")),
+    ]
+    for row in metadata:
+        summary.append(list(row))
+    summary.append(["Door Status Counts", "Count"])
+    for label in ("Total Surveyed", "PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"):
+        count = len(records) if label == "Total Surveyed" else counts[label]
+        summary.append([label, count])
+    summary.append(["HOLD / CONTRADICTION / REVIEW REASONS"])
+    reasons = []
+    for key in ("review_reasons", "hold_reasons", "processing_warnings"):
+        value = building_info.get(key) or []
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, (list, tuple)):
+            reasons.extend(safe_plain_text(item, "") for item in value if safe_plain_text(item, ""))
+    if building_info.get("needs_review"):
+        reasons.append("Manual QS review is required before release.")
+    if building_info.get("hold_no_rate"):
+        reasons.append("No approved customer rate profile supplied; commercial output remains on hold.")
+    reasons = list(dict.fromkeys(reasons))
+    if not reasons:
+        reasons = ["Static non-priced HOLD review; verify unresolved door-level actions below."]
+    for reason in reasons:
+        summary.append([safe_excel_text(reason)])
+    for row in summary.iter_rows():
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+            if cell.row in (1, 7, 14):
+                cell.font = header
+                cell.fill = PatternFill("solid", fgColor="2C5282")
+            else:
+                cell.font = body
+    for col, width in {"A": 42, "B": 48, "C": 22, "D": 22, "E": 22, "F": 22}.items():
+        summary.column_dimensions[col].width = width
+    summary.freeze_panes = "A7"
+
+    # Tab 2 — preserve the established ten-column client-safe schedule contract.
+    schedule.sheet_view.showGridLines = False
+    schedule.merge_cells("A1:J1")
+    schedule["A1"] = _brand_operator_name()
+    schedule["A1"].font = title
+    schedule.merge_cells("A2:J2")
+    schedule["A2"] = "CLIENT TENDER SCHEDULE — FOR CONTRACTOR QS REVIEW"
+    schedule["A2"].font = title
+    schedule.merge_cells("A3:J3")
+    if building_info.get("is_trial"):
+        schedule["A3"] = "FREE TRIAL SAMPLE — NOT FOR TENDER SUBMISSION"
+        schedule["A3"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+        schedule["A3"].fill = PatternFill("solid", fgColor="B91C1C")
+        schedule["A3"].alignment = Alignment(horizontal="center", vertical="center")
+        schedule.row_dimensions[3].height = 26
+    schedule.append(["Job Ref", safe_excel_text(building_info.get("job_id"), "Not supplied"),
+                     "Estimate Date", safe_excel_text(building_info.get("estimate_date"), "Not supplied"),
+                     "Site", safe_excel_text(building_info.get("building_name"), "Not supplied"),
+                     "Client", safe_excel_text(building_info.get("client_company"), "Not supplied"),
+                     "Survey Standard", safe_excel_text(building_info.get("estimate_reference_standard") or building_info.get("standard_version"), "Not stated")])
+    schedule.append(["Status Counts", f"PASS {counts['PASS']}", f"FAIL {counts['FAIL']}",
+                     f"NO ACCESS {counts['NO ACCESS']}", f"NOT INSPECTED {counts['NOT INSPECTED']}",
+                     f"EXCLUDED {counts['EXCLUDED']}"])
     headers = [
         "Door ID", "Full Location (Floor + Room)", "Fire Rating", "Status",
         "Recorded finding / observation", "Indicative remedial action (for QS review)",
         "Line item / specification status", "Priority", "Source Page", "Safety / access note",
     ]
-    ws.append(headers)
+    schedule.append(headers)
     failed_ids = {str(x.get("door_id")) for x in records if x.get("remedial_action")}
     for rec in records:
         raw_status = str(rec.get("status") or ("fail" if str(rec.get("door_id")) in failed_ids else "unknown")).lower()
@@ -1272,54 +1337,105 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         if status == "FAIL":
             action = rec.get("remedial_action") or rec.get("required_works") or "Indicative action — specification not supplied"
         elif status == "EXCLUDED":
-            action = (
-                "Safety hold — do not disturb; refer for competent assessment"
-                if rec.get("hazard_hold")
-                else "Outside agreed fire-door scope; excluded from remedial pricing"
-            )
+            action = ("Safety hold — do not disturb; refer for competent assessment" if rec.get("hazard_hold")
+                      else "Outside agreed fire-door scope; excluded from remedial pricing")
         else:
             action = safe_plain_text(rec.get("required_works") or rec.get("remedial_action"), "No remedial action recorded") if status == "PASS" else "No remedial action recorded"
         note = {"NO ACCESS": "Re-attendance / access required",
                 "NOT INSPECTED": "Inspection not undertaken; no defect inferred",
                 "EXCLUDED": "Quarantined / excluded from active remedial scope"}.get(status, "")
         line_item = "UNMAPPED — spec required" if status == "FAIL" and rec.get("is_unmapped") else ""
-        ws.append([
+        schedule.append([
             safe_excel_text(rec.get("door_id"), "Unknown"),
             safe_excel_text(rec.get("floor") or rec.get("location"), "Not supplied"),
             safe_excel_text(rec.get("rating"), "Not supplied"),
             status,
             safe_excel_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), ""),
             safe_excel_text(action + (" (customer rate/labour time required)" if status == "FAIL" and rec.get("is_unmapped") else "")),
-            line_item,
+            safe_excel_text(line_item),
             safe_excel_text(rec.get("priority") or rec.get("priority_text"), "Not stated"),
             rec.get("source_page") or rec.get("page"),
-            note,
+            safe_excel_text(note),
         ])
-    for cell in ws[6]:
+    for cell in schedule[6]:
         cell.font = header
         cell.fill = PatternFill("solid", fgColor="2C5282")
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = border
-    for row in ws.iter_rows(min_row=7, max_row=ws.max_row, min_col=1, max_col=10):
+    for row in schedule.iter_rows(min_row=7, max_row=schedule.max_row, min_col=1, max_col=10):
         for cell in row:
             cell.font = body
             cell.alignment = Alignment(vertical="top", wrap_text=True)
             cell.border = border
     for idx, width in enumerate([13, 27, 13, 17, 42, 44, 28, 16, 12, 42], 1):
-        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
-    disclaimer_row = ws.max_row + 2
-    ws.merge_cells(start_row=disclaimer_row, start_column=1, end_row=disclaimer_row, end_column=10)
-    ws.cell(disclaimer_row, 1, STAGE1_BOUNDARY_TEXT)
-    ws.cell(disclaimer_row, 1).font = Font(name="Calibri", size=9, italic=True, color="475569")
-    ws.cell(disclaimer_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
-    ws.row_dimensions[disclaimer_row].height = 60
-    ws.freeze_panes = "A7"
-    ws.auto_filter.ref = f"A6:J{max(6, disclaimer_row - 2)}"
-    wb.properties.title = "Client Tender Schedule — Stage 1 Desktop Estimating Aid"
-    wb.properties.creator = _brand_operator_name()
-    wb.properties.subject = "Static client-safe schedule; contractor QS review required"
-    wb.save(output_path)
+        schedule.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
+    disclaimer_row = schedule.max_row + 2
+    schedule.merge_cells(start_row=disclaimer_row, start_column=1, end_row=disclaimer_row, end_column=10)
+    schedule.cell(disclaimer_row, 1, STAGE1_BOUNDARY_TEXT)
+    schedule.cell(disclaimer_row, 1).font = Font(name="Calibri", size=9, italic=True, color="475569")
+    schedule.cell(disclaimer_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
+    schedule.row_dimensions[disclaimer_row].height = 60
+    schedule.freeze_panes = "A7"
+    schedule.auto_filter.ref = f"A6:J{max(6, disclaimer_row - 2)}"
 
+    # Tab 3 — explicit door-level unresolved work for QS action.
+    actions.sheet_view.showGridLines = False
+    actions.append(["Door ID", "Status", "Fire Rating", "Unresolved item / QS action", "Source Page"])
+    action_rows = []
+    defect_terms = ("defect", "damaged", "failed", "fault", "missing", "disconnected", "not latch",
+                    "not close", "broken", "cracked", "leak", "unserviceable", "out of tolerance")
+    for rec in records:
+        door_id = safe_plain_text(rec.get("door_id"), "Unknown")
+        status = labels.get(str(rec.get("status") or "").lower(), "FAIL")
+        if status not in ("FAIL", "PASS"):
+            continue
+        rating = safe_plain_text(rec.get("rating"), "")
+        materials = rec.get("materials") if isinstance(rec.get("materials"), list) else []
+        findings = safe_plain_text(rec.get("defect") or rec.get("findings") or rec.get("reason"), "")
+        action = safe_plain_text(rec.get("remedial_action") or rec.get("required_works"), "")
+        text_blob = " ".join([findings, action] + [safe_plain_text(m.get("part_needed") or m.get("custom_description"), "") for m in materials if isinstance(m, dict)])
+        low = text_blob.casefold()
+        reasons_for_door = []
+        if status == "FAIL" and (rec.get("is_unmapped") or any(isinstance(m, dict) and m.get("is_unmapped") for m in materials)):
+            reasons_for_door.append("Unmapped material/specification — obtain customer-confirmed SKU or written trade specification.")
+        if status == "FAIL" and not rating:
+            reasons_for_door.append("Fire rating missing — confirm rating from competent source before remedial specification.")
+        if status == "FAIL" and (rec.get("quantity_unresolved") or rec.get("unquantified_scope") or (not materials and rec.get("qty") in (None, "")) or any(isinstance(m, dict) and m.get("qty") in (None, "", 0, "0") for m in materials)):
+            reasons_for_door.append("Scope / quantity not quantified — QS to confirm measured quantity and unit.")
+        if status == "FAIL" and any(term in low for term in ("bespoke", "doorset replacement", "replace complete doorset", "specialist doorset")):
+            reasons_for_door.append("Bespoke doorset replacement — obtain project-specific competent trade specification and quotation.")
+        if status == "PASS" and (rec.get("pass_defect_contradiction") or rec.get("status_contradiction") or any(term in low for term in defect_terms)):
+            reasons_for_door.append("PASS status conflicts with recorded defect/action — reconcile survey status before release.")
+        if rec.get("requires_qs_review") and not reasons_for_door:
+            reasons_for_door.append("Explicit QS review flag — resolve the recorded survey/commercial ambiguity.")
+        for reason in reasons_for_door:
+            action_rows.append([door_id, status, rating or "Not supplied", reason, rec.get("source_page") or rec.get("page")])
+    if not action_rows:
+        action_rows.append(["—", "CLEAR", "—", "No unpriced remedial actions required", "—"])
+    for row in action_rows:
+        actions.append([safe_excel_text(value, "") if isinstance(value, str) else value for value in row])
+    for cell in actions[1]:
+        cell.font = header
+        cell.fill = PatternFill("solid", fgColor="2C5282")
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+    for row in actions.iter_rows(min_row=2, max_row=actions.max_row):
+        for cell in row:
+            cell.font = warning if cell.column == 4 else body
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+    for col, width in {"A": 14, "B": 14, "C": 16, "D": 92, "E": 14}.items():
+        actions.column_dimensions[col].width = width
+    actions.freeze_panes = "A2"
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and "£" in cell.value:
+                    cell.value = cell.value.replace("£", "")
+    wb.properties.title = "Static HOLD — QS Review Summary, Client Tender Schedule and Unpriced Actions"
+    wb.properties.creator = _brand_operator_name()
+    wb.properties.subject = "Three-tab non-priced HOLD workbook; contractor QS review required"
+    wb.save(output_path)
 
 def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
     """Build the white-label client tender PDF without internal QA flags, prices or portal links."""
@@ -1328,7 +1444,7 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
     labels = {"pass": "PASS", "fail": "FAIL", "no_access": "NO ACCESS",
               "not_inspected": "NOT INSPECTED", "excluded": "EXCLUDED"}
     rows = []
-    records.sort(key=lambda item: (int(item.get("source_page") or item.get("page") or 0), str(item.get("door_id") or "")))
+    records.sort(key=lambda item: (int(item.get("source_page") or item.get("page") or 0), natural_door_id_sort_key(item.get("door_id"))))
     for rec in records:
         raw_status = str(rec.get("status") or ("fail" if str(rec.get("door_id")) in failed_ids else "unknown")).lower()
         status = labels.get(raw_status, "EXCLUDED" if rec.get("reason") else "FAIL")
