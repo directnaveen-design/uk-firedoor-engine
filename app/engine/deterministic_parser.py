@@ -430,14 +430,14 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         }, page_no + page_offset))
             if page_no == 1 and page_offset == 0:
                 for key, pattern in {
-                    "site_name": r"Project:\\s*(.*?)(?=\\s+(?:Site:|Client(?:\\s*/\\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "site_address": r"Site:\\s*(.*?)(?=\\s+(?:Client(?:\\s*/\\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "end_client_name": r"(?:Client\\s*/\\s*End[- ]User|Client):\\s*(.*?)(?=\\s+(?:Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "survey_date": r"Survey date:\\s*(.*?)(?=\\s+(?:Total door records:|Door Schedule|Door ID)|$)",
+                    "site_name": r"Project:\s*(.*?)(?=\s+(?:Site:|Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "site_address": r"Site:\s*(.*?)(?=\s+(?:Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.*?)(?=\s+(?:Survey date:|Total door records:|Door Schedule|Door ID)|$)",
+                    "survey_date": r"Survey date:\s*(.*?)(?=\s+(?:Total door records:|Door Schedule|Door ID)|$)",
                 }.items():
                     match = re.search(pattern, page_text, re.I | re.S)
                     if match:
-                        metadata[key] = re.sub(r"\\s+", " ", re.sub(r"^\\s*(?:\\[TEST\\]\\s*)?[.:-–—]*\\s*", "", match.group(1).strip()))
+                        metadata[key] = re.sub(r"\s+", " ", re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", match.group(1).strip()))
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
