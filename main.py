@@ -2597,7 +2597,7 @@ def run_predraft_xray_audit(
     if missing_time_doors:
         details.append(
             f"CUSTOMER RATE CARD LABOUR: {len(missing_time_doors)}/{len(failed_doors)} failed doors have no confirmed customer labour minutes: "
-            + ", ".join(_door_page_label(door) for door in missing_time_doors)
+            + summarize_door_ids([_door_page_label(door) for door in missing_time_doors])
         )
     else:
         details.append("CUSTOMER RATE CARD LABOUR: all failed doors have confirmed customer minutes.")
