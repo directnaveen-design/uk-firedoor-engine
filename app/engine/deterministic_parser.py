@@ -24,7 +24,18 @@ _STATUS = {
 }
 
 
+def _clean_text(value: Any) -> str:
+    text = str(value or "")
+    text = text.replace("\\uf0b7", "•").replace("\\uf0a7", "•")
+    text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    text = text.replace("•", "; ")
+    return re.sub(r"\\s+", " ", text).strip(" ;")
+
+
 def _norm_header(value: Any) -> str:
+    raw = _clean_text(value).lower()
+    raw = re.sub(r"(?<=[a-z])\\s*\\n\\s*(?=[a-z])", "", raw)
+    return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
     raw = str(value or "").strip().lower()
     raw = re.sub(r"(?<=[a-z])\s*\n\s*(?=[a-z])", "", raw)
     return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
@@ -85,7 +96,7 @@ def _explicit_action_quantity(action: str) -> int | None:
 
 
 def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
-    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip()
+    door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip().upper()
     if not _is_door_id(door_id):
         raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
     location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip()
@@ -93,11 +104,11 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         floor = str(_first(record, "floor", "level") or "").strip()
         room = str(_first(record, "room", "room_name", "area") or "").strip()
         location = " - ".join(part for part in (floor, room) if part)
-    findings = str(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defect", "notes") or "").strip()
+    findings = _clean_text(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defects_remedials", "defects_and_remedials", "defect_remedial", "defect", "surveyor_notes", "inspector_notes", "site_notes", "notes"))
     status = _status(_first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result"))
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
-    proposed_action = str(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action") or "").strip()
+    proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
     required = proposed_action
     hold_text = f"{findings} {required}".lower()
     if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
@@ -144,12 +155,12 @@ def _header_kind(value: Any) -> str:
         "location": "location", "floor": "floor", "room": "room",
         "rating": "rating", "fire_rating": "fire_rating", "findings": "findings",
         "observation": "observation", "observations": "observations", "defect": "defect",
-        "notes": "notes", "priority": "priority", "priority_text": "priority_text",
+        "notes": "notes", "surveyor_notes": "surveyor_notes", "inspector_notes": "inspector_notes", "site_notes": "site_notes", "defects_remedials": "defects_remedials", "defects_and_remedials": "defects_and_remedials", "defect_remedial": "defect_remedial", "priority": "priority", "priority_text": "priority_text",
         "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
         "quantity": "quantity", "qty": "qty",
         "level_location": "location", "observation_finding": "observation",
         "proposed_contractor_action": "proposed_action",
-        "door_type_marking": "fire_rating", "door_type": "fire_rating", "size_as_recorded": "size_recorded",
+        "door_type_marking": "door_type", "door_type": "door_type", "size_as_recorded": "size_recorded",
     }
     if key in aliases:
         return aliases[key]
@@ -253,7 +264,7 @@ def _status_tokens_in_cell(value: Any) -> list[str]:
 def _normalise_pdf_cell(value: Any) -> Any:
     if not isinstance(value, str):
         return value
-    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = _clean_text(value).replace("\\r\\n", "\\n").replace("\\r", "\\n")
     text = re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "-", text)
     text = re.sub(r"(?<=[A-Za-z]{7})\n(?=[a-z]{1,3}\b)", "", text)
     text = re.sub(r"\n+", " ", text)
