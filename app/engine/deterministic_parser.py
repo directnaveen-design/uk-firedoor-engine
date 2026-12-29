@@ -330,7 +330,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     schedule_header_pages = 0
     rejected_schedule_rows = 0
     inherited_schedule_keys: list[str] | None = None
-    metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
+    metadata: dict[str, Any] = {"end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.+)", "survey_date": r"Survey date:\s*(.+)",
         "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, page in enumerate(pdf.pages, start=1):
@@ -418,7 +418,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 }.items():
                     match = re.search(pattern, page_text, re.I)
                     if match:
-                        metadata[key] = re.sub(r"^\\s*(?:\\[TEST\\]\\s*)?[.:-–—]*\\s*", "", match.group(1).strip())
+                        metadata[key] = re.sub(r"^\s*(?:\[TEST\]\s*)?[.:-–—]*\s*", "", match.group(1).strip())
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
