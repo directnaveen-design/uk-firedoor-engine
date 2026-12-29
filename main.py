@@ -585,6 +585,8 @@ def is_permanent_db_write_error(exc: Exception, stage: str = "") -> bool:
         return False
     if response.status_code in {400, 422}:
         return True
+    if response.status_code in {408, 429} or response.status_code >= 500:
+        return False
     try:
         payload = response.json()
     except (ValueError, json.JSONDecodeError):
@@ -600,7 +602,7 @@ def safe_nonnegative_money(value):
         amount = Decimal(str(value))
         if not amount.is_finite() or amount < 0:
             return None
-        return amount.quantize(MONEY, rounding=ROUND_HALF_UP)
+        return float(amount.quantize(MONEY, rounding=ROUND_HALF_UP))
     except (InvalidOperation, TypeError, ValueError, OverflowError):
         return None
 
