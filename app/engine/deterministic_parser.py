@@ -418,7 +418,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 }.items():
                     match = re.search(pattern, page_text, re.I)
                     if match:
-                        metadata[key] = match.group(1).strip()
+                        metadata[key] = re.sub(r"^\\s*(?:\\[TEST\\]\\s*)?[.:-–—]*\\s*", "", match.group(1).strip())
                 count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
                 if count_match:
                     metadata["total_doors_declared"] = int(count_match.group(1))
