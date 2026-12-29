@@ -1484,7 +1484,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
         if any(normalized.casefold() in existing or existing in normalized.casefold() for existing in door_reason_text):
             continue
         # Remove monetary values from free-text warnings while preserving the reason.
-        normalized = re.sub(r"(?i)(?:£|GBP\\s*)\\s*\\d[\\d,]*(?:\\.\\d{1,2})?", "[amount redacted]", normalized)
+        normalized = re.sub(r"(?i)(?:£|GBP\s*)\s*\d[\d,]*(?:\.\d{1,2})?", "[amount redacted]", normalized)
         normalized = normalized.replace("£", "")
         add_action("JOB-LEVEL", "HOLD / REVIEW", "", normalized, "—")
 
