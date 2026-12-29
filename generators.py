@@ -1455,6 +1455,8 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
             reasons_for_door.append("Not inspected — arrange competent inspection; do not infer condition or remedial scope.")
         elif status == "REVIEW":
             reasons_for_door.append("Unrecognized or missing survey status — QS to reconcile the record before release.")
+        if status == "FAIL" and not reasons_for_door:
+            reasons_for_door.append("Failed door — QS to confirm remedial scope and customer-approved specification before release.")
         if rec.get("requires_qs_review") and not reasons_for_door:
             reasons_for_door.append("Explicit QS review flag — resolve the recorded survey/commercial ambiguity.")
 
