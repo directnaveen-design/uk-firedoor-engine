@@ -56,6 +56,7 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
         r"does\s+not\s+(?:latch|close|seal)|disconnected|leaking|detached|"
         r"cracked|damaged|split|broken|defective|faulty|failed|missing\s+"
         r"(?:seals?|hinges?|glazing|closers?|ironmongery)|"
+        r"(?:seals?|hinges?|glazing|closers?|ironmongery)\s+(?:is\s+)?(?:missing|damaged|broken|detached|disconnected)|"
         r"excessive\s+gap|oversized\s+gap|out[- ]of[- ]tolerance\s+gap|"
         r"gap\s+(?:failed|excessive|oversized))\b"
     )
