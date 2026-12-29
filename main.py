@@ -1887,11 +1887,10 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         findings = str(d.get("findings") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or "Unspecified finding"
         req_works = str(d.get("required_works") or d.get("proposed_action") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or findings
         raw_prio = str(d.get("priority_text") or "").strip()
+        benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\\s*/\\s*remediate)"
+        failure_signal_pattern = r"(?i)\\b(?:defect(?:ive)?s?|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\\b"
         pass_contradiction = status == "pass" and any(
-            text and not re.fullmatch(
-                r"(?i)(?:none|no defects?(?: found)?|no remedials?(?: required)?|no remedial scope recorded|no remedial action listed|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory)[.!; ]*",
-                text.strip(),
-            )
+            text and (bool(re.search(failure_signal_pattern, text)) or not re.search(benign_pass_pattern, text))
             for text in (findings if findings != "Unspecified finding" else "", req_works if req_works != "Unspecified finding" else "")
         )
         if pass_contradiction:
