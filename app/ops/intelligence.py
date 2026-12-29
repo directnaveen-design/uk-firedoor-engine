@@ -239,7 +239,7 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
         survey_error = exc
         survey_rows = []
 
-    legacy_params: dict[str, str] = {"order": "updated_at.asc"}
+    legacy_params: dict[str, str] = {"order": "updated_at.desc"}
     for key in ("status", "created_at"):
         if key in params:
             legacy_params[key] = params[key]
@@ -390,7 +390,24 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             return render("Job Detail", lines, "job")
         if screen == "queue":
             if sub == "deadletter":
-                return _pending(f"Queue · {sub}", "queue", page)
+                rows = await fetch_rows(
+                    client,
+                    "compliance_jobs",
+                    LEGACY_JOB_SELECT,
+                    {"status": "eq.quarantined", "order": "updated_at.desc"},
+                )
+                lines = [_job_line(row) for row in rows]
+                if not rows:
+                    lines = ["No quarantined jobs in the current capped query."]
+                pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+                selected = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+                return render(
+                    "Job Queue · deadletter",
+                    [_job_line(row) for row in selected] or lines,
+                    "queue",
+                    page,
+                    pages,
+                )
             if sub == "overruns":
                 rows = await _query_jobs(client, "overruns")
                 lines = [_job_line(r) + f" · absorbed credits {_fmt(r.get('goodwill_absorbed_credits'))}" for r in rows]
