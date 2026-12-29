@@ -77,3 +77,36 @@ def test_twenty_raw_rows_deduplicate_to_nineteen_unique_doors():
     raw.append(dict(raw[0]))
     failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors(raw)
     assert len(failed) + len(passed) + len(no_access) + len(not_inspected) + len(excluded) == 19
+
+def test_parser_pass_contradiction_is_reviewed_but_clean_pass_is_not():
+    contradictory = _door({
+        "door_id": "FD-15", "status": "PASS",
+        "defects_remedials": "Smoke seal missing",
+        "surveyor_notes": "Replace seal",
+    })
+    clean = _door({
+        "door_id": "FD-02", "status": "PASS",
+        "findings": "No defects found",
+        "required_works": "No remedial scope recorded",
+    })
+    assert contradictory["status"] == "fail"
+    assert contradictory["_review_reason"] == "PASS_STATUS_DEFECT_CONTRADICTION"
+    assert clean["status"] == "pass"
+    assert clean["_review_reason"] is None
+
+
+@pytest.mark.parametrize("door_id,action", [
+    ("FD-09", "fin seal"),
+    ("FD-11", "Replace several components as necessary"),
+    ("FD-12", "Bespoke replacement; primary test evidence required"),
+])
+def test_unmapped_or_unquantified_actions_remain_unpriced(door_id, action):
+    failed, *_rest = main.process_extracted_doors([{
+        "door_id": door_id, "floor": "Level 1", "rating": "FD30S",
+        "status": "fail", "findings": action, "required_works": action,
+        "materials": [{"part_code": "UNMAPPED", "qty": None, "custom_description": action}],
+    }])
+    assert len(failed) == 1
+    assert failed[0]["is_unmapped"] is True
+    assert failed[0]["total_parts_gbp"] is None
+    assert failed[0]["primary_unit_cost_gbp"] is None
