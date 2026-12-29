@@ -75,8 +75,8 @@ def test_phone_redaction_and_pass_defect_contradiction_forces_unpriced_hold():
     assert "[REDACTED_PHONE]" in safe
     failed, passed, *_rest, warnings = main.process_extracted_doors([{
         "door_id": "FD-15", "floor": "Level 1", "rating": "FD30S",
-        "status": "pass", "findings": "Smoke seal missing",
-        "required_works": "Replace smoke seal", "materials": [],
+        "status": "pass", "findings": "Door fails to latch into frame; 9mm top gap; closer arm disconnected",
+        "required_works": "Door fails to latch into frame; 9mm top gap; closer arm disconnected", "materials": [],
     }])
     assert not passed
     assert len(failed) == 1
@@ -145,8 +145,8 @@ def test_unmapped_or_unquantified_actions_remain_unpriced(door_id, action):
 
 def test_clean_pass_and_no_access_statuses_are_preserved():
     failed, passed, no_access, not_inspected, excluded, warnings = main.process_extracted_doors([
-        {"door_id": "FD-02", "status": "pass", "findings": "No defects found",
-         "required_works": "No remedial scope recorded", "rating": "FD30S"},
+        {"door_id": "FD-02", "status": "pass", "defects_remedials": "None - compliant to BS 8214:2026",
+         "notes": "Gaps 2.5mm all round", "rating": "FD30S"},
         {"door_id": "FD-14", "status": "pass", "findings": "Compliant",
          "required_works": "N/A", "rating": "FD30"},
         {"door_id": "FD-03", "status": "no_access", "findings": "No access", "rating": "FD30S"},
