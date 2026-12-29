@@ -142,7 +142,10 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
     proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
-    pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(findings, proposed_action)
+    pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
+        findings, proposed_action,
+        record.get("notes"), record.get("surveyor_notes"), record.get("inspector_notes"), record.get("site_notes"),
+    )
     if pass_contradiction:
         status = "fail"
     required = proposed_action
