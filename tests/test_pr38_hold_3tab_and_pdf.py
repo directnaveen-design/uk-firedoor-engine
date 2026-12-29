@@ -100,15 +100,76 @@ def test_hold_workbook_has_exact_three_tabs_zero_formulas_and_no_currency(tmp_pa
 
 def test_zero_fail_all_pass_has_explicit_action_placeholder_and_passes_xray(tmp_path):
     records = [_record("FD-1", "pass"), _record("FD-2", "pass")]
-    info, xlsx, pdf, failed, excluded = _build(tmp_path, records)
+    info, xlsx, pdf, failed, excluded = _build(
+        tmp_path, records,
+        extra={"needs_review": False, "hold_no_rate": False, "review_reasons": [],
+               "hold_reasons": [], "processing_warnings": []},
+    )
     wb = openpyxl.load_workbook(xlsx, data_only=False)
     assert wb.sheetnames == SHEETS
     actions = wb["QS_Unpriced_Actions"]
-    assert any("No unpriced remedial actions required" in str(cell.value or "")
-               for row in actions.iter_rows() for cell in row)
+    action_rows = list(actions.iter_rows(min_row=2, values_only=True))
+    assert action_rows == [("—", "CLEAR", "—", "No unpriced remedial actions required", "—")]
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
+    assert not any("£" in str(cell.value or "") for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     wb.close()
     audit = _audit(xlsx, pdf, info, failed, excluded)
+    assert audit["integrity_pass"] is True, audit["details"]
+
+
+def test_job_level_reasons_are_carried_to_actions_without_false_clean_placeholder(tmp_path):
+    records = [_record("FD-1", "pass", findings="No defects found")]
+    info, xlsx, pdf, failed, excluded = _build(
+        tmp_path, records,
+        extra={
+            "needs_review": False, "hold_no_rate": False,
+            "review_reasons": ["Manual source reconciliation required."],
+            "hold_reasons": ["Customer specification confirmation is outstanding."],
+            "processing_warnings": ["Source page classification requires QS review."],
+        },
+    )
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    actions = list(wb["QS_Unpriced_Actions"].iter_rows(min_row=2, values_only=True))
+    job_rows = [row for row in actions if row[0] == "JOB-LEVEL"]
+    assert len(job_rows) == 3
+    joined = " ".join(str(row[3]) for row in job_rows)
+    for expected in ("Manual source reconciliation", "Customer specification confirmation",
+                     "Source page classification"):
+        assert expected in joined
+    assert "No unpriced remedial actions required" not in joined
+    assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
+    assert not any("£" in str(cell.value or "") for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
+    wb.close()
+
+
+def test_all_non_pass_statuses_receive_qs_triage_rows_and_existing_defects_remain(tmp_path):
+    records = [
+        _record("FD-09", is_unmapped=True, materials=[{"part_needed": "UNMAPPED seal", "qty": None, "is_unmapped": True}]),
+        _record("FD-10", rating=""),
+        _record("FD-11", quantity_unresolved=True),
+        _record("FD-12", remedial_action="Bespoke complete doorset replacement required"),
+        _record("FD-15", status="pass", findings="Closer failed to latch; recorded as PASS", pass_defect_contradiction=True),
+        _record("FD-20", status="excluded"),
+        _record("FD-21", status="no_access"),
+        _record("FD-22", status="not_inspected"),
+    ]
+    info, xlsx, _pdf, _failed, _excluded = _build(tmp_path, records, extra={
+        "review_reasons": [], "hold_reasons": [], "processing_warnings": [],
+    })
+    wb = openpyxl.load_workbook(xlsx, data_only=False)
+    actions = list(wb["QS_Unpriced_Actions"].iter_rows(min_row=2, values_only=True))
+    by_door = {}
+    for row in actions:
+        by_door.setdefault(row[0], []).append(str(row[3]))
+    for door_id in ("FD-09", "FD-10", "FD-11", "FD-12", "FD-15", "FD-20", "FD-21", "FD-22"):
+        assert door_id in by_door
+    assert any("exclusion" in value.lower() for value in by_door["FD-20"])
+    assert any("re-attendance" in value.lower() or "access" in value.lower() for value in by_door["FD-21"])
+    assert any("not inspected" in value.lower() or "inspection" in value.lower() for value in by_door["FD-22"])
+    assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
+    assert not any("£" in str(cell.value or "") for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
+    wb.close()
+    audit = _audit(xlsx, _pdf, info, _failed, _excluded)
     assert audit["integrity_pass"] is True, audit["details"]
 
 
