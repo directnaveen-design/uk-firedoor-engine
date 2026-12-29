@@ -60,7 +60,7 @@ def safe_plain_text(val, default: str = "") -> str:
     if val is None:
         return default
     s = _CTRL_RE.sub(" ", str(val)).strip()
-    s = re.sub(r"\\b(R&D|M&E);", r"\\1", s)
+    s = re.sub(r"\b(R&D|M&E);", r"\1", s)
     return s if s else default
 
 
