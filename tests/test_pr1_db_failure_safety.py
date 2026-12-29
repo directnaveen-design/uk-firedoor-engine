@@ -5,8 +5,8 @@ import main
 
 
 def test_safe_error_summary_extracts_only_postgrest_metadata_without_payload_or_pii():
-    secret = "resident@example.invalid"
-    request = httpx.Request("PATCH", "https://db.example/rest/v1/compliance_jobs?apikey=query-secret")
+    secret = "SENSITIVE_SENTINEL"
+    request = httpx.Request("PATCH", "https://db.example/rest/v1/compliance_jobs?credential-sentinel=VALUE")
     response = httpx.Response(
         400,
         request=request,
@@ -27,7 +27,7 @@ def test_safe_error_summary_extracts_only_postgrest_metadata_without_payload_or_
     assert len(parsed["hint"]) <= 300
     assert secret not in summary
     assert "private payload" not in summary
-    assert "query-secret" not in summary
+    assert "credential-sentinel" not in summary
     assert "payload" not in parsed
 
 
@@ -46,3 +46,65 @@ def test_permanent_db_write_error_classifier_keeps_transient_statuses_retryable(
     assert not main.is_permanent_db_write_error(error(429), "UPDATE_DB_COMPLETED")
     assert not main.is_permanent_db_write_error(error(503), "UPDATE_DB_COMPLETED")
     assert not main.is_permanent_db_write_error(httpx.ReadTimeout("timeout"), "UPDATE_DB_COMPLETED")
+
+
+def test_permanent_db_400_quarantines_and_sends_failure_callback_once(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    patches = []
+    callbacks = []
+
+    async def update(_client, job_id, payload):
+        patches.append((job_id, dict(payload)))
+
+    async def callback(_client, payload, attempts=3, timeout=30.0):
+        callbacks.append(dict(payload))
+        return True, 200, "ok"
+
+    monkeypatch.setattr(main, "update_job_status", update)
+    monkeypatch.setattr(main, "post_callback_with_retry", callback)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "test-only-secret-value")
+    job = SimpleNamespace(job_id="fd_test_pr1_400", gmail_thread_id="thread-test", sender_email="sender-test")
+
+    result = asyncio.run(main.persist_job_failure(
+        object(), job, "UPDATE_DB_COMPLETED", "HTTP 400 schema mismatch", True
+    ))
+
+    assert result is True
+    assert len(callbacks) == 1
+    assert patches[0][1]["status"] == "quarantined"
+    assert patches[0][1]["delivery_status"] == "callback_failed"
+    assert set(patches[0][1]) == {"status", "delivery_status", "error_message"}
+    assert callbacks[0]["event_type"] == "job_failed"
+    assert callbacks[0]["release_required"] is True
+    assert callbacks[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_transient_db_errors_keep_failed_retry_state_and_failure_callback(status_code, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    patches = []
+    callbacks = []
+
+    async def update(_client, job_id, payload):
+        patches.append(dict(payload))
+
+    async def callback(_client, payload, attempts=3, timeout=30.0):
+        callbacks.append(dict(payload))
+        return False, status_code, "temporary"
+
+    monkeypatch.setattr(main, "update_job_status", update)
+    monkeypatch.setattr(main, "post_callback_with_retry", callback)
+    job = SimpleNamespace(job_id="fd_test_pr1_retry", gmail_thread_id="thread-test", sender_email="sender-test")
+
+    asyncio.run(main.persist_job_failure(
+        object(), job, "UPDATE_DB_COMPLETED", f"HTTP {status_code}", False
+    ))
+
+    assert patches[0]["status"] == "failed"
+    assert patches[0]["delivery_status"] == "pending_callback"
+    assert callbacks[0]["event_type"] == "job_failed"
+    assert callbacks[0]["release_required"] is True
