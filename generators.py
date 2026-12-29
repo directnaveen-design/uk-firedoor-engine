@@ -1400,7 +1400,7 @@ def generate_client_tender_schedule(building_info: dict, output_path: str):
             reasons_for_door.append("Unmapped material/specification — obtain customer-confirmed SKU or written trade specification.")
         if status == "FAIL" and not rating:
             reasons_for_door.append("Fire rating missing — confirm rating from competent source before remedial specification.")
-        if status == "FAIL" and (rec.get("quantity_unresolved") or rec.get("unquantified_scope") or (not materials and rec.get("qty") in (None, "")) or any(isinstance(m, dict) and m.get("qty") in (None, "", 0, "0") for m in materials)):
+        if status == "FAIL" and (rec.get("quantity_unresolved") or rec.get("unquantified_scope") or any(isinstance(m, dict) and m.get("qty") in (None, "", 0, "0") for m in materials)):
             reasons_for_door.append("Scope / quantity not quantified — QS to confirm measured quantity and unit.")
         if status == "FAIL" and any(term in low for term in ("bespoke", "doorset replacement", "replace complete doorset", "specialist doorset")):
             reasons_for_door.append("Bespoke doorset replacement — obtain project-specific competent trade specification and quotation.")
