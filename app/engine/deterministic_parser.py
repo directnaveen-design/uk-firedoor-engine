@@ -46,6 +46,42 @@ def _first(row: dict[str, Any], *names: str) -> Any:
     return None
 
 
+def has_pass_status_defect_contradiction(*values: Any) -> bool:
+    """Detect substantive defects or measured out-of-tolerance gaps in PASS notes only."""
+    text = " ".join(str(value or "") for value in values).strip()
+    if not text:
+        return False
+    failure_pattern = re.compile(
+        r"(?i)\b(?:fails?\s+to\s+(?:latch|close|seal)|not\s+(?:latching|closing|sealing)|"
+        r"does\s+not\s+(?:latch|close|seal)|disconnected|leaking|detached|"
+        r"cracked|damaged|split|broken|defective|faulty|failed|missing\s+"
+        r"(?:seals?|hinges?|glazing|closers?|ironmongery)|"
+        r"excessive\s+gap|oversized\s+gap|out[- ]of[- ]tolerance\s+gap|"
+        r"gap\s+(?:failed|excessive|oversized))\b"
+    )
+    if failure_pattern.search(text):
+        return True
+    if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|compliant|within\s+specification)\b", text):
+        return False
+
+    measurement_patterns = (
+        re.compile(r"(?i)(?P<number>\d+(?:\.\d+)?)\s*mm\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)?\s*gap"),
+        re.compile(r"(?i)(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)\s*gap(?:\s*(?:of|=|:))?\s*(?P<number>\d+(?:\.\d+)?)\s*mm"),
+        re.compile(r"(?i)gap\s*(?:of|=|:)?\s*(?P<number>\d+(?:\.\d+)?)\s*mm(?:\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold))?"),
+    )
+    for pattern in measurement_patterns:
+        for match in pattern.finditer(text):
+            try:
+                measurement = float(match.group("number"))
+            except (TypeError, ValueError):
+                continue
+            where = (match.groupdict().get("where") or "").lower()
+            threshold = 10.0 if where in {"bottom", "threshold"} else 4.0
+            if (measurement >= threshold) if threshold == 10.0 else (measurement > threshold):
+                return True
+    return False
+
+
 def _status(value: Any) -> str:
     raw = re.sub(r"\s+", " ", str(value or "").strip().lower())
     key = _STATUS.get(raw)
@@ -106,13 +142,7 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
     if status == "unknown":
         raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
     proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
-    benign_pass_pattern = r"(?i)(?:none|no defects?(?: found| recorded)?|no remedials?(?: required)?|no remedial scope recorded|no remedial defect recorded|no remedial action(?: listed|required)?|no action required|no defect recorded|compliant|n/?a|gaps? within tolerance|all good|satisfactory|check\s*/\s*remediate)"
-    failure_signal_pattern = r"(?i)\b(?:(?:defective|(?<!no )(?<!no remedial )defects?(?:\s+(?:found|present|identified|recorded))?)|missing|damaged|broken|loose|faulty|failed|replace|replacement|repair|renew|fit|install|cracked|worn|unserviceable|gap(?:s)?|does not|not working|not latching|not closing|not sealing)\b"
-    pass_contradiction = status == "pass" and any(
-        value and bool(re.search(failure_signal_pattern, value))
-        or value and not re.search(benign_pass_pattern, value)
-        for value in (findings, proposed_action)
-    )
+    pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(findings, proposed_action)
     if pass_contradiction:
         status = "fail"
     required = proposed_action
