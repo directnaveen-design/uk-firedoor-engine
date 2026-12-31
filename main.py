@@ -1679,12 +1679,40 @@ def _build_pdf_slice(reader: PdfReader, start_idx: int, end_idx: int) -> bytes:
     return buf.getvalue()
 
 
-def _split_slice_by_bytes(reader: PdfReader, start_idx: int, end_idx: int) -> list[tuple[int, bytes]]:
+def _split_slice_by_bytes(reader: PdfReader, start_idx: int, end_idx: int, overlap: int = 1) -> list[tuple[int, bytes]]:
+    """Split oversized byte-limit PDF slices while preserving at least 1 page of overlap (P2-05)."""
     raw = _build_pdf_slice(reader, start_idx, end_idx)
     if len(raw) <= MAX_GEMINI_RAW_CHUNK_BYTES or (end_idx - start_idx) <= 1:
         return [(start_idx + 1, raw)]
     mid = start_idx + (end_idx - start_idx) // 2
-    return _split_slice_by_bytes(reader, start_idx, mid) + _split_slice_by_bytes(reader, mid, end_idx)
+    right_start = max(start_idx + 1, mid - max(0, overlap)) if (end_idx - start_idx) > 2 else mid
+    return _split_slice_by_bytes(reader, start_idx, mid, overlap=overlap) + _split_slice_by_bytes(reader, right_start, end_idx, overlap=overlap)
+
+
+def compute_source_pdf_census(pdf_bytes: bytes) -> dict:
+    """Compute an independent source-level page & Door-ID census directly from the PDF (P2-03)."""
+    try:
+        from app.engine.deterministic_parser import _extract_census_tokens
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if reader.is_encrypted or not reader.pages:
+            return {"independent_total": None, "raw_row_mentions": 0, "unique_ids": []}
+        tokens: list[str] = []
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            if text:
+                tokens.extend(_extract_census_tokens(text))
+        raw_unique = list(dict.fromkeys(tokens))
+        unique_ids = [
+            tok for tok in raw_unique
+            if "(" in tok or not any(other.startswith(f"{tok} (") for other in raw_unique)
+        ]
+        return {
+            "independent_total": len(unique_ids) if unique_ids else None,
+            "raw_row_mentions": len(tokens),
+            "unique_ids": unique_ids,
+        }
+    except Exception:
+        return {"independent_total": None, "raw_row_mentions": 0, "unique_ids": []}
 
 
 def inspect_pdf_once(pdf_bytes: bytes) -> tuple[PdfReader, int, int]:
@@ -2845,8 +2873,27 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
 
         status = normalize_status(d.get("status") or "")
         original_status = normalize_status(d.get("original_status") or status)
-        floor = str(d.get("floor") or "Unknown").strip() or "Unknown"
+        building = str(d.get("building") or "").strip() or None
+        block = str(d.get("block") or "").strip() or None
+        raw_floor = str(d.get("floor") or "").strip() or None
+        room = str(d.get("room") or "").strip() or None
+        raw_location = str(d.get("location") or "").strip() or None
+        floor = raw_floor or raw_location or "Unknown"
+        if raw_location:
+            extra_loc = [p for p in (building, block, raw_floor) if p and p.casefold() not in raw_location.casefold()]
+            location = " - ".join([*extra_loc, raw_location]) if extra_loc else raw_location
+        else:
+            loc_parts = [p for p in (building, block, raw_floor, room) if p]
+            location = " - ".join(loc_parts) if loc_parts else floor
         rating = str(d.get("rating") or "Unknown").strip() or "Unknown"
+        from app.engine.deterministic_parser import (
+            build_composite_door_uid as _build_composite_door_uid,
+            classify_fire_rating as _classify_fire_rating,
+            has_substantive_remedial_action as _has_substantive_remedial_action,
+        )
+        _norm_rating, rating_kind = _classify_fire_rating(d.get("rating"))
+        if rating_kind == "canonical" and _norm_rating:
+            rating = _norm_rating
         door_type = str(d.get("door_type") or "").strip() or None
         leaf_count = safe_int(d.get("leaf_count"), None)
         raw_surveyor_notes = str(d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip()
@@ -2857,16 +2904,22 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         actions_verbatim = str(d.get("actions_verbatim") or req_works).strip()
         raw_prio = str(d.get("priority_text") or "").strip()
         parser_contradiction = bool(d.get("pass_defect_contradiction") or d.get("_review_reason") == "PASS_STATUS_DEFECT_CONTRADICTION")
-        pass_contradiction = parser_contradiction or (status == "pass" and has_pass_status_defect_contradiction(
-            findings if findings != "Unspecified finding" else "",
-            req_works if req_works != "Unspecified finding" else "",
-            d.get("notes"), d.get("surveyor_notes"), d.get("inspector_notes"), d.get("site_notes"),
-        ))
+        pass_contradiction = parser_contradiction or (
+            status == "pass"
+            and (
+                has_pass_status_defect_contradiction(
+                    findings if findings != "Unspecified finding" else "",
+                    req_works if req_works != "Unspecified finding" else "",
+                    d.get("notes"), d.get("surveyor_notes"), d.get("inspector_notes"), d.get("site_notes"),
+                )
+                or _has_substantive_remedial_action(req_works if req_works != "Unspecified finding" else "")
+            )
+        )
         if pass_contradiction:
             if status == "pass":
                 original_status = "pass"
             status = "fail"
-            processing_warnings.append(f"Door {raw_id.upper()}: PASS_STATUS_DEFECT_CONTRADICTION — substantive defect/notes text; forced unpriced HOLD.")
+            processing_warnings.append(f"Door {raw_id.upper()}: PASS_STATUS_DEFECT_CONTRADICTION — substantive defect/action/notes text; forced unpriced HOLD.")
         prio, prio_note = (
             (raw_prio or "Not stated", "")
             if not PRODUCTION_AI_ENABLED
@@ -2883,12 +2936,19 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         # STRICT PRECEDENCE: Evaluate safety/excluded hold FIRST above pass and no_access
         excluded_flag, mixed_me_warn = is_excluded_door(status, findings, req_works)
         raw_materials, invalid_qty_flag, cs_conflict_flag = normalize_raw_materials(d, client_supplied)
-        if rating.strip().lower() in {"", "unknown", "none", "n/a", "na"} and not client_supplied:
-            raw_materials.append({
-                "part_code": "UNMAPPED", "qty": None,
-                "custom_description": "Fire rating not supplied; verify source schedule before quoting",
-            })
-            processing_warnings.append(f"Door {raw_id.upper()}: fire rating missing — quote held for source verification.")
+        if rating_kind in {"missing", "not_applicable", "non_fire", "minute_only", "unrecognized"} and not client_supplied:
+            reason_tag = {
+                "missing": "Fire rating not supplied; verify source schedule before quoting",
+                "not_applicable": f"Fire rating '{rating}' (Not Applicable); verify scope/exclusion",
+                "non_fire": f"Fire rating '{rating}' (Non-Fire Door); verify scope/exclusion",
+                "minute_only": f"Ambiguous minute-only fire rating '{rating}'; verify FD/EI and smoke designation",
+                "unrecognized": f"Unrecognized fire rating '{rating}'; verify canonical FD/EI rating",
+            }[rating_kind]
+            raw_materials.append({"part_code": "UNMAPPED", "qty": None, "custom_description": reason_tag})
+            if rating_kind == "missing":
+                processing_warnings.append(f"Door {raw_id.upper()}: fire rating missing — quote held for source verification.")
+            else:
+                processing_warnings.append(f"Door {raw_id.upper()}: {reason_tag}")
         if pass_contradiction:
             raw_materials.append({
                 "part_code": "UNMAPPED", "qty": None,
@@ -3018,11 +3078,29 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                             f"(p.{prev['page']} {prev['status'].upper()}/{prev['rating']} vs p.{page_num} {eff_status.upper()}/{rating}) — reconcile before release."
                         )
                         break
-                prev_entries.append({"page": page_num, "status": eff_status, "rating": rating.strip()})
-            door_uid = str(d.get("door_uid") or single_id).strip().upper() if count == 1 else single_id
+                    else:
+                        # P4-06: Even when status and rating match, flag repeated identical local Door IDs!
+                        processing_warnings.append(
+                            f"Door {single_id}: DUPLICATE_DOOR_ID across entries "
+                            f"(p.{prev['page']} {prev['floor']} vs p.{page_num} {floor}) — verify distinct physical doors before release."
+                        )
+                        break
+                prev_entries.append({"page": page_num, "status": eff_status, "rating": rating.strip(), "floor": floor})
+            raw_uid = str(d.get("door_uid") or "").strip().upper()
+            if count == 1 and raw_uid and "::" in raw_uid:
+                door_uid = raw_uid
+            else:
+                door_uid = _build_composite_door_uid(
+                    single_id, block=block, building=building, floor=raw_floor, location=location
+                )
 
             common_meta = {
                 "door_uid": door_uid,
+                "building": building,
+                "block": block,
+                "room": room,
+                "location": location,
+                "rating_classification": rating_kind,
                 "door_type": door_type,
                 "leaf_count": leaf_count,
                 "surveyor_notes": surveyor_notes,
@@ -4065,9 +4143,15 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             else:
                 trial_orig_pages = 0
 
+            source_pdf_census: dict = {}
             if job.source_format == "pdf":
                 pdf_reader, total_pages, scanned_pdf_pages = await asyncio.to_thread(inspect_pdf_once, pdf_bytes)
                 audit_total_pages = total_pages
+                # P2-11 / P1-07: Enforce 1-200 page PDF cap in shared preflight BEFORE deterministic vs AI branch.
+                if not pdf_reader.is_encrypted and (total_pages == 0 or total_pages > MAX_PDF_PAGES):
+                    del pdf_reader
+                    gc.collect()
+                    raise ValueError(f"PDFValidationError: PDF page count ({total_pages}) out of bounds (1-{MAX_PDF_PAGES}).")
                 if not PRODUCTION_AI_ENABLED and total_pages > 0 and scanned_pdf_pages >= total_pages:
                     del pdf_reader
                     gc.collect()
@@ -4098,9 +4182,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     return
                 if not pdf_reader.is_encrypted:
                     validate_pdf_image_budgets(pdf_reader)
+                # P2-03: Compute independent source-level Door-ID census directly from PDF bytes before AI chunking.
+                source_pdf_census = await asyncio.to_thread(compute_source_pdf_census, pdf_bytes)
                 if PRODUCTION_AI_ENABLED:
-                    if total_pages == 0 or total_pages > MAX_PDF_PAGES:
-                        raise ValueError(f"PDFValidationError: PDF page count ({total_pages}) out of bounds (1-{MAX_PDF_PAGES}).")
                     total_pages, chunks = await asyncio.to_thread(split_pdf_reader_into_chunks, pdf_reader, pdf_bytes, 20, 1)
                 else:
                     chunks = [(1, pdf_bytes)]
@@ -4173,18 +4257,41 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             models_used = sorted(models_used_set)
             first_chunk = chunk_results[0] if chunk_results else {}
-            independent_census = first_chunk.get("census") if isinstance(first_chunk.get("census"), dict) else {}
+            # P2-03: Prefer independent source-level PDF census or aggregated deterministic chunk censuses;
+            # never rely blindly on LLM-supplied first_chunk['census'].
+            if deterministic_track1 and isinstance(first_chunk.get("census"), dict):
+                independent_census = dict(first_chunk["census"])
+            elif source_pdf_census and source_pdf_census.get("independent_total") is not None:
+                independent_census = dict(source_pdf_census)
+            else:
+                agg_ids: list[str] = []
+                agg_mentions = 0
+                for cr in chunk_results:
+                    cc = cr.get("census")
+                    if isinstance(cc, dict):
+                        agg_mentions += safe_int(cc.get("raw_row_mentions"), 0) or 0
+                        for cid in (cc.get("unique_ids") or []):
+                            if cid not in agg_ids:
+                                agg_ids.append(cid)
+                independent_census = {
+                    "independent_total": len(agg_ids) if agg_ids else None,
+                    "raw_row_mentions": agg_mentions,
+                    "unique_ids": agg_ids,
+                }
+            # P2-12: Anti-role-reuse guard — never silently copy job.client_name into BOTH end_client_name and contractor_company.
             fallback_client = "" if is_generic_client_handle(job.client_name) else str(job.client_name or "").strip()
-            end_client_name = scrub_pii_text(
-                re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip())
-                or fallback_client
-                or "Not stated in survey"
-            )
-            contractor_company = scrub_pii_text(
-                re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip())
-                or fallback_client
-                or "Not stated in survey"
-            )
+            doc_end_client = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip())
+            doc_contractor = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip())
+            end_client_name = scrub_pii_text(doc_end_client or fallback_client or "Not stated in survey")
+            contractor_company = scrub_pii_text(doc_contractor or "Not stated in survey")
+            if not doc_end_client and not doc_contractor and fallback_client:
+                chunk_review_reasons.append(
+                    "METADATA_ROLE_AMBIGUITY: Document header omitted separate Client and Contractor names; verify role assignment before release."
+                )
+            elif doc_end_client and doc_contractor and doc_end_client.casefold() == doc_contractor.casefold():
+                chunk_review_reasons.append(
+                    "METADATA_ROLE_COLLISION: Client and Inspecting Contractor names are identical; verify document identity before release."
+                )
             site_name = scrub_pii_text(extract_building_name(
                 first_chunk.get("site_name"),
                 job.building_name,
@@ -4262,11 +4369,30 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
             total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(not_inspected_doors) + len(excluded_doors)
 
-            # Independent pre-extraction census parity check (prevents silent door drops on large surveys).
+            # P4-13: Set-based independent pre-extraction census identity parity (catches same-count different-ID mismatches!).
             census_total = safe_int(independent_census.get("independent_total"), None)
-            if not job.is_trial and census_total is not None and census_total != total_surveyed:
+            census_unique_ids = [
+                str(cid).strip().upper()
+                for cid in (independent_census.get("unique_ids") or [])
+                if str(cid).strip()
+            ]
+            all_extracted_for_census = failed_doors + passed_doors + no_access_doors + not_inspected_doors + excluded_doors
+            extracted_unique_set = {
+                str(d.get("door_id") or "").strip().upper()
+                for d in all_extracted_for_census
+                if str(d.get("door_id") or "").strip()
+            }
+            census_id_set = set(census_unique_ids)
+            missing_census_ids = sorted(census_id_set - extracted_unique_set) if census_id_set else []
+            extra_census_ids = sorted(extracted_unique_set - census_id_set) if census_id_set else []
+            if not job.is_trial and (
+                (census_id_set and (missing_census_ids or extra_census_ids))
+                or (census_total is not None and census_total != total_surveyed)
+            ):
                 proc_warnings.append(
-                    f"HOLD_EXTRACTION_INCOMPLETE: Independent Door-ID census found {census_total} unique door(s) vs {total_surveyed} extracted — manual reconciliation required."
+                    f"HOLD_EXTRACTION_INCOMPLETE: Independent Door-ID census mismatch "
+                    f"(census={census_total}, extracted={total_surveyed}, "
+                    f"missing={missing_census_ids[:10]}, extra={extra_census_ids[:10]}) — manual reconciliation required."
                 )
 
             if total_surveyed == 0:
@@ -4323,14 +4449,18 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 str(d.get("door_id") or "Unknown") for d in all_extracted_records
                 if str(d.get("door_id") or "").strip().lower().startswith("unknown")
             ]
+            from app.engine.deterministic_parser import (
+                CANONICAL_FIRE_RATINGS as _CANONICAL_FIRE_RATINGS,
+                has_substantive_remedial_action as _has_sub_action,
+            )
             unknown_rating_doors = [
                 str(d.get("door_id") or "Unknown") for d in all_extracted_records
-                if str(d.get("rating") or "").strip().lower() in ("", "unknown", "n/a")
+                if str(d.get("rating") or "").strip().upper() not in _CANONICAL_FIRE_RATINGS
             ]
             if unknown_id_doors:
                 reasons.append(f"{len(unknown_id_doors)} record(s) have Unknown/missing Door IDs: {summarize_door_ids(unknown_id_doors)}")
             if unknown_rating_doors:
-                reasons.append(f"{len(unknown_rating_doors)} record(s) have Unknown/missing fire ratings: {summarize_door_ids(unknown_rating_doors)}")
+                reasons.append(f"{len(unknown_rating_doors)} record(s) have Unknown/non-canonical fire ratings: {summarize_door_ids(unknown_rating_doors)}")
             if failed_doors:
                 missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
                 if missing_time_ids:
@@ -4352,13 +4482,29 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     f"{len(missing_parts_total_ids)} failed door(s) have unresolved material totals; quantity and rate confirmation required."
                 )
 
+            _pass_action_contradictions = [
+                str(d.get("door_id") or "Unknown")
+                for d in passed_doors
+                if d.get("pass_defect_contradiction") or _has_sub_action(d.get("required_works") or d.get("actions_verbatim") or "")
+            ]
+            if _pass_action_contradictions:
+                reasons.append(
+                    f"PASS_STATUS_DEFECT_CONTRADICTION: {len(_pass_action_contradictions)} PASS door(s) carry remedial actions: {summarize_door_ids(_pass_action_contradictions)}"
+                )
+
             no_remedials_required = (
                 total_surveyed > 0
                 and not failed_doors
                 and not excluded_doors
                 and not no_access_doors
                 and not not_inspected_doors
-                and not any("HOLD_EXTRACTION_INCOMPLETE" in r or "CONTRADICTION" in r for r in reasons)
+                and not unknown_rating_doors
+                and not _pass_action_contradictions
+                and not any(
+                    tok in r
+                    for r in reasons
+                    for tok in ("HOLD_EXTRACTION_INCOMPLETE", "CONTRADICTION", "DUPLICATE_DOOR_ID", "DUPLICATE_DOOR_CONFLICT", "NON_FIRE_RATING", "NOT_APPLICABLE_FIRE_RATING", "AMBIGUOUS_MINUTE_RATING", "UNRECOGNIZED_FIRE_RATING")
+                )
             )
             needs_review, reasons = shared_review_decision(
                 reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(bool(job.is_trial)),

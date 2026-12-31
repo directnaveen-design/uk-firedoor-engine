@@ -247,7 +247,8 @@ def test_bolster_photo_heavy_door_card_pdf_is_mixed_not_scanned_hold():
     assert parsed["scanned_pages"] == 0
     assert len(parsed["doors"]) == 2
     assert [d["door_id"] for d in parsed["doors"]] == ["FD-01", "FD-02"]
-    assert parsed["release_state"] != "HOLD_TIER_B_MANUAL"
+    assert parsed["release_state"] == "HOLD_TIER_B_MANUAL"
+    assert any("MIXED_PAGE_LARGE_IMAGE_REVIEW" in r for r in parsed["_review_reasons"])
 
 
 def test_stacked_pdf_rows_across_page_break_stitch_cleanly():

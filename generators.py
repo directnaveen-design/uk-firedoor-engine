@@ -1424,12 +1424,13 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
         for record in sorted(status_records, key=lambda x: (int(x.get("source_page") or x.get("page") or 0), str(x.get("door_id") or ""))):
             raw_status = str(record.get("status") or "").strip().lower()
             status = status_labels.get(raw_status, "REVIEW")
-            action = (record.get("remedial_action") or record.get("required_works") or "Specification required"
+            recorded_action = str(record.get("remedial_action") or record.get("required_works") or "").strip()
+            action = (recorded_action or "Specification required"
                       if status == "FAIL" else
-                      ("Status verification / manual review required" if status == "REVIEW" else
+                      (recorded_action or "Status verification / manual review required" if status == "REVIEW" else
                        ("Safety hold — competent assessment required" if status == "EXCLUDED" and record.get("hazard_hold")
                         else "Outside agreed fire-door scope" if status == "EXCLUDED"
-                        else "No remedial action recorded")))
+                        else (recorded_action or "No remedial action recorded"))))
             status_data.append([
                 Paragraph(escape(safe_plain_text(record.get("door_id"), "Unknown")), cell_style),
                 Paragraph(escape(safe_plain_text(record.get("floor") or record.get("location"), "Not supplied")), cell_style),

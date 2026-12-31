@@ -97,7 +97,9 @@ def test_tier_a_csv_preserves_status_and_full_location_without_invented_material
            "D006,First floor,Office 2,FD30S,NOT INSPECTED,Inspection not undertaken\n"
            "D003,Ground floor,Store,FD60S,PASS,No defect\n").encode()
     result = parse_csv_bytes(raw)
-    assert result["doors"][0]["floor"] == "First floor - Office 2"
+    assert result["doors"][0]["floor"] == "First floor"
+    assert result["doors"][0]["room"] == "Office 2"
+    assert result["doors"][0]["location"] == "First floor - Office 2"
     assert result["doors"][0]["status"] == "not_inspected"
     assert result["doors"][1]["status"] == "pass"
     assert all(not door["materials"] for door in result["doors"])
