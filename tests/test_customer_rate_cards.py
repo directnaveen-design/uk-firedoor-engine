@@ -31,7 +31,7 @@ def _door(door_id="A-01", sku="HINGE_GRADE13_EACH", qty=2):
 def test_customer_a_confirmed_rate_card_prices_and_penny_reconciles_excel_pdf(tmp_path):
     doors = [_door()]
     assert main.apply_customer_rate_cards(doors, [_row()], CUSTOMER_A)["ready"] is True
-    quote = main.calculate_quote({"rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20"}, "doors": doors})
+    quote = main.calculate_quote({"vat_treatment": "standard", "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"}, "doors": doors})
     assert quote["status"] == "REQUOTE_READY"
     assert Decimal(quote["net_total_gbp"]) + Decimal(quote["vat_total_gbp"]) == Decimal(quote["gross_total_gbp"])
     info = {"job_id": "fd_customer_a", "client_company": "Customer A", "contractor_company": "Customer A",

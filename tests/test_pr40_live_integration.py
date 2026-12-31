@@ -124,7 +124,9 @@ def test_fetch_customer_rate_card_never_equates_exempt_to_not_vat_registered(mon
     rows, profile = asyncio.run(run())
     assert len(rows) == 1
     assert profile is not None
-    assert profile.get("vat_treatment") is None
+    assert profile.get("vat_treatment") == "exempt"
+    assert profile.get("vat_treatment") != "not_vat_registered"
+    assert profile.get("vat_treatment") != "standard"
 
 
 def test_fetch_parent_job_state_schema_fallback_and_distinct_hashes(monkeypatch):

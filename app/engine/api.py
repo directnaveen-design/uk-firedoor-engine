@@ -80,8 +80,10 @@ async def _supabase_rpc(function_name: str, payload: dict[str, Any]) -> list[dic
 async def requote(request: Request, payload: RequoteRequest,
                   _auth: None = __import__("fastapi").Depends(require_internal_auth)):
     try:
-        rows = await _supabase_get("compliance_jobs", {"job_id": f"eq.{payload.job_id}",
-                                                       "select": "job_id,customer_id,status,extracted_doors_json,delivery_status,overrun_approval_ref,qs_proof,output_pdf_sha256"})
+        rows = await _supabase_get("compliance_jobs", {
+            "job_id": f"eq.{payload.job_id}",
+            "select": "job_id,customer_id,status,release_state,quote_blocked,needs_review,extracted_doors_json,delivery_status,overrun_approval_ref,qs_proof,output_pdf_sha256",
+        })
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Job lookup unavailable") from exc
     if not rows:
@@ -91,7 +93,15 @@ async def requote(request: Request, payload: RequoteRequest,
         raise HTTPException(status_code=403, detail="Tenant mismatch")
     if job.get("status") not in {"completed", "complete", "quoted"}:
         raise HTTPException(status_code=409, detail="Only completed canonical jobs can be re-quoted")
-    canonical = payload.canonical_payload
+    saved_release_state = str(job.get("release_state") or "").strip().upper()
+    if (
+        job.get("quote_blocked") is True
+        or job.get("needs_review") is True
+        or saved_release_state in {"HOLD", "QUOTE_BLOCKED"}
+        or (saved_release_state and saved_release_state not in {"READY", "NO_REMEDIALS_REQUIRED"})
+    ):
+        raise HTTPException(status_code=409, detail="Held or blocked jobs cannot be re-quoted")
+    canonical = dict(payload.canonical_payload or {})
     # The supplied canonical must match the saved extraction; caller cannot replace survey facts.
     saved = job.get("extracted_doors_json")
     if saved is None or canonical.get("doors") != saved:
@@ -106,9 +116,96 @@ async def requote(request: Request, payload: RequoteRequest,
         pdf_hash = job.get("output_pdf_sha256")
         if not proof or not pdf_hash or canonical.get("qs_proof") != proof or canonical.get("output_pdf_sha256") != pdf_hash:
             raise HTTPException(status_code=409, detail="Test 13 QS proof and PDF hash are required")
+
+    # Reload authoritative confirmed customer profile and rate cards server-side.
     try:
-        baseline = calculate_quote(canonical, {})
-        result = calculate_quote(canonical, payload.adjustments)
+        profile_rows = await _supabase_get("contractor_profiles", {
+            "customer_id": f"eq.{payload.customer_id}",
+            "active": "eq.true",
+            "confirmed_at": "not.is.null",
+            "select": "customer_id,hourly_rate,material_markup,vat_rate,vat_treatment,vat_mode,site_fee,active,confirmed_at",
+            "limit": "2",
+        })
+        rate_rows = await _supabase_get("customer_rate_cards", {
+            "customer_id": f"eq.{payload.customer_id}",
+            "active": "eq.true",
+            "confirmed_at": "not.is.null",
+            "select": "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,allow_zero_rate,active,confirmed_at",
+        })
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Authoritative rate lookup unavailable") from exc
+
+    if len(profile_rows) != 1 or str(profile_rows[0].get("customer_id") or "") != payload.customer_id:
+        raise HTTPException(status_code=409, detail="Confirmed contractor profile required for re-quote")
+    profile = profile_rows[0]
+    auth_vat_treatment = str(profile.get("vat_treatment") or profile.get("vat_mode") or "").strip()
+    if not auth_vat_treatment:
+        raise HTTPException(status_code=409, detail="Explicit VAT treatment required on confirmed profile")
+    if profile.get("site_fee") in (None, ""):
+        raise HTTPException(status_code=409, detail="Explicit site_fee required on confirmed profile")
+
+    auth_rates = {
+        "labour_rate_gbp": profile.get("hourly_rate"),
+        "material_markup": profile.get("material_markup"),
+        "vat_rate": profile.get("vat_rate"),
+        "site_fee_gbp": profile.get("site_fee"),
+        "vat_treatment": auth_vat_treatment,
+    }
+    rate_by_sku = {
+        str(r.get("canonical_sku") or "").strip().upper(): r
+        for r in rate_rows
+        if str(r.get("customer_id") or "") == payload.customer_id
+        and r.get("active") is True
+        and r.get("confirmed_at")
+    }
+    import copy
+    rebuilt_doors = copy.deepcopy(saved)
+    for door in rebuilt_doors:
+        if not isinstance(door, dict):
+            continue
+        door_mins = 0
+        has_rate_mins = False
+        for mat in (door.get("materials") or []):
+            if not isinstance(mat, dict):
+                continue
+            sku = str(mat.get("part_code") or "").strip().upper()
+            rrow = rate_by_sku.get(sku)
+            if rrow is None:
+                raise HTTPException(status_code=409, detail=f"Authoritative rate card missing for SKU {sku or 'UNKNOWN'}")
+            mat["unit_cost_gbp"] = str(rrow.get("unit_material_rate_gbp"))
+            mat["unit_labour_mins"] = rrow.get("labour_minutes")
+            mat["description"] = rrow.get("description") or mat.get("part_needed") or sku
+            mat["unit"] = rrow.get("unit") or mat.get("unit")
+            if rrow.get("pack_rule") is not None:
+                mat["pack_rule"] = rrow.get("pack_rule")
+            if rrow.get("pack_size") is not None:
+                mat["pack_size"] = rrow.get("pack_size")
+            if rrow.get("allow_zero_rate") is True:
+                mat["allow_zero_rate"] = True
+            try:
+                qty_val = int(mat.get("qty") or 0)
+                mins_val = int(rrow.get("labour_minutes") or 0)
+                door_mins += mins_val * qty_val
+                has_rate_mins = True
+            except (TypeError, ValueError):
+                pass
+        if has_rate_mins:
+            door["labour_mins"] = door_mins
+
+    canonical_auth = {
+        **canonical,
+        "rates": auth_rates,
+        "vat_treatment": auth_vat_treatment,
+        "doors": rebuilt_doors,
+    }
+    # Never trust caller-supplied commercial rate overrides in adjustments.
+    safe_adjustments = {
+        k: v for k, v in (payload.adjustments or {}).items()
+        if k in {"exclude_door_ids"}
+    }
+    try:
+        baseline = calculate_quote(canonical_auth, {})
+        result = calculate_quote(canonical_auth, safe_adjustments)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid re-quote parameters") from exc
     money_fields = ("labour_gbp", "material_base_gbp", "material_total_gbp", "site_fee_gbp",

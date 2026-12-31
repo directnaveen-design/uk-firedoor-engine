@@ -42,7 +42,7 @@ SYNTHETIC_RATE_CARD: list[dict[str, Any]] = [
         "canonical_sku": "INTUM_15X4",
         "match_aliases": ["intumescent strip", "2x intumescent strip", "intumescent strips"],
         "description": "15x4mm intumescent fire & smoke strip",
-        "unit": "Length",
+        "unit": "Unit",
         "unit_material_rate_gbp": "12.50",
         "labour_minutes": 20,
         "pack_rule": "EACH",
