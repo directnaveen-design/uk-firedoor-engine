@@ -895,7 +895,7 @@ def test_s05b_calculate_quote_and_ready_xlsx_exact_decimal_boundaries(tmp_path):
 
     # £0.01 half-penny ROUND_HALF_UP boundary: £0.05 * 10% = £0.005 -> £0.01
     q_half = calculate_quote({
-        "rates": {"labour_rate_gbp": "1.50", "material_markup": "0.10", "vat_rate": "0.20"},
+        "rates": {"labour_rate_gbp": "1.50", "material_markup": "0.10", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"},
         "vat_treatment": "standard",
         "doors": [{
             "door_id": "FD-01",
@@ -1008,7 +1008,7 @@ def test_s05c_discount_and_negative_line_email_triggers_hold():
 
 def test_s05d_standard_vat_with_cis_mentioned_never_emits_contradictory_drc_text(tmp_path):
     quote = calculate_quote({
-        "rates": {"labour_rate_gbp": "57.50", "material_markup": "0.10", "vat_rate": "0.20"},
+        "rates": {"labour_rate_gbp": "57.50", "material_markup": "0.10", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"},
         "vat_treatment": "standard",
         "cis_mentioned": True,
         "doors": [{

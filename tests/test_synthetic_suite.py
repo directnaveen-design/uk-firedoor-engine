@@ -122,6 +122,7 @@ def test_001_clean_40_door_survey_exact_counts_and_quote_totals():
                 "vat_rate": "0.20",
                 "site_fee_gbp": "100.00",
             },
+            "vat_treatment": "standard",
             "doors": doors,
         }
     )
@@ -187,6 +188,7 @@ def test_004_duplicate_or_conflicting_door_ids_force_validation_hold():
 
 def test_005_missing_labour_rate_holds_without_fifty_five_pound_default():
     payload = {
+        "vat_treatment": "standard",
         "doors": [
             {
                 "door_id": "NO-RATE-001",
@@ -220,6 +222,7 @@ def test_006_unknown_sku_holds_quote_and_keeps_qty_and_price_blank():
     display_lines = generators.get_door_materials(door)
     quote = calculate_quote(
         {
+            "vat_treatment": "standard",
             "rates": {"labour_rate_gbp": "60", "material_markup": "0", "vat_rate": "0.2", "site_fee_gbp": "0"},
             "doors": [
                 {
@@ -445,6 +448,7 @@ def test_013_repeat_run_is_deterministic_for_business_content_and_totals():
             "vat_rate": "0.20",
             "site_fee_gbp": "5.00",
         },
+        "vat_treatment": "standard",
         "doors": [
             {
                 "door_id": "DET-001",
@@ -655,12 +659,26 @@ def test_calculate_quote_allows_omitted_site_fee_and_reconciles_decimal_pennies(
         {"part_code": "DROP_SEAL_915", "qty": 2,
          "unit_cost_gbp": "48.00"},
     ]
-    payload = {
+    held_none = calculate_quote({
+        "vat_treatment": "standard",
         "rates": {
             "labour_rate_gbp": "60.00",
             "material_markup": "0.15",
             "vat_rate": "0.20",
             "site_fee_gbp": None,
+        },
+        "doors": [{"door_id": "DECIMAL-001", "labour_mins": 37, "materials": materials}],
+    })
+    assert held_none["status"] == "HOLD_NO_RATE"
+    assert "site_fee_gbp" in held_none["missing_rate_fields"]
+
+    payload = {
+        "vat_treatment": "standard",
+        "rates": {
+            "labour_rate_gbp": "60.00",
+            "material_markup": "0.15",
+            "vat_rate": "0.20",
+            "site_fee_gbp": "CONFIRMED_ZERO",
         },
         "doors": [{"door_id": "DECIMAL-001", "labour_mins": 37, "materials": materials}],
     }
@@ -676,11 +694,12 @@ def test_calculate_quote_allows_omitted_site_fee_and_reconciles_decimal_pennies(
     assert Decimal(quote["net_total_gbp"]) + Decimal(quote["vat_total_gbp"]) == Decimal(quote["gross_total_gbp"])
 
     omitted = calculate_quote({
+        "vat_treatment": "standard",
         "rates": {"labour_rate_gbp": "60", "material_markup": "0.15", "vat_rate": "0.20"},
         "doors": [{"door_id": "DECIMAL-002", "labour_mins": 0, "materials": []}],
     })
-    assert omitted["status"] == "REQUOTE_READY"
-    assert omitted["site_fee_gbp"] == "0.00"
+    assert omitted["status"] == "HOLD_NO_RATE"
+    assert "site_fee_gbp" in omitted["missing_rate_fields"]
 
 
 def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
@@ -706,7 +725,8 @@ def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
         ],
     }]
     quote = calculate_quote({
-        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": None},
+        "vat_treatment": "standard",
+        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"},
         "doors": doors,
     })
     assert quote["status"] == "REQUOTE_READY"

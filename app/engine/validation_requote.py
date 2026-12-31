@@ -41,17 +41,43 @@ def _decimal_rate(value) -> Decimal:
 
 
 def normalise_vat_treatment(raw: str | None) -> str:
-    """Map commercial VAT labels to canonical standard / drc_20 / not_vat_registered."""
+    """Map commercial VAT labels to canonical standard / drc_20 / not_vat_registered / exempt.
+
+    Never silently defaults missing/blank VAT treatment to standard, and never
+    conflates exempt with not_vat_registered.
+    """
     if raw is None or not str(raw).strip():
-        return "standard"
+        raise ValueError("VAT treatment must be explicitly specified (standard, drc_20, not_vat_registered, or exempt)")
     token = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
     if token in {"drc", "drc_20", "reverse_charge", "domestic_reverse_charge", "section_55a"}:
         return "drc_20"
-    if token in {"non_vat", "not_vat_registered", "no_vat", "unregistered", "exempt"}:
+    if token in {"non_vat", "not_vat_registered", "no_vat", "unregistered"}:
         return "not_vat_registered"
+    if token in {"exempt", "vat_exempt"}:
+        return "exempt"
     if token in {"vat", "standard", "standard_20", "std"}:
         return "standard"
     raise ValueError(f"Unsupported VAT treatment: {raw}")
+
+
+CONFIRMED_ZERO_SITE_FEE_MARKERS = {"CONFIRMED_ZERO", "NOT_APPLICABLE"}
+
+
+def is_explicit_site_fee(value) -> bool:
+    """Return True only when site_fee is an explicit non-negative amount or confirmed-zero marker."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return False
+        if raw.upper() in CONFIRMED_ZERO_SITE_FEE_MARKERS:
+            return True
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+    return amount.is_finite() and amount >= 0
 
 
 def validate_rates(rates: dict) -> dict:
@@ -143,27 +169,44 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         rates["labour_rate_gbp"] = rates.pop("hourly_rate")
     rates.update({k: v for k, v in adjustments.items() if k == "labour_rate_gbp"})
 
+    raw_site_fee = rates.get("site_fee_gbp", rates.get("site_fee"))
+    supplied = {
+        "labour_rate_gbp": rates.get("labour_rate_gbp"),
+        "material_markup": rates.get("material_markup"),
+        "vat_rate": rates.get("vat_rate"),
+        "site_fee_gbp": raw_site_fee,
+    }
+    supplied = {key: value for key, value in supplied.items() if value not in (None, "")}
+    parsed = validate_rates(supplied)
+
     raw_vat_treatment = (
         adjustments.get("vat_treatment")
         or payload.get("vat_treatment")
         or rates.get("vat_treatment")
     )
+    if raw_vat_treatment is None or not str(raw_vat_treatment).strip():
+        return {
+            "status": "HOLD_VAT_TREATMENT",
+            "quote_blocked": True,
+            "reason": "Explicit VAT treatment is missing (standard, drc_20, not_vat_registered, or exempt required)",
+        }
     vat_treatment = normalise_vat_treatment(raw_vat_treatment)
+    if vat_treatment == "exempt":
+        return {
+            "status": "HOLD_VAT_EXEMPT",
+            "quote_blocked": True,
+            "vat_treatment": "exempt",
+            "reason": "VAT-exempt treatment requires explicit manual confirmation and cannot default to standard or not_vat_registered",
+        }
     cis_mentioned = _strict_bool(payload.get("cis_mentioned") or rates.get("cis_mentioned"), False)
     client_show_markup = _strict_bool(
         payload.get("client_show_markup", rates.get("client_show_markup", False)), False
     )
 
-    supplied = {
-        "labour_rate_gbp": rates.get("labour_rate_gbp"),
-        "material_markup": rates.get("material_markup"),
-        "vat_rate": rates.get("vat_rate"),
-        "site_fee_gbp": rates.get("site_fee_gbp", rates.get("site_fee")),
-    }
-    supplied = {key: value for key, value in supplied.items() if value not in (None, "")}
-    parsed = validate_rates(supplied)
     required_rate_fields = ("labour_rate_gbp", "material_markup", "vat_rate")
     missing_rates = [field for field in required_rate_fields if rates.get(field) in (None, "")]
+    if not is_explicit_site_fee(raw_site_fee):
+        missing_rates.append("site_fee_gbp")
     if missing_rates:
         return {"status": "HOLD_NO_RATE", "reason": "Approved contractor rates are missing",
                 "missing_rate_fields": missing_rates}
@@ -171,7 +214,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     labour_rate = parsed["labour_rate_gbp"]
     markup = parsed.get("material_markup", Decimal("0"))
     vat_rate_input = parsed.get("vat_rate", Decimal("0"))
-    site_fee = parsed.get("site_fee_gbp", Decimal("0.00"))
+    site_fee = parsed["site_fee_gbp"]
     sku_overrides = adjustments.get("contractor_sku_overrides") or {}
     markup_pct_exact = (markup * Decimal("100")).normalize()
     markup_pct_str = format(markup_pct_exact, "f")
@@ -209,7 +252,21 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     lines = []
     for door in active_doors:
         door_id = str(door.get("door_id", ""))
+        door_uid = str(door.get("door_uid") or door_id)
         materials = door.get("materials") or []
+        raw_mins = door.get("labour_mins", door.get("est_time_minutes"))
+        door_mins_explicit: int | None = None
+        if raw_mins is not None and raw_mins != "":
+            door_mins_explicit = _strict_int(raw_mins, minimum=0)
+            if door_mins_explicit is None:
+                return {
+                    "status": "HOLD_UNMAPPED",
+                    "quote_blocked": True,
+                    "reason": "Door labour minutes value is invalid or negative; manual review is required",
+                }
+        door_lines_start = len(lines)
+        door_line_mins_sum = 0
+        any_material_mins_explicit = False
         for material in materials:
             code = str(material.get("part_code") or "")
             if material.get("is_unmapped") or code.upper() == "UNMAPPED":
@@ -222,8 +279,24 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                     "reason": "Material quantity is missing or invalid; manual specification review is required",
                 }
             # Support CEIL_PACK material billing qty vs labour install qty strictly validated via Decimal.
-            pack_rule = str(material.get("pack_rule") or "").upper()
+            pack_rule_raw = str(material.get("pack_rule") or "").strip().upper()
+            pack_rule = pack_rule_raw or ("ADJUSTMENT" if code.upper() == "LABOUR_EASE_ADJUST" else "UNIT")
             pack_size_raw = material.get("pack_size")
+            pack_size_val: int | None = None
+            if pack_rule == "CEIL_PACK" or ("PACK" in pack_rule_raw and pack_rule_raw != "PACK_EXEMPT"):
+                if pack_size_raw in (None, ""):
+                    return {
+                        "status": "HOLD_UNMAPPED",
+                        "quote_blocked": True,
+                        "reason": "CEIL_PACK pack_size is missing; manual specification review is required",
+                    }
+                pack_size_val = _strict_int(pack_size_raw, minimum=1)
+                if pack_size_val is None:
+                    return {
+                        "status": "HOLD_UNMAPPED",
+                        "quote_blocked": True,
+                        "reason": "CEIL_PACK pack_size must be a positive integer; manual specification review is required",
+                    }
             if material.get("mat_billing_qty") is not None:
                 mat_qty = _strict_int(material.get("mat_billing_qty"), minimum=0)
                 if mat_qty is None:
@@ -232,15 +305,8 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                         "quote_blocked": True,
                         "reason": "Material billing quantity is invalid or negative; manual specification review is required",
                     }
-            elif pack_rule == "CEIL_PACK" and pack_size_raw not in (None, ""):
-                pack_size = _strict_int(pack_size_raw, minimum=1)
-                if pack_size is None:
-                    return {
-                        "status": "HOLD_UNMAPPED",
-                        "quote_blocked": True,
-                        "reason": "CEIL_PACK pack_size must be a positive integer; manual specification review is required",
-                    }
-                mat_qty = int(math.ceil(qty / pack_size))
+            elif pack_rule == "CEIL_PACK":
+                mat_qty = int(math.ceil(qty / pack_size_val))
                 if mat_qty < 1:
                     return {
                         "status": "HOLD_UNMAPPED",
@@ -269,28 +335,89 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 }
             sku = sku_overrides.get(code, code)
             unit = money(raw_unit_cost)
-            line = (unit * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
-            material_base += line
-            lines.append({
-                "door_id": door_id,
-                "door_uid": str(door.get("door_uid") or door_id),
-                "part_code": sku,
-                "qty": qty,
-                "mat_billing_qty": mat_qty,
-                "lab_install_qty": lab_qty,
-                "unit_cost_gbp": str(unit),
-                "line_total_gbp": str(line),
-            })
-        raw_mins = door.get("labour_mins", door.get("est_time_minutes"))
-        if raw_mins is not None and raw_mins != "":
-            door_mins = _strict_int(raw_mins, minimum=0)
-            if door_mins is None:
+            allow_zero = bool(material.get("allow_zero_rate") is True)
+            is_ease_adjust = sku.upper() == "LABOUR_EASE_ADJUST" or code.upper() == "LABOUR_EASE_ADJUST"
+
+            raw_mat_mins = material.get("unit_labour_mins")
+            if raw_mat_mins is None or raw_mat_mins == "":
+                raw_mat_mins = material.get("labour_minutes")
+            if raw_mat_mins is not None and raw_mat_mins != "":
+                unit_mins = _strict_int(raw_mat_mins, minimum=0)
+                if unit_mins is None:
+                    return {
+                        "status": "HOLD_UNMAPPED",
+                        "quote_blocked": True,
+                        "reason": "Material unit_labour_mins is invalid or negative; manual review is required",
+                    }
+                any_material_mins_explicit = True
+            else:
+                unit_mins = 0
+
+            if is_ease_adjust:
+                if unit != Decimal("0.00"):
+                    return {
+                        "status": "HOLD_UNMAPPED",
+                        "quote_blocked": True,
+                        "reason": "LABOUR_EASE_ADJUST must have £0.00 material rate",
+                    }
+                if unit_mins <= 0 and not (door_mins_explicit is not None and door_mins_explicit > 0):
+                    return {
+                        "status": "HOLD_UNMAPPED",
+                        "quote_blocked": True,
+                        "reason": "LABOUR_EASE_ADJUST requires positive labour minutes",
+                    }
+            elif unit == Decimal("0.00") and not allow_zero:
                 return {
                     "status": "HOLD_UNMAPPED",
                     "quote_blocked": True,
-                    "reason": "Door labour minutes value is invalid or negative; manual review is required",
+                    "reason": "Zero-price ordinary SKU is not permitted without explicit allow_zero_rate authorisation",
                 }
-            labour_minutes += door_mins
+
+            line = (unit * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
+            material_base += line
+            door_line_mins_sum += lab_qty * unit_mins
+            description = str(
+                material.get("description")
+                or material.get("part_needed")
+                or material.get("custom_description")
+                or sku
+            )
+            unit_label = str(
+                material.get("unit")
+                or ("Adjustment" if is_ease_adjust else "Unit")
+            )
+            line_entry = {
+                "door_id": door_id,
+                "door_uid": door_uid,
+                "part_code": sku,
+                "description": description,
+                "unit": unit_label,
+                "pack_rule": pack_rule,
+                "qty": qty,
+                "mat_billing_qty": mat_qty,
+                "lab_install_qty": lab_qty,
+                "unit_labour_mins": unit_mins,
+                "unit_cost_gbp": str(unit),
+                "unit_material_gbp": str(unit),
+                "line_total_gbp": str(line),
+            }
+            if pack_size_val is not None:
+                line_entry["pack_size"] = pack_size_val
+            if allow_zero:
+                line_entry["allow_zero_rate"] = True
+            lines.append(line_entry)
+
+        if door_mins_explicit is not None:
+            # Ensure canonical material_lines sum reconciles to door labour_mins when line-level mins were omitted,
+            # without corrupting the physical lab_install_qty count.
+            if not any_material_mins_explicit and door_mins_explicit > 0 and len(lines) > door_lines_start:
+                first_line = lines[door_lines_start]
+                orig_lab_qty = first_line["lab_install_qty"]
+                if orig_lab_qty > 0 and door_mins_explicit % orig_lab_qty == 0:
+                    first_line["unit_labour_mins"] = door_mins_explicit // orig_lab_qty
+            labour_minutes += door_mins_explicit
+        else:
+            labour_minutes += door_line_mins_sum
 
     # Multiply before dividing to avoid repeating-decimal noise on 1/60 half-penny ties.
     labour = ((Decimal(labour_minutes) * labour_rate) / Decimal(60)).quantize(MONEY, rounding=ROUND_HALF_UP)

@@ -75,7 +75,8 @@ def test_calculate_quote_drc_s55a_ceil_pack_markup_precision_and_no_remedials():
     assert quote["client_show_markup"] is False
 
     empty_q = calculate_quote({
-        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20"},
+        "vat_treatment": "standard",
+        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"},
         "doors": [],
     })
     assert empty_q["status"] == "NO_REMEDIALS_REQUIRED"
@@ -86,7 +87,7 @@ def test_calculate_quote_non_vat_registered_and_fd90_fd120_ratings():
     from app.engine.validation_requote import RATINGS
     assert {"FD90", "FD90S", "FD120", "FD120S", "EI60", "EI120"}.issubset(RATINGS)
     quote = calculate_quote({
-        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.10", "vat_rate": "0.20"},
+        "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.10", "vat_rate": "0.20", "site_fee_gbp": "CONFIRMED_ZERO"},
         "vat_treatment": "not_vat_registered",
         "doors": [{"door_id": "FD-01", "labour_mins": 30, "materials": []}],
     })

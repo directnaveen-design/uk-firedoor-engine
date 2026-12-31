@@ -721,7 +721,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["B20"].font = bold_font
     ws_dash["B20"].fill = p3_fill
     ws_dash["B20"].border = border
-    ws_dash["C20"] = safe_excel_text(", ".join(str(x) for x in passed_ids), "None")
+    set_safe_text_cell(ws_dash["C20"], ", ".join(str(x) for x in passed_ids), "None")
     ws_dash["C20"].font = reg_font
     ws_dash["C20"].border = border
     ws_dash["C20"].alignment = Alignment(horizontal="center", wrap_text=True)
@@ -731,7 +731,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["B21"].font = bold_font
     ws_dash["B21"].fill = light_fill
     ws_dash["B21"].border = border
-    ws_dash["C21"] = safe_excel_text(", ".join(str(x) for x in no_access_ids), "None")
+    set_safe_text_cell(ws_dash["C21"], ", ".join(str(x) for x in no_access_ids), "None")
     ws_dash["C21"].font = reg_font
     ws_dash["C21"].border = border
     ws_dash["C21"].alignment = Alignment(horizontal="center", wrap_text=True)
@@ -741,7 +741,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     ws_dash["B22"].font = bold_font
     ws_dash["B22"].fill = p1_fill
     ws_dash["B22"].border = border
-    ws_dash["C22"] = safe_excel_text(excluded_summary, "None")
+    set_safe_text_cell(ws_dash["C22"], excluded_summary, "None")
     ws_dash["C22"].font = reg_font
     ws_dash["C22"].border = border
     ws_dash["C22"].alignment = Alignment(horizontal="center", wrap_text=True)
@@ -829,11 +829,20 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
             row_uid,
         ]
         for c_idx, val in enumerate(row_vals, start=1):
-            cell = ws_carp.cell(r, c_idx, val)
             if c_idx == 12:
-                cell.value = "Photo evidence not supplied"
+                cell = ws_carp.cell(r, c_idx)
+                set_safe_text_cell(cell, "Photo evidence not supplied")
+                cell.font = reg_font
+            elif c_idx in (1, 2, 3, 4, 5, 6, 11, 13):
+                cell = ws_carp.cell(r, c_idx)
+                set_safe_text_cell(cell, val)
+                cell.font = reg_font
+            elif c_idx == 8 and isinstance(val, str) and not val.startswith("="):
+                cell = ws_carp.cell(r, c_idx)
+                set_safe_text_cell(cell, val)
                 cell.font = reg_font
             else:
+                cell = ws_carp.cell(r, c_idx, val)
                 cell.font = reg_font
             cell.border = border
             cell.alignment = Alignment(vertical="center", wrap_text=True)
@@ -883,11 +892,13 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
     parts_list = list(unique_parts.values()) or [["No Catalogue Materials Required", "Unit", False]]
     for idx, (p_name, p_unit, is_unm) in enumerate(parts_list):
         r = 5 + idx
-        c_name = ws_bom.cell(r, 1, p_name)
+        c_name = ws_bom.cell(r, 1)
+        set_safe_text_cell(c_name, p_name)
         c_name.border = border
         c_name.alignment = Alignment(vertical="center", wrap_text=True)
 
-        c_unit_lbl = ws_bom.cell(r, 2, p_unit)
+        c_unit_lbl = ws_bom.cell(r, 2)
+        set_safe_text_cell(c_unit_lbl, p_unit)
         c_unit_lbl.border = border
         c_unit_lbl.alignment = Alignment(horizontal="center", vertical="center")
 
@@ -1090,14 +1101,18 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
 
     for idx, (d_id, m_name, m_unit, m_qty, m_cost, is_unm, row_uid) in enumerate(breakdown_rows):
         r = 5 + idx
-        c1 = ws_mb.cell(r, 1, d_id)
-        c2 = ws_mb.cell(r, 2, m_name)
-        c3 = ws_mb.cell(r, 3, m_unit)
+        c1 = ws_mb.cell(r, 1)
+        set_safe_text_cell(c1, d_id)
+        c2 = ws_mb.cell(r, 2)
+        set_safe_text_cell(c2, m_name)
+        c3 = ws_mb.cell(r, 3)
+        set_safe_text_cell(c3, m_unit)
         c4 = ws_mb.cell(r, 4, m_qty)
         c5 = ws_mb.cell(r, 5, m_cost)
         # Guarded line total: rejects negative or non-numeric manual entries cleanly
         c6 = ws_mb.cell(r, 6, f"=IF(AND(ISNUMBER(D{r}),ISNUMBER(E{r}),D{r}>0,E{r}>0), ROUND(D{r}*E{r}, 2), 0)")
-        c7 = ws_mb.cell(r, 7, row_uid)
+        c7 = ws_mb.cell(r, 7)
+        set_safe_text_cell(c7, row_uid)
 
         c5.number_format = GBP_FMT
         c6.number_format = GBP_FMT
@@ -1408,12 +1423,13 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
                         ["Door ID", "Floor / Location", "Rating", "Status", "Recorded Finding", "Proposed Action", "Page"]]]
         for record in sorted(status_records, key=lambda x: (int(x.get("source_page") or x.get("page") or 0), str(x.get("door_id") or ""))):
             raw_status = str(record.get("status") or "").strip().lower()
-            status = status_labels.get(raw_status, "FAIL")
+            status = status_labels.get(raw_status, "REVIEW")
             action = (record.get("remedial_action") or record.get("required_works") or "Specification required"
                       if status == "FAIL" else
-                      ("Safety hold — competent assessment required" if status == "EXCLUDED" and record.get("hazard_hold")
-                       else "Outside agreed fire-door scope" if status == "EXCLUDED"
-                       else "No remedial action recorded"))
+                      ("Status verification / manual review required" if status == "REVIEW" else
+                       ("Safety hold — competent assessment required" if status == "EXCLUDED" and record.get("hazard_hold")
+                        else "Outside agreed fire-door scope" if status == "EXCLUDED"
+                        else "No remedial action recorded")))
             status_data.append([
                 Paragraph(escape(safe_plain_text(record.get("door_id"), "Unknown")), cell_style),
                 Paragraph(escape(safe_plain_text(record.get("floor") or record.get("location"), "Not supplied")), cell_style),
@@ -1839,6 +1855,9 @@ def _collect_ready_line_items(building_info: dict, records: list[dict]) -> list[
         for idx, it in enumerate(q_lines):
             if not isinstance(it, dict):
                 raise ValueError(f"Malformed quote material line at index {idx}")
+            for req_key in ("description", "unit", "pack_rule", "unit_labour_mins"):
+                if req_key not in it or it.get(req_key) is None or (isinstance(it.get(req_key), str) and not it.get(req_key).strip()):
+                    raise ValueError(f"READY material_lines[{idx}] missing required canonical field '{req_key}'")
             did = _scrub_only(it.get("door_id"), "Unknown")
             uid = _scrub_only(it.get("door_uid") or uid_by_id.get(safe_plain_text(it.get("door_id"), "")) or did, did)
             mat_qty_raw = it.get("mat_billing_qty") if it.get("mat_billing_qty") is not None else it.get("qty")
@@ -1938,13 +1957,18 @@ def _write_ready_three_tab_workbook(building_info: dict, records: list[dict], ou
     else:
         raise ValueError("Missing approved material_markup for READY workbook")
     raw_sf = building_info.get("site_fee") if building_info.get("site_fee") is not None else building_info.get("setup_fee_gbp", totals.get("site_fee_gbp"))
-    if raw_sf is None:
+    if raw_sf is None or (isinstance(raw_sf, str) and not raw_sf.strip()):
         raise ValueError("Missing approved site_fee for READY workbook")
     if str(raw_sf).strip().upper() in {"CONFIRMED_ZERO", "NOT_APPLICABLE", "NONE"}:
         site_fee = Decimal("0.00")
     else:
         site_fee = _r2(_strict_nonneg_decimal(raw_sf, "site_fee"))
-    vat_treatment = str(totals.get("vat_treatment") or building_info.get("vat_treatment") or "standard").strip().lower()
+    raw_vat_treatment = totals.get("vat_treatment") or building_info.get("vat_treatment")
+    if raw_vat_treatment is None or not str(raw_vat_treatment).strip():
+        raise ValueError("Missing explicit vat_treatment for READY workbook")
+    vat_treatment = str(raw_vat_treatment).strip().lower()
+    if vat_treatment == "exempt":
+        raise ValueError("VAT-exempt treatment cannot be released without explicit confirmation")
     if vat_treatment in {"drc_20", "not_vat_registered"}:
         vat_rate_in = Decimal("0.00")
     else:

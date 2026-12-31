@@ -117,9 +117,15 @@ def _install_pipeline_fakes(monkeypatch, *, customer_ready, audit_mode="normal")
     })
     monkeypatch.setattr(main, "shared_review_decision", lambda *_args, **_kwargs: (False, []))
     monkeypatch.setattr(main, "build_priced_quote", lambda *_: {
-        "status": "REQUOTE_READY", "material_base_gbp": "68.00", "material_markup_gbp": "10.20",
+        "status": "REQUOTE_READY", "vat_treatment": "standard", "material_base_gbp": "68.00", "material_markup_gbp": "10.20",
         "material_total_gbp": "78.20", "labour_gbp": "37.00", "site_fee_gbp": "0.00",
         "net_total_gbp": "115.20", "vat_total_gbp": "23.04", "gross_total_gbp": "138.24",
+        "material_lines": [{
+            "door_id": "A-02", "door_uid": "A-02", "part_code": "CLOSER_OH_EN3",
+            "description": "EN3 overhead door closer", "unit": "Unit", "pack_rule": "UNIT",
+            "qty": 1, "mat_billing_qty": 1, "lab_install_qty": 1, "unit_labour_mins": 37,
+            "unit_cost_gbp": "68.00", "unit_material_gbp": "68.00", "line_total_gbp": "68.00",
+        }],
     })
     monkeypatch.setattr(main, "create_supabase_signed_preview_url", _signed_url)
     monkeypatch.setattr(main, "fetch_customer_credit_balance", _credit)

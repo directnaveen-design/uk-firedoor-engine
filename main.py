@@ -729,24 +729,103 @@ async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: 
         return None
 
 
-_RATE_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?(?:mm|cm|m)(?![a-z])|[a-z]+")
+_RATE_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?(?:mm|cm|m)?(?![a-z0-9])"
+    r"|[a-z]+\d+[a-z0-9]*(?:-\d+[a-z0-9]*)?"
+    r"|\d+(?:\.\d+)?(?:mm|cm|m)(?![a-z0-9])"
+    r"|\d+(?:\.\d+)?"
+    r"|[a-z]+"
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"[;\n]+|(?<!\d)\.(?!\d)|\s+but\s+|\s+however\s+", re.I)
+
+_RETAINED_NEGATION_RE = re.compile(
+    r"\b(?:existing|intact|retained|retain(?:\s+existing)?|working\s+ok|working\s+properly|"
+    r"do\s+not\s+replace|don't\s+replace|no\s+replacement\s+required|no\s+action\s+required|"
+    r"undamaged|serviceable|satisfactory|leave\s+as\s+is|as\s+existing|not\s+required)\b",
+    re.I,
+)
+
+_RATE_UNIT_EQUIVALENTS: dict[str, str] = {}
+for _canon_u, _aliases_u in {
+    "each": ("each", "ea", "no", "no.", "nos", "nos.", "unit", "units", "item", "items", "pc", "pcs", "piece", "pieces"),
+    "pair": ("pair", "pairs", "pr", "prs"),
+    "set": ("set", "sets"),
+    "pack": ("pack", "packs", "pk", "pks"),
+    "box": ("box", "boxes"),
+    "metre": ("m", "metre", "metres", "meter", "meters", "lm", "lin m", "linear metre", "linear metres", "linear meter", "linear meters", "l/m"),
+    "length": ("length", "lengths", "len"),
+    "adjustment": ("adjustment", "adj"),
+    "doorset": ("doorset", "doorsets", "door set", "door sets"),
+    "leaf": ("leaf", "leaves"),
+    "roll": ("roll", "rolls"),
+    "tube": ("tube", "tubes"),
+    "cartridge": ("cartridge", "cartridges"),
+    "bottle": ("bottle", "bottles"),
+    "sheet": ("sheet", "sheets"),
+    "kit": ("kit", "kits"),
+    "visit": ("visit", "visits"),
+}.items():
+    for _al in _aliases_u:
+        _RATE_UNIT_EQUIVALENTS[_al] = _canon_u
+
+
+def _canonical_rate_unit(value: object) -> str:
+    """Normalize a unit label to its exact canonical equivalence class.
+
+    Preserves dimensional qualifiers (e.g. 'Length (2.1m)' != 'Metre' and
+    'Length (2.1m)' != 'Length (2.4m)').
+    """
+    raw = re.sub(r"\s+", " ", str(value or "").strip().casefold())
+    if not raw:
+        return ""
+    if raw in _RATE_UNIT_EQUIVALENTS:
+        return _RATE_UNIT_EQUIVALENTS[raw]
+    raw_nodot = raw.rstrip(".")
+    if raw_nodot in _RATE_UNIT_EQUIVALENTS:
+        return _RATE_UNIT_EQUIVALENTS[raw_nodot]
+    return raw
+
+
+def _units_compatible(incoming_unit: object, rate_unit: object) -> bool:
+    """Return True iff incoming and rate-card units are exact canonical equivalents."""
+    inc = _canonical_rate_unit(incoming_unit)
+    rc = _canonical_rate_unit(rate_unit)
+    if not inc or not rc:
+        return True
+    return inc == rc
+
+
+def _split_product_clauses(text: object) -> list[str]:
+    """Split a product description into independent clauses for negation scoping."""
+    parts = _CLAUSE_SPLIT_RE.split(str(text or ""))
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _clause_is_negated_or_retained(clause: object) -> bool:
+    return bool(_RETAINED_NEGATION_RE.search(str(clause or "")))
 
 
 def _rate_match_tokens(value: object) -> list[str]:
     raw = re.sub(r"^UNMAPPED\s*[:—-]?\s*", "", str(value or ""), flags=re.I)
-    return _RATE_TOKEN_RE.findall(raw.casefold())
+    tokens = _RATE_TOKEN_RE.findall(raw.casefold())
+    # Normalize internal whitespace and multiplication sign in dimension tokens (e.g. '300 × 70mm' -> '300x70mm').
+    return [re.sub(r"\s+", "", tok).replace("×", "x") for tok in tokens]
 
 
 def _approved_alias_occurs(description: object, alias: object) -> bool:
-    """Require a contiguous token-sequence match with at least 2 tokens (prevents '30min'->'30m' and 1-word hits)."""
+    """Require a contiguous token-sequence match with >= 2 tokens in a non-negated clause."""
     needle = _rate_match_tokens(alias)
     if len(needle) < 2:
         return False
-    haystack = _rate_match_tokens(description)
-    if len(needle) > len(haystack):
-        return False
     span = len(needle)
-    return any(haystack[i : i + span] == needle for i in range(len(haystack) - span + 1))
+    for clause in _split_product_clauses(description):
+        if _clause_is_negated_or_retained(clause):
+            continue
+        haystack = _rate_match_tokens(clause)
+        if span <= len(haystack) and any(haystack[i : i + span] == needle for i in range(len(haystack) - span + 1)):
+            return True
+    return False
 
 
 def _rate_match_key(value: object) -> str:
@@ -809,7 +888,8 @@ def apply_customer_rate_cards(
             elif src_key not in index:
                 index[src_key] = target_row
 
-    # Tenant-scoped contractor SKU overrides (active only, exact customer_id match; never silently overwrite another canonical SKU!)
+    # Tenant-scoped contractor SKU overrides (active only, exact customer_id match).
+    # P4-02: check collisions against the ENTIRE mapping index (not only sku_rows).
     for ov in contractor_sku_overrides or []:
         if str(ov.get("customer_id") or "") != str(customer_id or ""):
             continue
@@ -819,12 +899,19 @@ def apply_customer_rate_cards(
         src_key = _rate_match_key(ov.get("contractor_sku"))
         if src_key and target_key in sku_rows:
             target_row = sku_rows[target_key]
-            if target_row.get("_ambiguous") or (src_key in sku_rows and src_key != target_key):
+            target_sku = target_row.get("canonical_sku")
+            if target_row.get("_ambiguous") or (
+                src_key in index and (
+                    index[src_key].get("_ambiguous")
+                    or index[src_key].get("canonical_sku") != target_sku
+                )
+            ):
                 index[src_key] = {"_ambiguous": True}
             else:
                 index[src_key] = target_row
 
     unmapped = []
+    review_reasons: list[str] = []
     for door in failed_doors:
         total, labour_minutes, door_unmapped = Decimal("0.00"), 0, False
         mats = door.get("materials") or []
@@ -868,12 +955,16 @@ def apply_customer_rate_cards(
                     material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                     door_unmapped = True
                     continue
+                adj_desc = adj_row.get("description") or "LABOUR_EASE_ADJUST"
                 material.update({
                     "part_code": "LABOUR_EASE_ADJUST",
-                    "part_needed": adj_row.get("description") or "LABOUR_EASE_ADJUST",
+                    "part_needed": adj_desc,
+                    "description": adj_desc,
                     "unit": "Adjustment",
+                    "pack_rule": "ADJUSTMENT",
                     "mat_billing_qty": 1,
                     "lab_install_qty": 1,
+                    "unit_labour_mins": minutes,
                     "unit_cost_gbp": "0.00",
                     "line_total_gbp": "0.00",
                     "is_unmapped": False,
@@ -881,17 +972,33 @@ def apply_customer_rate_cards(
                 labour_minutes += minutes
                 continue
 
+            desc_candidates = [
+                str(material.get(k) or "").strip()
+                for k in ("part_needed", "custom_description")
+                if str(material.get(k) or "").strip()
+            ]
+
+            # P4-04: Clause-level negation / retained-part guard for uncoded descriptions.
+            if (not raw_code or raw_code.upper() == "UNMAPPED") and desc_candidates:
+                if all(
+                    all(_clause_is_negated_or_retained(cl) for cl in _split_product_clauses(dtxt))
+                    for dtxt in desc_candidates
+                ):
+                    reason = "Retained/negated part mention blocked from replacement pricing."
+                    material.update({
+                        "is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None,
+                        "part_code": "UNMAPPED", "review_reason": reason,
+                    })
+                    review_reasons.append(f"Door {door.get('door_id')}: {reason}")
+                    door_unmapped = True
+                    continue
+
             if raw_code and raw_code.upper() != "UNMAPPED":
                 keys = [_rate_match_key(raw_code)]
             else:
                 keys = [_rate_match_key(material.get(k)) for k in ("part_needed", "custom_description")]
             matches = [index[k] for k in keys if k and k in index]
             if not matches and (not raw_code or raw_code.upper() == "UNMAPPED"):
-                desc_candidates = [
-                    str(material.get(k) or "").strip()
-                    for k in ("part_needed", "custom_description")
-                    if str(material.get(k) or "").strip()
-                ]
                 phrase_hits: dict[str, dict] = {}
                 for canon, prow, palias in phrase_aliases:
                     if any(_approved_alias_occurs(desc_txt, palias) for desc_txt in desc_candidates):
@@ -913,43 +1020,83 @@ def apply_customer_rate_cards(
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                 door_unmapped = True
                 continue
+
+            # P4-01 / P5-10: Strict rate-card unit compatibility BEFORE computing price.
+            incoming_unit = str(material.get("unit") or "").strip()
+            unit_is_explicit = material.get("unit_explicit", True)
+            rate_unit = str(row.get("unit") or "").strip()
+            if unit_is_explicit and incoming_unit and rate_unit and not _units_compatible(incoming_unit, rate_unit):
+                reason = f"Rate-card unit mismatch for {row['canonical_sku']}: incoming '{incoming_unit}' != rate-card '{rate_unit}'."
+                material.update({
+                    "is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None,
+                    "part_code": "UNMAPPED", "review_reason": reason,
+                })
+                review_reasons.append(f"Door {door.get('door_id')}: {reason}")
+                door_unmapped = True
+                continue
+
             try:
                 rate, raw_minutes = Decimal(str(row.get("unit_material_rate_gbp"))), row.get("labour_minutes")
                 if not rate.is_finite() or rate < 0 or raw_minutes is None or isinstance(raw_minutes, bool):
+                    raise InvalidOperation
+                # P5-09: Fail-closed zero-price ordinary SKU gate unless allow_zero_rate=True.
+                allow_zero = bool(row.get("allow_zero_rate") is True)
+                if rate == Decimal("0") and not allow_zero:
+                    reason = f"Zero-price ordinary SKU {row['canonical_sku']} rejected without allow_zero_rate=True."
+                    material["review_reason"] = reason
+                    review_reasons.append(f"Door {door.get('door_id')}: {reason}")
                     raise InvalidOperation
                 mins_dec = Decimal(str(raw_minutes))
                 if not mins_dec.is_finite() or mins_dec < 0 or mins_dec != mins_dec.to_integral_value():
                     raise InvalidOperation
                 minutes = int(mins_dec)
-                # Respect CEIL_PACK pack_size strictly as a positive non-bool integer >= 1
+                # P5-02 / P4-14: Fail-closed CEIL_PACK when pack_size is missing, invalid, or unavailable.
                 pack_size_raw = row.get("pack_size")
-                pack_rule = str(row.get("pack_rule") or "").upper()
-                if pack_rule == "CEIL_PACK" and pack_size_raw not in (None, ""):
-                    if isinstance(pack_size_raw, bool):
+                pack_rule = str(row.get("pack_rule") or "").strip().upper()
+                pack_size_val: int | None = None
+                if pack_rule == "CEIL_PACK" or ("PACK" in pack_rule and pack_rule != "PACK_EXEMPT"):
+                    if pack_size_raw in (None, "") or isinstance(pack_size_raw, bool):
+                        reason = f"CEIL_PACK SKU {row['canonical_sku']} missing valid pack_size."
+                        material["review_reason"] = reason
+                        review_reasons.append(f"Door {door.get('door_id')}: {reason}")
                         raise InvalidOperation
                     ps_dec = Decimal(str(pack_size_raw))
                     if not ps_dec.is_finite() or ps_dec < 1 or ps_dec != ps_dec.to_integral_value():
+                        reason = f"CEIL_PACK SKU {row['canonical_sku']} has invalid pack_size '{pack_size_raw}'."
+                        material["review_reason"] = reason
+                        review_reasons.append(f"Door {door.get('door_id')}: {reason}")
                         raise InvalidOperation
-                    mat_qty = int(math.ceil(qty / int(ps_dec)))
+                    pack_size_val = int(ps_dec)
+                    mat_qty = int(math.ceil(qty / pack_size_val))
                     if mat_qty < 1:
                         raise InvalidOperation
                 else:
+                    pack_rule = pack_rule or "UNIT"
                     mat_qty = qty
                 line = (rate * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
             except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                 door_unmapped = True
                 continue
-            material.update({
+            item_desc = row.get("description") or row["canonical_sku"]
+            update_fields = {
                 "part_code": row["canonical_sku"],
-                "part_needed": row.get("description") or row["canonical_sku"],
+                "part_needed": item_desc,
+                "description": item_desc,
                 "unit": row.get("unit") or material.get("unit") or "Item",
+                "pack_rule": pack_rule,
                 "mat_billing_qty": mat_qty,
                 "lab_install_qty": qty,
+                "unit_labour_mins": minutes,
                 "unit_cost_gbp": str(rate.quantize(MONEY, rounding=ROUND_HALF_UP)),
                 "line_total_gbp": str(line),
                 "is_unmapped": False,
-            })
+            }
+            if pack_size_val is not None:
+                update_fields["pack_size"] = pack_size_val
+            if allow_zero:
+                update_fields["allow_zero_rate"] = True
+            material.update(update_fields)
             total += line
             labour_minutes += minutes * qty
         if door_unmapped:
@@ -964,6 +1111,7 @@ def apply_customer_rate_cards(
             door.update({"part_code": primary["part_code"], "part_needed": primary["part_needed"],
                          "qty": primary["qty"], "unit_cost_gbp": primary["unit_cost_gbp"]})
     return {"ready": bool(failed_doors) and not unmapped, "unmapped_door_ids": unmapped,
+            "review_reasons": list(dict.fromkeys(review_reasons)),
             "release_state": "READY" if failed_doors and not unmapped else "QUOTE_BLOCKED"}
 
 
@@ -980,7 +1128,7 @@ async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str |
     if not customer_id:
         return [], None
     try:
-        rc_full_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,active,confirmed_at"
+        rc_full_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,allow_zero_rate,active,confirmed_at"
         rc_base_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,active,confirmed_at"
         r = await client.get(
             f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
@@ -1019,9 +1167,9 @@ async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str |
         if not str(profile.get("vat_treatment") or "").strip():
             raw_vat_mode = str(profile.get("vat_mode") or "").strip()
             norm_mode = raw_vat_mode.lower().replace("-", "_").replace(" ", "_")
-            # Never equate 'exempt' to 'not_vat_registered'; leave unset so commercial review handles it explicitly.
-            if raw_vat_mode and norm_mode != "exempt":
-                profile["vat_treatment"] = raw_vat_mode
+            # P5-03: Preserve 'exempt' distinctly; never default to 'standard' or conflate with 'not_vat_registered'.
+            if raw_vat_mode:
+                profile["vat_treatment"] = "exempt" if norm_mode == "exempt" else raw_vat_mode
         return rows, profile
     except Exception as exc:
         sentry_breadcrumb("Customer-scoped rate-card lookup unavailable; pricing held",
@@ -1087,21 +1235,130 @@ def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | Non
     hourly_rate = commercial.get("hourly_rate")
     markup = commercial.get("material_markup")
     vat_rate = commercial.get("vat_rate")
+    vat_treatment = commercial.get("vat_treatment")
+    site_fee = commercial.get("setup_fee_gbp") if commercial.get("setup_fee_gbp") is not None else commercial.get("site_fee")
     if hourly_rate is None or markup is None or vat_rate is None:
         return None
+    if vat_treatment is None or not str(vat_treatment).strip():
+        return None
+    from app.engine.validation_requote import is_explicit_site_fee
+    if not is_explicit_site_fee(site_fee):
+        return None
     quote = calculate_quote({
-        "vat_treatment": commercial.get("vat_treatment"),
+        "vat_treatment": vat_treatment,
         "cis_mentioned": bool(commercial.get("cis_mentioned", False)),
         "client_show_markup": bool(commercial.get("client_show_markup", False)),
         "rates": {
             "labour_rate_gbp": hourly_rate,
             "material_markup": markup,
             "vat_rate": vat_rate,
-            "site_fee_gbp": commercial.get("setup_fee_gbp"),
+            "site_fee_gbp": site_fee,
         },
         "doors": failed_doors,
     })
     return quote if quote.get("status") == "REQUOTE_READY" else None
+
+
+_REQUIRED_READY_LINE_FIELDS = (
+    "door_id", "door_uid", "part_code", "description", "unit", "pack_rule",
+    "mat_billing_qty", "lab_install_qty", "unit_cost_gbp", "unit_labour_mins",
+)
+
+_FINANCIAL_DOOR_FIELDS = (
+    "unit_cost_gbp", "unit_material_rate_gbp", "unit_material_gbp",
+    "line_total_gbp", "material_total_gbp", "total_parts_gbp",
+    "labour_cost_gbp", "door_total_gbp", "mat_billing_qty",
+    "lab_install_qty", "unit_labour_mins",
+)
+
+_FINANCIAL_MATERIAL_FIELDS = (
+    "unit_cost_gbp", "unit_material_rate_gbp", "unit_material_gbp",
+    "line_total_gbp", "material_total_gbp", "labour_cost_gbp",
+    "door_total_gbp", "mat_billing_qty", "lab_install_qty",
+    "unit_labour_mins", "pack_rule", "pack_size",
+)
+
+_FINANCIAL_BINFO_FIELDS = (
+    "quote_totals", "hourly_rate", "material_markup", "material_markup_pct",
+    "setup_fee_gbp", "site_fee", "vat_rate", "vat_treatment",
+)
+
+
+def validate_ready_material_lines_schema(quote: dict | None) -> list[str]:
+    """Validate canonical material_lines schema BEFORE READY XLSX generation (P5-01)."""
+    if not isinstance(quote, dict) or quote.get("status") != "REQUOTE_READY":
+        return ["Quote is not in REQUOTE_READY state."]
+    lines = quote.get("material_lines")
+    if not isinstance(lines, list):
+        return ["quote_totals.material_lines must be a list."]
+    errors: list[str] = []
+    for idx, line in enumerate(lines):
+        if not isinstance(line, dict):
+            errors.append(f"material_lines[{idx}] is not an object.")
+            continue
+        for field in _REQUIRED_READY_LINE_FIELDS:
+            val = line.get(field)
+            if field not in line or val is None or (isinstance(val, str) and not val.strip()):
+                errors.append(f"material_lines[{idx}] missing required field '{field}'.")
+        if str(line.get("part_code") or "").strip().upper() == "LABOUR_EASE_ADJUST":
+            try:
+                if Decimal(str(line.get("unit_cost_gbp"))) != Decimal("0.00"):
+                    errors.append(f"material_lines[{idx}] LABOUR_EASE_ADJUST must have £0.00 unit_cost_gbp.")
+            except (InvalidOperation, ValueError, TypeError):
+                errors.append(f"material_lines[{idx}] LABOUR_EASE_ADJUST has invalid unit_cost_gbp.")
+            try:
+                if int(line.get("unit_labour_mins")) <= 0:
+                    errors.append(f"material_lines[{idx}] LABOUR_EASE_ADJUST must have positive unit_labour_mins.")
+            except (ValueError, TypeError):
+                errors.append(f"material_lines[{idx}] LABOUR_EASE_ADJUST has invalid unit_labour_mins.")
+    return errors
+
+
+def scrub_financial_fields_for_hold(b_info: dict, failed_doors: list[dict]) -> tuple[dict, list[dict]]:
+    """Build atomic financial-free deep copies for READY -> QUOTE_BLOCKED demotion (P5-05)."""
+    import copy
+
+    clean_b_info = copy.deepcopy(b_info)
+    clean_failed = copy.deepcopy(failed_doors)
+
+    for key in _FINANCIAL_BINFO_FIELDS:
+        clean_b_info.pop(key, None)
+    clean_b_info["_priced_pack"] = False
+    clean_b_info["needs_review"] = True
+    clean_b_info["release_state"] = "QUOTE_BLOCKED"
+
+    scrubbed_by_uid: dict[str, dict] = {}
+    for door in clean_failed:
+        if not isinstance(door, dict):
+            continue
+        for key in _FINANCIAL_DOOR_FIELDS:
+            door.pop(key, None)
+        for mat in (door.get("materials") or []):
+            if isinstance(mat, dict):
+                for key in _FINANCIAL_MATERIAL_FIELDS:
+                    mat.pop(key, None)
+        dkey = str(door.get("door_uid") or door.get("door_id") or "")
+        if dkey:
+            scrubbed_by_uid[dkey] = door
+
+    new_status_records = []
+    for rec in (clean_b_info.get("all_status_records") or []):
+        if isinstance(rec, dict):
+            rkey = str(rec.get("door_uid") or rec.get("door_id") or "")
+            if rkey in scrubbed_by_uid:
+                new_status_records.append(scrubbed_by_uid[rkey])
+                continue
+            for key in _FINANCIAL_DOOR_FIELDS:
+                rec.pop(key, None)
+            for mat in (rec.get("materials") or []):
+                if isinstance(mat, dict):
+                    for key in _FINANCIAL_MATERIAL_FIELDS:
+                        mat.pop(key, None)
+        new_status_records.append(rec)
+    if "all_status_records" in clean_b_info:
+        clean_b_info["all_status_records"] = new_status_records
+
+    return clean_b_info, clean_failed
 
 
 async def post_callback_with_retry(
@@ -2441,14 +2698,18 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
     elif d.get("part_code") or d.get("part_needed"):
         code = str(d.get("part_code") or "").strip().upper()
         desc = str(d.get("custom_description") or d.get("part_needed") or "").strip()
+        scalar_unit = str(d.get("unit") or "").strip()
         if not code and desc:
             code = "UNMAPPED"
         qty, bad = parse_strict_positive_int(d.get("qty"))
         if code and code != "NO_PARTS_REQ":
             if bad or qty is None:
                 invalid_qty = True
-                items.append({"part_code":"UNMAPPED","qty":None,
-                              "part_needed":desc, "custom_description":desc})
+                entry = {"part_code":"UNMAPPED","qty":None,
+                         "part_needed":desc, "custom_description":desc}
+                if scalar_unit:
+                    entry["unit"] = scalar_unit
+                items.append(entry)
             elif code == "LABOUR_EASE_ADJUST":
                 if qty != 1:
                     invalid_qty = True
@@ -2462,8 +2723,11 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                     resolved = _catalogue_code_from_description(desc, qty, door_rating)
                     if resolved:
                         code = resolved
-                items.append({"part_code":code,"qty":qty,
-                              "part_needed":desc, "custom_description":desc})
+                entry = {"part_code":code,"qty":qty,
+                         "part_needed":desc, "custom_description":desc}
+                if scalar_unit:
+                    entry["unit"] = scalar_unit
+                items.append(entry)
     # Full doorset replacement supersedes loose leaf-repair hinge pads only; never drop dampers/glazing/UNMAPPED.
     if any(item["part_code"] in DOORSET_CODES for item in items):
         items = [item for item in items if item["part_code"] not in {"HINGE_PAD_1MM"}]
@@ -2683,6 +2947,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_needed": custom_desc,
                         "custom_description": custom_desc,
                         "unit": str(rm.get("unit") or "Item"),
+                        "unit_explicit": bool(str(rm.get("unit") or "").strip()),
                         "qty": q_dist[idx],
                         "unit_cost_gbp": None,
                         "line_total_gbp": None,
@@ -3055,12 +3320,44 @@ def run_track1_client_output_audit(
     excel_errors: list[str] = []
     pdf_errors: list[str] = []
     expected_statuses = {"PASS", "FAIL", "NO ACCESS", "NOT INSPECTED", "EXCLUDED"}
+    def _check_hidden_structure(wb) -> list[str]:
+        issues: list[str] = []
+        for sheet in wb.worksheets:
+            if getattr(sheet, "sheet_state", "visible") != "visible":
+                issues.append(f"Hidden worksheet detected: {sheet.title} (state={sheet.sheet_state}).")
+            for row_idx, rdim in sheet.row_dimensions.items():
+                if getattr(rdim, "hidden", False):
+                    issues.append(f"Unexpected hidden row {sheet.title}!{row_idx}.")
+            for col_key, cdim in sheet.column_dimensions.items():
+                if getattr(cdim, "hidden", False):
+                    issues.append(f"Unexpected hidden column {sheet.title}!{col_key}.")
+        return issues
+
+    expected_authoritative_ids = {
+        str(rec.get("door_id") or "").strip()
+        for rec in (building_info.get("all_status_records") or [])
+        if str(rec.get("door_id") or "").strip()
+    }
+
     if building_info.get("_priced_pack") is True:
+        totals = building_info.get("quote_totals") or {}
+        authorised_zero_skus = {
+            (str(ml.get("door_id") or "").strip(), str(ml.get("part_code") or "").strip().upper())
+            for ml in (totals.get("material_lines") or [])
+            if isinstance(ml, dict) and ml.get("allow_zero_rate") is True
+        }
+        for fd in failed_doors or []:
+            fd_id = str(fd.get("door_id") or "").strip()
+            for mat in (fd.get("materials") or []):
+                if isinstance(mat, dict) and mat.get("allow_zero_rate") is True:
+                    authorised_zero_skus.add((fd_id, str(mat.get("part_code") or "").strip().upper()))
+
         try:
             workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
             required = ["Commercial_Summary", "Client_Tender_Schedule", "Remedial_Line_Items"]
             if workbook.sheetnames != required:
                 excel_errors.append(f"Priced workbook tabs {workbook.sheetnames} do not match exact 3-tab schema {required}.")
+            excel_errors.extend(_check_hidden_structure(workbook))
             formula_count = 0
             for sheet in workbook.worksheets:
                 for row in sheet.iter_rows():
@@ -3076,9 +3373,65 @@ def run_track1_client_output_audit(
                 for cell_ref in ("B26", "B27", "B28", "B30", "B32", "B33", "B34"):
                     if cs_sheet[cell_ref].data_type != "f":
                         excel_errors.append(f"Missing live quote formula at Commercial_Summary!{cell_ref}.")
+            if "Client_Tender_Schedule" in workbook.sheetnames and expected_authoritative_ids:
+                sched_ws = workbook["Client_Tender_Schedule"]
+                present_xlsx_ids = {
+                    str(row[0] or "").strip()
+                    for row in sched_ws.iter_rows(min_row=2, min_col=2, max_col=2, values_only=True)
+                    if row and row[0] is not None and str(row[0]).strip()
+                }
+                missing_xlsx_ids = sorted(expected_authoritative_ids - present_xlsx_ids)
+                if missing_xlsx_ids:
+                    excel_errors.append("Priced XLSX is missing surveyed door ID(s): " + ", ".join(missing_xlsx_ids[:10]))
+            if "Remedial_Line_Items" in workbook.sheetnames:
+                li_ws = workbook["Remedial_Line_Items"]
+                for r_idx, row in enumerate(li_ws.iter_rows(min_row=2, min_col=1, max_col=8, values_only=True), start=2):
+                    if not row or all(v is None for v in row):
+                        continue
+                    li_door_id = str(row[1] or "").strip()
+                    li_sku = str(row[2] or "").strip().upper()
+                    li_unit_mat = row[7]
+                    if not li_sku or li_sku == "LABOUR_EASE_ADJUST" or li_sku == "LABOUR_ONLY":
+                        continue
+                    try:
+                        unit_dec = Decimal(str(li_unit_mat))
+                    except (InvalidOperation, ValueError, TypeError):
+                        excel_errors.append(f"Priced XLSX Remedial_Line_Items row {r_idx} has invalid unit material price.")
+                        continue
+                    if unit_dec == Decimal("0") and (li_door_id, li_sku) not in authorised_zero_skus:
+                        excel_errors.append(
+                            f"Unauthorised £0.00 ordinary SKU in Remedial_Line_Items row {r_idx}: {li_door_id}/{li_sku}."
+                        )
             workbook.close()
         except Exception as exc:
             excel_errors.append(f"Priced workbook inspection failed: {type(exc).__name__}")
+
+        # Verify cached commercial summary values (Net, VAT, Gross) match quote_totals exactly.
+        expected_amounts: dict[str, Decimal] = {}
+        try:
+            for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp"):
+                expected_amounts[key] = Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
+            wb_cached = openpyxl.load_workbook(xlsx_path, data_only=True, read_only=False)
+            if "Commercial_Summary" in wb_cached.sheetnames:
+                cs_cached = wb_cached["Commercial_Summary"]
+                for ref, key, label in (("B32", "net_total_gbp", "Net Total"), ("B33", "vat_total_gbp", "VAT Charged"), ("B34", "gross_total_gbp", "Total Payable")):
+                    raw_cached = cs_cached[ref].value
+                    if raw_cached is None or raw_cached == "":
+                        excel_errors.append(f"Missing cached value at Commercial_Summary!{ref} ({label}).")
+                    else:
+                        try:
+                            cached_dec = Decimal(str(raw_cached)).quantize(MONEY, rounding=ROUND_HALF_UP)
+                        except (InvalidOperation, ValueError, TypeError):
+                            excel_errors.append(f"Invalid cached value at Commercial_Summary!{ref} ({label}).")
+                        else:
+                            if cached_dec != expected_amounts[key]:
+                                excel_errors.append(
+                                    f"Cached XLSX {label} (£{cached_dec:,.2f}) does not match quote_totals (£{expected_amounts[key]:,.2f})."
+                                )
+            wb_cached.close()
+        except Exception as exc:
+            excel_errors.append(f"Cached workbook commercial summary inspection failed: {type(exc).__name__}")
+
         try:
             reader = PdfReader(pdf_path)
             pdf_text = " ".join(" ".join(page.extract_text() or "" for page in reader.pages).split())
@@ -3099,7 +3452,6 @@ def run_track1_client_output_audit(
                 door_id = str(record.get("door_uid") or record.get("door_id") or "").strip()
                 if door_id and not re.search(rf"(?<![A-Za-z0-9]){re.escape(door_id)}(?![A-Za-z0-9])", pdf_text):
                     pdf_errors.append(f"Priced PDF is missing surveyed door {door_id}.")
-            totals = building_info.get("quote_totals") or {}
             amounts = {key: Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
                        for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")}
             if amounts["net_total_gbp"] + amounts["vat_total_gbp"] != amounts["gross_total_gbp"]:
@@ -3144,6 +3496,7 @@ def run_track1_client_output_audit(
         for required_sheet in required_hold_sheets:
             if required_sheet not in workbook.sheetnames:
                 excel_errors.append(f"Static HOLD workbook is missing required tab: {required_sheet}.")
+        excel_errors.extend(_check_hidden_structure(workbook))
         for sheet in workbook.worksheets:
             for row in sheet.iter_rows():
                 for cell in row:
@@ -3163,6 +3516,16 @@ def run_track1_client_output_audit(
                             excel_errors.append(f"Static HOLD workbook leaked currency/pricing label at {sheet.title}!{cell.coordinate}.")
         if "Client_Tender_Schedule" in workbook.sheetnames and workbook["Client_Tender_Schedule"].max_column > 13:
             excel_errors.append("Static HOLD Client_Tender_Schedule exceeds 13 columns.")
+        if "Client_Tender_Schedule" in workbook.sheetnames and expected_authoritative_ids:
+            sched_ws = workbook["Client_Tender_Schedule"]
+            present_xlsx_ids = {
+                str(row[0] or "").strip()
+                for row in sched_ws.iter_rows(min_row=2, min_col=2, max_col=2, values_only=True)
+                if row and row[0] is not None and str(row[0]).strip()
+            }
+            missing_xlsx_ids = sorted(expected_authoritative_ids - present_xlsx_ids)
+            if missing_xlsx_ids:
+                excel_errors.append("Static HOLD XLSX is missing surveyed door ID(s): " + ", ".join(missing_xlsx_ids[:10]))
         if "QS_Unpriced_Actions" in workbook.sheetnames:
             action_sheet = workbook["QS_Unpriced_Actions"]
             if not any(
@@ -3227,7 +3590,8 @@ def run_track1_client_output_audit(
     except Exception as exc:
         pdf_errors.append(f"Client PDF open/inspection failed: {type(exc).__name__}")
     integrity_pass = not excel_errors and not pdf_errors
-    hold_no_rate = bool(building_info.get("hold_no_rate"))
+    # P5-07: Do not falsely force QUOTE_BLOCKED when there are zero failed/remedial doors.
+    hold_no_rate = False if building_info.get("no_remedials_required") else bool(building_info.get("hold_no_rate"))
     unmapped_count = sum(1 for door in failed_doors if door.get("is_unmapped"))
     quote_blocked = hold_no_rate or unmapped_count > 0
     hazard_holds = [door for door in excluded_doors if door.get("hazard_hold") is True]
@@ -4021,10 +4385,22 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
             if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"):
                 pre_audit_hold_reasons.append("Explicit review or commercial hold.")
+            from app.engine.validation_requote import is_explicit_site_fee as _is_explicit_site_fee
+            _missing_site_fee = not _is_explicit_site_fee(commercial.get("setup_fee_gbp"))
+            _ready_schema_errors = (
+                validate_ready_material_lines_schema(priced_quote)
+                if priced_quote is not None
+                else []
+            )
+            if _ready_schema_errors:
+                priced_quote = None
+                pre_audit_hold_reasons.append("Canonical material_lines schema incomplete for READY workbook.")
             eligible_for_priced_pack = (
                 not job.is_trial
                 and not no_remedials_required
                 and not quote_blocked_pre
+                and not _missing_site_fee
+                and not _ready_schema_errors
                 and priced_quote is not None
                 and len(pre_audit_hold_reasons) == 0
             )
@@ -4039,7 +4415,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "standard_version": effective_standard,
                 "survey_standard": survey_standard,
                 "pricing_basis": job.pricing_basis,
-                "hold_no_rate": (pricing_rates_source != "profile_confirmed" or not all(value is not None for value in (commercial.get("hourly_rate"), commercial.get("material_markup"), commercial.get("vat_rate")))),
+                "hold_no_rate": False if no_remedials_required else (
+                    pricing_rates_source != "profile_confirmed"
+                    or not all(value is not None for value in (commercial.get("hourly_rate"), commercial.get("material_markup"), commercial.get("vat_rate")))
+                    or _missing_site_fee
+                ),
                 "no_remedials_required": no_remedials_required,
                 "release_state": "NO_REMEDIALS_REQUIRED" if no_remedials_required else ("READY" if eligible_for_priced_pack else ("QUOTE_BLOCKED" if quote_blocked_pre else "HOLD")),
                 "census": independent_census,
@@ -4108,20 +4488,28 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 if eligible_for_priced_pack:
                     b_info["_priced_pack"] = True
                     b_info["release_state"] = "READY"
-                    await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
-                    with open(xlsx_local, "rb") as sf:
-                        b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
-                    b_info["output_sha256"] = b_info["output_xlsx_sha256"]
-                    await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
-                    try:
-                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
-                    except Exception as audit_exc:
-                        xray_result = {"integrity_pass": False, "needs_review": True, "review_reasons": [f"Priced X-Ray raised {type(audit_exc).__name__}."], "risk": "🔴 OUTPUT INTEGRITY HOLD", "details": ["Priced X-Ray raised an exception; priced files must not be uploaded."]}
+                    schema_errs = validate_ready_material_lines_schema(b_info.get("quote_totals"))
+                    if schema_errs:
+                        xray_result = {
+                            "integrity_pass": False,
+                            "needs_review": True,
+                            "review_reasons": schema_errs[:10],
+                            "risk": "🔴 OUTPUT INTEGRITY HOLD",
+                            "details": ["Pre-generation READY schema validation failed; demoting to QUOTE_BLOCKED."],
+                        }
+                    else:
+                        await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                        with open(xlsx_local, "rb") as sf:
+                            b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                        b_info["output_sha256"] = b_info["output_xlsx_sha256"]
+                        await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
+                        try:
+                            xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                        except Exception as audit_exc:
+                            xray_result = {"integrity_pass": False, "needs_review": True, "review_reasons": [f"Priced X-Ray raised {type(audit_exc).__name__}."], "risk": "🔴 OUTPUT INTEGRITY HOLD", "details": ["Priced X-Ray raised an exception; priced files must not be uploaded."]}
                     if not xray_result.get("integrity_pass") or xray_result.get("needs_review") or xray_result.get("review_reasons"):
-                        b_info["_priced_pack"] = False
-                        b_info.pop("quote_totals", None)
-                        b_info["needs_review"] = True
-                        b_info["release_state"] = "QUOTE_BLOCKED"
+                        # P5-05: Atomic deep-scrub of ALL financial fields before HOLD regeneration & DB persistence.
+                        b_info, failed_doors = scrub_financial_fields_for_hold(b_info, failed_doors)
                         needs_review, quote_blocked, release_state = True, True, "QUOTE_BLOCKED"
                         # Switch filenames strictly to QS_REVIEW_* when demoted from READY -> QUOTE_BLOCKED.
                         xlsx_fname = f"{site_slug}_{short_ref}_QS_REVIEW_SCHEDULE_v1.xlsx"
@@ -4137,7 +4525,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                             b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
                             b_info["output_xlsx_sha256"] = b_info["output_sha256"]
                         await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
-                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
+                        xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, {}, provider_trail, audit_total_pages, scanned_pdf_pages)
                         if not xray_result.get("integrity_pass"):
                             raise RuntimeError("Fallback unpriced HOLD pack failed X-Ray: " + "; ".join(xray_result.get("details", [])[:8]))
                         xray_result["needs_review"], xray_result["quote_blocked"], xray_result["review_reasons"] = True, True, reasons
@@ -4152,9 +4540,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                         b_info["output_xlsx_sha256"] = b_info["output_sha256"]
                     await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
                     xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
-                    quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids)
-                    needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial)
-                    release_state = "NO_REMEDIALS_REQUIRED" if (no_remedials_required and not quote_blocked and not needs_review) else ("QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review else "READY"))
+                    quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids or bool(_ready_schema_errors))
+                    needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial or bool(_ready_schema_errors))
+                    release_state = "NO_REMEDIALS_REQUIRED" if (no_remedials_required and not quote_blocked and not needs_review) else ("QUOTE_BLOCKED" if quote_blocked else "HOLD")
                     b_info["release_state"] = release_state
                 with open(pdf_local, "rb") as pf: b_info["output_pdf_sha256"] = hashlib.sha256(pf.read()).hexdigest()
                 with open(xlsx_local, "rb") as xf: b_info["output_xlsx_sha256"] = hashlib.sha256(xf.read()).hexdigest()
@@ -4235,13 +4623,17 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             stage = "UPDATE_DB_COMPLETED"
             quote_blocked = bool(
                 b_info.get("hold_no_rate") or xray_result.get("quote_blocked")
-                or unmapped_door_ids or missing_parts_total_ids
+                or unmapped_door_ids or missing_parts_total_ids or bool(_ready_schema_errors)
             )
             delivery_hold = bool(quote_blocked or needs_review)
             release_state = (
                 "NO_REMEDIALS_REQUIRED"
                 if (no_remedials_required and not quote_blocked and not needs_review)
-                else ("QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY"))
+                else (
+                    "QUOTE_BLOCKED"
+                    if quote_blocked
+                    else ("READY" if b_info.get("_priced_pack") is True and not delivery_hold else "HOLD")
+                )
             )
             completion_contract = {
                 "release_state": release_state,
