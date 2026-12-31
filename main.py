@@ -46,6 +46,7 @@ from app.engine.email_preprocessor import (
     classify_attachments,
     is_generic_client_handle,
     sanitize_email_text,
+    snapshot_attachments_meta,
     strip_subject_prefixes,
 )
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
@@ -53,6 +54,31 @@ from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
 from app.security.pii_scrubber import scrub as scrub_pii
 from app.engine.api import router as engine_hardening_router
+from app.engine.hold_finalizer import (
+    build_hold_callback_payload,
+    build_hold_status_record,
+    hold_idempotency_key,
+)
+from app.engine.lease_fencing import (
+    LeaseLostError,
+    acquire_job_lease,
+    assert_lease_owner,
+    clear_fence,
+)
+from app.engine.purge_retry import (
+    build_purge_failure_state,
+    build_purge_skipped_state,
+    build_purge_success_state,
+    fetch_purge_state,
+    persist_purge_state,
+    purge_alert_required,
+)
+from app.engine.release_contract import (
+    RELEASE_READY,
+    apply_release_contract,
+    classify_release_payload,
+)
+from app.engine.webhook_secret import assess_webhook_secret
 from app.ops.intelligence import (parse_command as ops_parse_command, resolve_screen as ops_resolve_screen, resolve_search as ops_resolve_search, answer_ops_question as ops_answer_question, callback_screen as ops_callback_screen, callback_data as ops_callback_data, callback_action as ops_callback_action, callback_context as ops_callback_context, callback_token_expired as ops_callback_token_expired)
 from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_limit_allowed, writes_enabled, claim_telegram_update
 from engine_guard import (
@@ -73,6 +99,9 @@ from engine_guard import (
 JOB_ID_RE = re.compile(r"^fd_[A-Za-z0-9_-]{6,64}$")
 MONEY = Decimal("0.01")
 CREDIT_REQUIRED_PER_JOB = 1
+# P1-05: a failed/quarantined job is acknowledged with its own state, never "delivered".
+FAILED_JOB_ACK_STATUS = "failed_recorded"
+HOLD_CALLBACK_LATCH: dict[str, str] = {}
 try:
     CREDIT_OVERDRAFT_LIMIT = int(os.getenv("CREDIT_OVERDRAFT_LIMIT", "-2"))
 except (TypeError, ValueError):
@@ -249,8 +278,12 @@ def validate_runtime_config():
             raise RuntimeError("N8N_CALLBACK_URL must use https:// with a valid host in production.")
     if missing:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
-    if len(WEBHOOK_SECRET) < 32:
-        raise RuntimeError("WEBHOOK_SECRET / INTERNAL_WEBHOOK_SECRET must be at least 32 characters long.")
+    secret_ok, secret_reason = assess_webhook_secret(WEBHOOK_SECRET)
+    if not secret_ok:
+        raise RuntimeError(
+            f"WEBHOOK_SECRET / INTERNAL_WEBHOOK_SECRET rejected ({secret_reason}): "
+            "use a random secret of at least 32 characters."
+        )
     if PRODUCTION_AI_ENABLED and not GEMINI_API_KEYS:
         raise RuntimeError("PRODUCTION_AI_ENABLED=true requires an approved Gemini API key.")
 
@@ -1374,7 +1407,9 @@ async def post_callback_with_retry(
 ) -> tuple[bool, int, str]:
     """Send one POST and accept only a complete Apps Script draft acknowledgement."""
     del attempts  # A callback is at-most-once; never repeat the POST on ambiguous outcomes.
-    payload = dict(payload or {})
+    # P1-01: the central release classifier is applied BEFORE building and sending
+    # the callback, so a late mutation cannot route a held job to the client.
+    payload, release_decision = apply_release_contract(payload or {})
     if not payload.get("idempotency_key"):
         event_key = f"{payload.get('job_id', '')}|{payload.get('event_type', '')}|{payload.get('pdf_path', '')}|{payload.get('xlsx_path', '')}"
         payload["idempotency_key"] = hashlib.sha256(event_key.encode("utf-8")).hexdigest()
@@ -1431,11 +1466,7 @@ async def post_callback_with_retry(
         draft_id = str(data.get("draft_id") or "").strip()
         if not draft_id or data.get("skipped") is True:
             return False, last_code, last_preview
-        is_hold = (
-            str(payload.get("delivery_status") or "").lower() == "held"
-            or str(payload.get("release_state") or "").upper() in {"HOLD", "QUOTE_BLOCKED"}
-        )
-        expected_draft_type = "admin_triage" if is_hold else "client_reply"
+        expected_draft_type = release_decision.draft_type
         draft_type = data.get("draft_type")
         if draft_type not in (None, "") and str(draft_type).strip() != expected_draft_type:
             return False, last_code, last_preview
@@ -1444,6 +1475,8 @@ async def post_callback_with_retry(
                 "draft_id": draft_id,
                 "draft_type": str(draft_type).strip() if draft_type not in (None, "") else None,
                 "delivery_status": str(data.get("delivery_status") or "").strip().lower() or None,
+                "release_state": release_decision.release_state or None,
+                "expected_draft_type": expected_draft_type,
             })
         return True, last_code, last_preview
     except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPError) as exc:
@@ -1485,10 +1518,24 @@ async def deliver_success_callback(
     delivery_state: dict | None = None,
 ) -> tuple[bool, int, str]:
     """Set the success latch immediately after callback confirmation and before DB logging."""
-    success_payload = dict(payload)
+    success_payload, release_decision = apply_release_contract(payload)
     success_payload["event_type"] = "delivery_success"
     key_material = f"{success_payload.get('job_id', '')}|delivery_success|{success_payload.get('pdf_path', '')}|{success_payload.get('xlsx_path', '')}"
     success_payload["idempotency_key"] = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+    callback_job_id = str(success_payload.get("job_id") or "")
+    try:
+        # P1-14: a worker that lost its lease must never fire a second draft callback.
+        await assert_lease_owner(
+            client, callback_job_id, stage="CALLBACK_DISPATCH",
+            base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY,
+        )
+    except LeaseLostError as lease_exc:
+        sentry_breadcrumb(
+            "Stale worker blocked from dispatching a callback",
+            category="pipeline.lease", level="error",
+            data={"job_id": callback_job_id, "reason": str(lease_exc)[:160]},
+        )
+        return False, 0, f"lease_lost: {str(lease_exc)[:200]}"
     try:
         acknowledgement = {}
         ok, code, preview = await post_callback_with_retry(
@@ -1504,7 +1551,7 @@ async def deliver_success_callback(
             delivery_state["acknowledgement"] = dict(acknowledgement)
         acknowledged_status = acknowledgement.get("delivery_status")
         if acknowledged_status not in {"drafted", "held"}:
-            acknowledged_status = "held" if str(success_payload.get("delivery_status") or "").lower() == "held" else "delivered"
+            acknowledged_status = "held" if release_decision.is_hold else "delivered"
         await _record_delivery_success_nonfatal(
             client,
             str(success_payload.get("job_id") or ""),
@@ -1515,6 +1562,10 @@ async def deliver_success_callback(
 
 
 async def touch_job_heartbeat(client: httpx.AsyncClient, job_id: str):
+    # P1-14: a stale worker must not refresh state it no longer owns.
+    await assert_lease_owner(
+        client, job_id, stage="JOB_HEARTBEAT", base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY
+    )
     response = await client.patch(
         f"{SUPABASE_URL}/rest/v1/compliance_jobs",
         params={"job_id": f"eq.{job_id}", "status": "eq.processing"},
@@ -1560,6 +1611,10 @@ async def update_job_status(client: httpx.AsyncClient, job_id: str, payload: dic
     body = dict(payload)
     if body.get("status") in {"completed", "failed", "quarantined"}:
         await stop_job_heartbeat(job_id)
+    # P1-14: fences every compliance_jobs write made through this helper.
+    await assert_lease_owner(
+        client, job_id, stage="UPDATE_JOB_STATUS", base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY
+    )
     body["updated_at"] = datetime.now(timezone.utc).isoformat()
     response = await client.patch(
         f"{SUPABASE_URL}/rest/v1/compliance_jobs",
@@ -1612,15 +1667,34 @@ async def persist_job_failure(client, job, stage: str, err_msg: str, permanent_d
         failure_ok, _failure_code, _failure_preview = await post_callback_with_retry(
             client, failure_payload, attempts=3, timeout=30.0
         )
+        # P1-05: never record a failed job as "delivered"; use the distinct ack state.
         await update_job_status(
             client,
             job.job_id,
-            {"delivery_status": "delivered" if failure_ok else "callback_failed"},
+            {"delivery_status": FAILED_JOB_ACK_STATUS if failure_ok else "callback_failed"},
         )
         return bool(failure_ok)
+    except LeaseLostError as lease_exc:
+        sentry_breadcrumb(
+            "Stale worker blocked from persisting a failure transition",
+            category="pipeline.lease", level="error",
+            data={"job_id": job.job_id, "reason": str(lease_exc)[:160]},
+        )
+        return False
     except Exception as callback_exc:
         sentry_capture_exception(callback_exc, stage="FAILURE_CALLBACK")
         return False
+
+
+async def _bind_job_lease(client: httpx.AsyncClient, job_id: str):
+    """Bind the durable lease fence for a claimed job (P1-14).
+
+    Returns ``None`` when the lease infrastructure is unavailable; raises
+    ``LeaseLostError`` when another live worker already owns the job.
+    """
+    return await acquire_job_lease(
+        client, job_id, base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY
+    )
 
 
 async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[bool, bool]:
@@ -1637,6 +1711,7 @@ async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[
     claim_response.raise_for_status()
     rows = claim_response.json()
     if isinstance(rows, list) and rows:
+        await _bind_job_lease(client, job_id)
         return True, False
 
     stale_cutoff = (now - timedelta(minutes=STALE_PROCESSING_MINUTES)).isoformat()
@@ -1654,7 +1729,9 @@ async def claim_job_processing(client: httpx.AsyncClient, job_id: str) -> tuple[
     reclaim_response.raise_for_status()
     reclaimed_rows = reclaim_response.json()
     if isinstance(reclaimed_rows, list) and reclaimed_rows:
+        await _bind_job_lease(client, job_id)
         return True, True
+    clear_fence(job_id)
     return False, False
 
 
@@ -1762,30 +1839,94 @@ def split_pdf_into_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20, overlap: 
     return split_pdf_reader_into_chunks(reader, pdf_bytes, pages_per_chunk=pages_per_chunk, overlap=overlap)
 
 
+async def _record_purge_state(client: httpx.AsyncClient, job_id: str, state: dict) -> bool:
+    """Persist purge accounting; never raises into the pipeline."""
+    try:
+        return await persist_purge_state(
+            client, job_id, state, base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY
+        )
+    except Exception as exc:  # noqa: BLE001 - purge accounting is best effort
+        logger.warning("GDPR purge state write failed for job_id=%s (reason=%s)", job_id, type(exc).__name__)
+        return False
+
+
+async def _next_purge_attempt(client: httpx.AsyncClient, job_id: str) -> int:
+    try:
+        row = await fetch_purge_state(
+            client, job_id, base_url=SUPABASE_URL, api_key=SUPABASE_SECRET_KEY
+        )
+    except Exception:  # noqa: BLE001 - a missing counter starts at the first attempt
+        return 1
+    try:
+        return int((row or {}).get("purge_attempts") or 0) + 1
+    except (TypeError, ValueError):
+        return 1
+
+
 async def purge_raw_survey_object(
     client: httpx.AsyncClient,
     server_pdf_path: str,
     job_id: str | None = None,
+    *,
+    persist_state: bool | None = None,
 ) -> bool:
-    """Best-effort UK GDPR zero-retention deletion of uploaded raw survey object."""
+    """Best-effort UK GDPR zero-retention deletion with durable retry accounting."""
     derived_job_id = str(job_id or (server_pdf_path.split("/", 1)[0] if server_pdf_path else "") or "unknown").strip()
+    should_persist = bool(job_id) if persist_state is None else bool(persist_state)
+    object_path = str(server_pdf_path or "").strip()
+
     if not ZERO_RETENTION_PURGE:
         logger.warning("GDPR raw-survey purge skipped for job_id=%s (reason=purge_disabled)", derived_job_id)
+        if should_persist:
+            await _record_purge_state(
+                client, derived_job_id, {**build_purge_skipped_state(reason="purge_disabled"), "purge_object_path": object_path}
+            )
         return False
-    if not server_pdf_path or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+    if not object_path or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
         logger.warning("GDPR raw-survey purge skipped for job_id=%s (reason=missing_config_or_path)", derived_job_id)
         return False
     delete_fn = getattr(client, "delete", None)
     if not callable(delete_fn):
         logger.warning("GDPR raw-survey purge failed for job_id=%s (reason=client_missing_delete)", derived_job_id)
         return False
+
+    attempts = await _next_purge_attempt(client, derived_job_id) if should_persist else 1
+
+    async def _fail(reason: str) -> bool:
+        if should_persist:
+            await _record_purge_state(
+                client,
+                derived_job_id,
+                build_purge_failure_state(attempts=attempts, error=reason, object_path=object_path),
+            )
+            if purge_alert_required(attempts):
+                try:
+                    _schedule_ops_alert(
+                        "PURGE_RETRY_REQUIRED", job_id=derived_job_id, stage="GDPR_PURGE",
+                        severity="CRITICAL" if attempts >= 5 else "WARN",
+                        summary=f"Zero-retention purge has failed {attempts} time(s); operator retry required.",
+                    )
+                except Exception:  # noqa: BLE001 - alerting must never mask the purge failure
+                    pass
+        return False
+
     try:
         resp = await delete_fn(
-            f"{SUPABASE_URL}/storage/v1/object/raw-surveys/{server_pdf_path}",
+            f"{SUPABASE_URL}/storage/v1/object/raw-surveys/{object_path}",
             headers=sb_headers(content_type=""),
             timeout=15.0,
         )
         if resp.status_code in {200, 204, 404}:
+            if should_persist:
+                await _record_purge_state(
+                    client,
+                    derived_job_id,
+                    build_purge_success_state(
+                        already_purged=resp.status_code == 404,
+                        attempts=attempts,
+                        object_path=object_path,
+                    ),
+                )
             return True
         logger.warning(
             "GDPR raw-survey purge failed for job_id=%s (reason=http_%s)",
@@ -1798,7 +1939,7 @@ async def purge_raw_survey_object(
             level="warning",
             data={"job_id": derived_job_id, "status_code": resp.status_code},
         )
-        return False
+        return await _fail(f"http_{resp.status_code}")
     except Exception as exc:
         logger.warning(
             "GDPR raw-survey purge failed for job_id=%s (reason=%s)",
@@ -1811,7 +1952,7 @@ async def purge_raw_survey_object(
             level="warning",
             data={"job_id": derived_job_id, "error_type": type(exc).__name__},
         )
-        return False
+        return await _fail(type(exc).__name__)
 
 
 async def fetch_parent_job_state(client: httpx.AsyncClient, parent_job_id: str | None) -> dict | None:
@@ -4017,6 +4158,156 @@ def _carry_forward_unresolved_holds(
     return carried
 
 
+_HOLD_INPUT_STAGES = frozenset({
+    "CLAIM_JOB", "DOWNLOAD_SURVEY", "TRIAL_SLICE", "DETERMINISTIC_EXTRACTION", "AI_EXTRACTION",
+})
+
+_SECURITY_HOLD_MARKERS = (
+    "ZIP BOMB", "EXCEEDS SAFE UNCOMPRESSED", "FORBIDDEN XML DTD",
+    "EXCEEDS 25", "SIZE LIMIT", "BYTE LIMIT",
+)
+_PARSE_HOLD_MARKERS = (
+    "PDFVALIDATIONERROR", "SURVEYVALIDATIONERROR", "SCANNEDPDFERROR",
+    "NOT A VALID PDF", "INPUT IS NOT A PDF", "NOT A VALID XLSX ARCHIVE",
+    "NOT A VALID DOCX ARCHIVE", "MISSING A HEADER ROW", "XLSX FILE IS EMPTY",
+    "XLSX CONTAINS NO DOOR RECORDS", "DOCX IS MISSING", "INPUT IS NOT A VALID",
+)
+
+
+def resolve_pipeline_release_state(
+    *,
+    release_state: str,
+    quote_blocked: bool,
+    needs_review: bool,
+    pdf_path: str | None = None,
+    xlsx_path: str | None = None,
+    include_internal_qs: bool = False,
+) -> tuple[str, bool, bool, bool]:
+    """Return ``(release_state, delivery_hold, quote_blocked, needs_review)`` (P1-01/P1-10)."""
+    decision = classify_release_payload({
+        "release_state": release_state,
+        "quote_blocked": bool(quote_blocked),
+        "needs_review": bool(needs_review),
+        "delivery_status": "held" if (quote_blocked or needs_review) else "pending_callback",
+        "pdf_path": pdf_path,
+        "xlsx_path": xlsx_path,
+        "include_internal_qs": bool(include_internal_qs),
+    })
+    return (
+        decision.release_state,
+        decision.is_hold,
+        bool(quote_blocked or decision.is_hold),
+        bool(needs_review or decision.is_hold),
+    )
+
+
+def hold_state_for_input_error(exc: BaseException | str) -> str | None:
+    """Map an input parse/security error to a canonical HOLD state (P1-03)."""
+    message = str(exc or "")
+    upper = message.upper()
+    if "PAGE COUNT" in upper or "OUT OF BOUNDS (1-" in upper:
+        return "HOLD_PAGE_LIMIT"
+    if "UNSUPPORTED SURVEY FORMAT" in upper or "UNSUPPORTEDBINARYXLSERROR" in upper or "LEGACY BINARY .XLS" in upper:
+        return "HOLD_UNSUPPORTED_FORMAT"
+    if any(marker in upper for marker in _SECURITY_HOLD_MARKERS):
+        return "HOLD_SECURITY_REJECTED"
+    if any(marker in upper for marker in _PARSE_HOLD_MARKERS):
+        return "HOLD_PARSE_FAILED"
+    return None
+
+
+async def finalize_hold_job(
+    client: httpx.AsyncClient,
+    *,
+    job: ProcessJobRequest,
+    tracker: TelegramJobTracker | None,
+    release_state: str,
+    error_message: str,
+    reasons: list[str] | None = None,
+    counters: dict | None = None,
+    alert_code: str | None = None,
+    alert_summary: str | None = None,
+    alert_severity: str = "WARN",
+    send_callback: bool = True,
+) -> dict:
+    """One shared HOLD finalizer: canonical state + one idempotent admin callback (P1-03)."""
+    record = build_hold_status_record(
+        release_state=release_state,
+        error_message=error_message,
+        reasons=reasons,
+        counters=counters,
+    )
+    result = {
+        "job_id": job.job_id,
+        "release_state": record["release_state"],
+        "callback_attempted": False,
+        "callback_ok": False,
+        "callback_deduplicated": False,
+    }
+    try:
+        await update_job_status(client, job.job_id, record)
+    except LeaseLostError:
+        raise
+    except Exception as status_exc:
+        sentry_capture_exception(status_exc, stage="HOLD_STATUS_UPDATE")
+        sentry_breadcrumb(
+            "HOLD status update failed", category="pipeline.hold", level="error",
+            data={"job_id": job.job_id, "error_type": type(status_exc).__name__},
+        )
+    if alert_code:
+        _schedule_ops_alert(
+            alert_code, job_id=job.job_id, stage="EARLY_HOLD", severity=alert_severity,
+            summary=alert_summary or error_message,
+        )
+    if tracker is not None:
+        try:
+            await tracker.append_status(client, f"{record['release_state']} — {error_message}"[:900])
+        except Exception as telegram_exc:
+            sentry_capture_exception(telegram_exc, stage="HOLD_TELEGRAM")
+    if not (send_callback and N8N_CALLBACK_URL and WEBHOOK_SECRET):
+        return result
+    idempotency_key = hold_idempotency_key(job.job_id, record["release_state"])
+    if HOLD_CALLBACK_LATCH.get(job.job_id) == idempotency_key:
+        result["callback_deduplicated"] = True
+        return result
+    payload = build_hold_callback_payload(
+        job_id=job.job_id,
+        release_state=record["release_state"],
+        error_message=error_message,
+        reasons=reasons,
+        gmail_thread_id=getattr(job, "gmail_thread_id", "") or "",
+        sender_email=getattr(job, "sender_email", "") or "",
+        counters=counters,
+        extra={"webhook_secret": WEBHOOK_SECRET, "idempotency_key": idempotency_key},
+    )
+    acknowledgement: dict = {}
+    result["callback_attempted"] = True
+    try:
+        ok, code, preview = await post_callback_with_retry(
+            client, payload, attempts=1, timeout=30.0, acknowledgement=acknowledgement
+        )
+    except LeaseLostError:
+        raise
+    except Exception as callback_exc:
+        ok, code, preview = False, 0, safe_error_summary(callback_exc)[:300]
+    result.update({"callback_ok": bool(ok), "callback_code": code, "callback_preview": preview})
+    HOLD_CALLBACK_LATCH[job.job_id] = idempotency_key
+    if len(HOLD_CALLBACK_LATCH) > 512:
+        HOLD_CALLBACK_LATCH.clear()
+    if ok:
+        try:
+            await update_job_status(
+                client, job.job_id,
+                {"delivery_status": "held", "gmail_draft_id": acknowledgement.get("draft_id")}
+                if acknowledgement.get("draft_id") else {"delivery_status": "held"},
+            )
+        except LeaseLostError:
+            raise
+        except Exception as status_exc:
+            sentry_capture_exception(status_exc, stage="HOLD_ACK_STATUS")
+    return result
+
+
 async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | None = None):
     stage = "INIT"
     tracker = TelegramJobTracker(job.job_id)
@@ -4032,6 +4323,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         try:
             stage = "CLAIM_JOB"
+            # P1-14: the claim PATCHes are conditional (pending / stale-processing only)
+            # and are immediately followed by lease acquisition, so a stale worker
+            # aborts here before any further state write or callback.
             claimed, was_reclaimed = await claim_job_processing(client, job.job_id)
             if claimed:
                 start_job_heartbeat(client, job.job_id)
@@ -4040,6 +4334,19 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 return
             if was_reclaimed:
                 provider_trail.append(f"LEASE_RECLAIMED(>{STALE_PROCESSING_MINUTES}m)")
+            if job.source_format not in SUPPORTED_SURVEY_FORMATS:
+                await finalize_hold_job(
+                    client,
+                    job=job,
+                    tracker=tracker,
+                    release_state="HOLD_UNSUPPORTED_FORMAT",
+                    error_message=(
+                        f"Unsupported survey format '{job.source_format}'; "
+                        f"expected one of: {', '.join(sorted(SUPPORTED_SURVEY_FORMATS))}."
+                    ),
+                    reasons=[f"HOLD_UNSUPPORTED_FORMAT: {job.source_format}"],
+                )
+                return
 
             await tracker.update(
                 client,
@@ -4083,15 +4390,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 parent_row = await fetch_parent_job_state(client, job.parent_job_id)
                 revision_decision = evaluate_revision_guard(job, pdf_sha256, parent_row)
                 if not revision_decision["allow"]:
-                    await update_job_status(client, job.job_id, {
-                        "status": "completed",
-                        "delivery_status": "held",
-                        "release_state": "HOLD",
-                        "quote_blocked": True,
-                        "needs_review": True,
-                        "error_message": f"Revision guard skipped job: {revision_decision['reason']}",
-                    })
-                    await tracker.append_status(client, f"Revision guard skipped duplicate/mismatched job ({revision_decision['reason']}).")
+                    await finalize_hold_job(
+                        client,
+                        job=job,
+                        tracker=tracker,
+                        release_state="HOLD",
+                        error_message=f"Revision guard skipped job: {revision_decision['reason']}",
+                        reasons=[f"HOLD_REVISION_REJECTED: {revision_decision['reason']}"],
+                    )
                     return
 
             # Email attachment preflight: link-only/malformed metadata -> HOLD; extra rate-cards/addenda/surveys -> HOLD warning
@@ -4104,15 +4410,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                         if h_code == "HOLD_MALFORMED_ATTACHMENT_META"
                         else "Link-only or missing survey attachment; client must attach PDF/CSV/XLSX/DOCX directly."
                     )
-                    await update_job_status(client, job.job_id, {
-                        "status": "completed",
-                        "delivery_status": "held",
-                        "release_state": h_code,
-                        "quote_blocked": True,
-                        "needs_review": True,
-                        "error_message": msg,
-                    })
-                    await tracker.append_status(client, f"{h_code} — {msg}")
+                    await finalize_hold_job(
+                        client,
+                        job=job,
+                        tracker=tracker,
+                        release_state=h_code,
+                        error_message=msg,
+                        reasons=[f"{h_code}: {msg}"],
+                    )
                     return
                 if att_info.get("multiple_surveys"):
                     attachment_warnings.append("Multiple survey attachments detected — verify which survey file is authoritative before release.")
@@ -4155,34 +4460,33 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 if not pdf_reader.is_encrypted and (total_pages == 0 or total_pages > MAX_PDF_PAGES):
                     del pdf_reader
                     gc.collect()
-                    raise ValueError(f"PDFValidationError: PDF page count ({total_pages}) out of bounds (1-{MAX_PDF_PAGES}).")
+                    await finalize_hold_job(
+                        client,
+                        job=job,
+                        tracker=tracker,
+                        release_state="HOLD_PAGE_LIMIT",
+                        error_message=(
+                            f"PDFValidationError: PDF page count ({total_pages}) out of bounds "
+                            f"(1-{MAX_PDF_PAGES}). Split the survey and resubmit."
+                        ),
+                        reasons=[f"HOLD_PAGE_LIMIT: {total_pages} pages exceeds the {MAX_PDF_PAGES} page cap."],
+                    )
+                    return
                 if not PRODUCTION_AI_ENABLED and total_pages > 0 and scanned_pdf_pages >= total_pages:
                     del pdf_reader
                     gc.collect()
-                    manual_hold = {
-                        "status": "completed",
-                        "delivery_status": "held",
-                        "release_state": "HOLD_TIER_B_MANUAL",
-                        "quote_blocked": True,
-                        "needs_review": True,
-                        "total_surveyed": 0,
-                        "failed_count": 0,
-                        "passed_count": 0,
-                        "no_access_count": 0,
-                        "not_inspected_count": 0,
-                        "excluded_count": 0,
-                        "xlsx_path": None,
-                        "pdf_path": None,
-                        "output_pdf_sha256": None,
-                        "output_xlsx_sha256": None,
-                        "error_message": "Scanned/image-only PDF cannot be deterministically extracted in Track 1; manual review required.",
-                    }
-                    await update_job_status(client, job.job_id, manual_hold)
-                    _schedule_ops_alert(
-                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="TIER_B_MANUAL_HOLD", severity="WARN",
-                        summary="Scanned/image-only survey held for manual review; no AI provider call or client draft was attempted.",
+                    await finalize_hold_job(
+                        client,
+                        job=job,
+                        tracker=tracker,
+                        release_state="HOLD_TIER_B_MANUAL",
+                        error_message="Scanned/image-only PDF cannot be deterministically extracted in Track 1; manual review required.",
+                        reasons=["HOLD_TIER_B_MANUAL: scanned/image-only PDF requires manual review."],
+                        counters={"total_surveyed": 0, "failed_count": 0, "passed_count": 0,
+                                  "no_access_count": 0, "not_inspected_count": 0, "excluded_count": 0},
+                        alert_code="PROACTIVE_QA_HOLD",
+                        alert_summary="Scanned/image-only survey held for manual review; no AI provider call or client draft was attempted.",
                     )
-                    await tracker.append_status(client, "HOLD_TIER_B_MANUAL — scanned/image-only PDF requires manual review; no client draft created.")
                     return
                 if not pdf_reader.is_encrypted:
                     validate_pdf_image_budgets(pdf_reader)
@@ -4258,6 +4562,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     chunk_advisory_warnings.extend(res.get("advisory_warnings") or [])
                     models_used_set.add(mdl)
             chunk_advisory_warnings = list(dict.fromkeys(scrub_pii_text(str(w)) for w in chunk_advisory_warnings if w))
+            # P1-02: attachment advisories reach operators only (never the client pack).
+            advisory_warnings = list(dict.fromkeys(
+                chunk_advisory_warnings + [scrub_pii_text(str(w)) for w in attachment_warnings if str(w or "").strip()]
+            ))
+            attachments_snapshot = snapshot_attachments_meta(job.attachments_meta, scrub=scrub_pii_text)
 
             if chunk_errors or not chunk_results:
                 current_location = "; ".join(chunk_errors) or "No successful extraction chunk was returned."
@@ -4407,33 +4716,17 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             if total_surveyed == 0:
                 if chunk_review_reasons:
                     diagnostic = "; ".join(str(reason) for reason in chunk_review_reasons)[:1800]
-                    manual_hold = {
-                        "status": "completed",
-                        "delivery_status": "held",
-                        "release_state": "HOLD_TIER_B_MANUAL",
-                        "quote_blocked": True,
-                        "needs_review": True,
-                        "total_surveyed": 0,
-                        "failed_count": 0,
-                        "passed_count": 0,
-                        "no_access_count": 0,
-                        "not_inspected_count": 0,
-                        "excluded_count": 0,
-                        "xlsx_path": None,
-                        "pdf_path": None,
-                        "output_pdf_sha256": None,
-                        "output_xlsx_sha256": None,
-                        "error_message": f"DETERMINISTIC_ZERO_DOORS_HOLD: {diagnostic}",
-                    }
-                    await update_job_status(client, job.job_id, manual_hold)
-                    _schedule_ops_alert(
-                        "PROACTIVE_QA_HOLD", job_id=job.job_id, stage="DETERMINISTIC_EXTRACTION",
-                        severity="WARN",
-                        summary="No confirmed door rows extracted; parser diagnostics retained and job held for manual review.",
-                    )
-                    await tracker.append_status(
+                    await finalize_hold_job(
                         client,
-                        "HOLD_TIER_B_MANUAL — no confirmed door rows; schedule/scanned-page diagnostics retained. No quote or client deliverable created.",
+                        job=job,
+                        tracker=tracker,
+                        release_state="HOLD_TIER_B_MANUAL",
+                        error_message=f"DETERMINISTIC_ZERO_DOORS_HOLD: {diagnostic}",
+                        reasons=[f"HOLD_EMPTY_CENSUS: {diagnostic}"],
+                        counters={"total_surveyed": 0, "failed_count": 0, "passed_count": 0,
+                                  "no_access_count": 0, "not_inspected_count": 0, "excluded_count": 0},
+                        alert_code="PROACTIVE_QA_HOLD",
+                        alert_summary="No confirmed door rows extracted; parser diagnostics retained and job held for manual review.",
                     )
                     return
                 raise ValueError("ZeroDoorsError: No fire door inspection records were found in the uploaded PDF.")
@@ -4790,6 +5083,16 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     else ("READY" if b_info.get("_priced_pack") is True and not delivery_hold else "HOLD")
                 )
             )
+            # P1-01/P1-10: one central classifier decides the canonical state and
+            # draft route before anything is persisted or sent.
+            release_state, delivery_hold, quote_blocked, needs_review = resolve_pipeline_release_state(
+                release_state=release_state,
+                quote_blocked=quote_blocked,
+                needs_review=bool(needs_review),
+                pdf_path=pdf_remote,
+                xlsx_path=xlsx_remote,
+                include_internal_qs=bool(job.include_internal_qs),
+            )
             completion_contract = {
                 "release_state": release_state,
                 "quote_blocked": quote_blocked,
@@ -4808,14 +5111,22 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "vat_total_gbp": safe_nonnegative_money(priced_quote.get("vat_total_gbp")) if release_state == "READY" and not job.is_trial and priced_quote else None,
                 "gross_total_gbp": safe_nonnegative_money(priced_quote.get("gross_total_gbp")) if release_state == "READY" and not job.is_trial and priced_quote else None,
             }
-            await update_job_status(client, job.job_id, {
+            completion_update = {
                 "status": "completed",
                 "delivery_status": "held" if delivery_hold else "pending_callback",
                 "xlsx_url": xlsx_remote,
                 "pdf_url": pdf_remote,
                 "extracted_doors_json": failed_doors,
+                "attachments_meta": attachments_snapshot,
+                "review_reasons": [scrub_pii_text(str(r)) for r in reasons][:50],
+                "xray_passed": bool(xray_result.get("integrity_pass")) if xray_result else False,
+                "priced_pack_ready": bool(release_state == RELEASE_READY and not job.is_trial and priced_quote),
+                "pricing_rates_source": pricing_rates_source,
                 **completion_contract,
-            })
+            }
+            if release_state == RELEASE_READY and not job.is_trial and priced_quote:
+                completion_update["quote_totals"] = priced_quote
+            await update_job_status(client, job.job_id, completion_update)
 
             stage = "APPS_SCRIPT_CALLBACK"
             current_location = "Checking delivery hold before any Gmail draft callback."
@@ -4874,14 +5185,30 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "unmapped_door_ids": unmapped_door_ids,
                 "needs_review": needs_review,
                 "reasons": reasons,
-                "advisory_warnings": list(chunk_advisory_warnings),
-                "operator_review_checklist": list(chunk_advisory_warnings),
+                "advisory_warnings": list(advisory_warnings),
+                "operator_review_checklist": list(advisory_warnings),
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
                 "email_rate_mismatch": commercial.get("email_rate_mismatch", False),
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
                 "email_draft_plain": email_draft_plain,
             }
+            callback_payload["include_internal_qs"] = bool(
+                job.include_internal_qs and release_state == RELEASE_READY and not delivery_hold
+            )
+            callback_payload, callback_release_decision = apply_release_contract(callback_payload)
+            if callback_release_decision.is_hold and not delivery_hold:
+                # Fail closed: a late hold signal corrects the persisted state too.
+                delivery_hold = True
+                release_state = callback_release_decision.release_state
+                quote_blocked = True
+                needs_review = True
+                await update_job_status(client, job.job_id, {
+                    "delivery_status": "held",
+                    "release_state": release_state,
+                    "quote_blocked": True,
+                    "needs_review": True,
+                })
             if release_state == "READY" and not job.is_trial and priced_quote is not None:
                 callback_payload.update({
                     "net_total_gbp": priced_quote["net_total_gbp"],
@@ -4955,13 +5282,13 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
 
             await tracker.append_status(client, gmail_draft_status)
-            if chunk_advisory_warnings:
-                preview_adv = "; ".join(chunk_advisory_warnings[:5])
-                if len(chunk_advisory_warnings) > 5:
-                    preview_adv += f" (+{len(chunk_advisory_warnings) - 5} more)"
+            if advisory_warnings:
+                preview_adv = "; ".join(advisory_warnings[:5])
+                if len(advisory_warnings) > 5:
+                    preview_adv += f" (+{len(advisory_warnings) - 5} more)"
                 await tracker.append_status(
                     client,
-                    f"Operator Advisory Checklist ({len(chunk_advisory_warnings)} non-blocking): {preview_adv}"[:900],
+                    f"Operator Advisory Checklist ({len(advisory_warnings)} non-blocking): {preview_adv}"[:900],
                 )
             if not cb_ok:
                 await tracker.append_status(
@@ -4975,6 +5302,23 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     data={"result": "track1_hold_acknowledged" if delivery_hold else "gmail_draft_ready"},
                 )
 
+        except LeaseLostError as lease_exc:
+            sentry_breadcrumb(
+                "Stale worker aborted after losing the job lease",
+                category="pipeline.lease", level="error",
+                data={"job_id": job.job_id, "stage": stage, "reason": str(lease_exc)[:160]},
+            )
+            _schedule_ops_alert(
+                "LEASE_LOST", job_id=job.job_id, stage=stage, severity="CRITICAL",
+                summary="A worker lost its job lease and stopped before overwriting state or firing a duplicate callback.",
+            )
+            try:
+                await tracker.append_status(
+                    client, "Job lease was reclaimed by another worker; this worker stopped without further writes."
+                )
+            except Exception as telegram_exc:
+                sentry_capture_exception(telegram_exc, stage="LEASE_LOST_TELEGRAM")
+            return
         except Exception as exc:
             if callback_confirmed or (delivery_state and delivery_state.get("confirmed")):
                 sentry_capture_exception(exc, stage="POST_CALLBACK_NON_FATAL")
@@ -4988,6 +5332,24 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     await tracker.append_status(client, "Gmail callback confirmed; later logging failed. No job-failed/refund callback was sent.")
                 except Exception as telegram_exc:
                     sentry_capture_exception(telegram_exc, stage="POST_CALLBACK_TELEGRAM")
+                return
+            input_hold_state = hold_state_for_input_error(exc) if stage in _HOLD_INPUT_STAGES else None
+            if input_hold_state:
+                sentry_breadcrumb(
+                    "Input parse/security failure converted to a canonical HOLD",
+                    category="pipeline.hold", level="warning",
+                    data={"stage": stage, "release_state": input_hold_state},
+                )
+                await finalize_hold_job(
+                    client,
+                    job=job,
+                    tracker=tracker,
+                    release_state=input_hold_state,
+                    error_message=safe_error_summary(exc)[:400],
+                    reasons=[f"{input_hold_state}: {safe_error_summary(exc)[:400]}"],
+                    alert_code="PROACTIVE_QA_HOLD",
+                    alert_summary="Survey input could not be parsed or failed a security check; job held for manual review.",
+                )
                 return
             err_msg = safe_error_summary(exc)
             sentry_capture_exception(exc, stage=stage)
@@ -5017,9 +5379,21 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             permanent_db_failure = is_permanent_db_write_error(exc, stage)
             await persist_job_failure(client, job, stage, err_msg, permanent_db_failure)
         finally:
-            if raw_survey_downloaded:
-                await purge_raw_survey_object(client, server_pdf_path, job_id=job.job_id)
+            # P1-08: purge is decoupled from raw_survey_downloaded so a partial
+            # download or a raised exception still schedules the deletion.
+            if ZERO_RETENTION_PURGE:
+                try:
+                    await purge_raw_survey_object(client, server_pdf_path, job_id=job.job_id)
+                except Exception as purge_exc:
+                    sentry_capture_exception(purge_exc, stage="GDPR_PURGE_FINAL")
+                if not raw_survey_downloaded:
+                    sentry_breadcrumb(
+                        "Raw survey purge attempted without a confirmed download",
+                        category="security.gdpr", level="warning",
+                        data={"job_id": job.job_id, "stage": stage},
+                    )
             await stop_job_heartbeat(job.job_id)
+            clear_fence(job.job_id)
             gc.collect()
 
 
@@ -5093,10 +5467,17 @@ async def _execute_pipeline_locked(job: ProcessJobRequest):
                     attempts=3,
                     timeout=30.0,
                 )
+                # P1-05: a timed-out job records its own ack state, never "delivered".
                 await update_job_status(
                     client,
                     job.job_id,
-                    {"delivery_status": "delivered" if ok else "callback_failed"},
+                    {"delivery_status": FAILED_JOB_ACK_STATUS if ok else "callback_failed"},
+                )
+            except LeaseLostError as lease_exc:
+                sentry_breadcrumb(
+                    "Stale worker blocked from recording the timeout acknowledgement",
+                    category="pipeline.lease", level="error",
+                    data={"job_id": job.job_id, "reason": str(lease_exc)[:160]},
                 )
             except Exception as callback_exc:
                 sentry_capture_exception(callback_exc, stage="TIMEOUT_FAILURE_CALLBACK")

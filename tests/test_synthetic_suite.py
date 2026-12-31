@@ -26,7 +26,7 @@ from pypdf import PdfReader
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TEST_SECRET = "S" * 40
+TEST_SECRET = "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"
 
 
 @pytest.fixture(autouse=True)

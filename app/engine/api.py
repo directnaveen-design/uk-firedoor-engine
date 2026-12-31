@@ -7,10 +7,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app.engine.purge_retry import retry_purge_for_job
 from app.engine.replay_guard import verify_request
+from app.engine.review_clear import ReviewClearError, clear_review, server_secret_ready
 from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import scrub
 
@@ -74,6 +76,46 @@ async def _supabase_rpc(function_name: str, payload: dict[str, Any]) -> list[dic
     if not isinstance(rows, list):
         raise RuntimeError("Unexpected RPC response")
     return rows
+
+
+class PurgeRetryRequest(BaseModel):
+    job_id: str = Field(min_length=1, max_length=100)
+
+
+class ClearReviewRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/api/v1/purge/retry")
+async def purge_retry(payload: PurgeRetryRequest,
+                      _auth: None = Depends(require_internal_auth)):
+    """Re-attempt the zero-retention raw-survey purge for one job (P1-08)."""
+    try:
+        result = await retry_purge_for_job(payload.job_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail="Purge retry not possible for this job") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail="Purge retry database error") from exc
+    return scrub(result)
+
+
+@router.post("/admin/jobs/{job_id}/clear-review")
+async def clear_review_endpoint(job_id: str, payload: ClearReviewRequest,
+                                _auth: None = Depends(require_internal_auth)):
+    """Audited one-step QA hold clear for allowlisted review codes only."""
+    secret = _secret()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Admin secret not configured")
+    if not server_secret_ready(secret):
+        raise HTTPException(status_code=503, detail="Admin secret failed the strength policy")
+    try:
+        result = await clear_review(job_id, actor=payload.actor, reason=payload.reason)
+    except ReviewClearError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.as_body()) from exc
+    return scrub(result)
 
 
 @router.post("/api/v1/requote", dependencies=[])

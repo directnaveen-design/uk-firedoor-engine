@@ -16,12 +16,12 @@ def _configure_lifespan(monkeypatch):
     monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-service-role")
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
     monkeypatch.setattr(main, "GEMINI_API_KEYS", [])
 
 def test_hmac_timestamp_bound_and_window():
-    body=b'{"ok":true}'; secret="S"*40; now=1_800_000_000; ts=str(now)
+    body=b'{"ok":true}'; secret="B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"; now=1_800_000_000; ts=str(now)
     sig=sign_request(body,ts,secret)
     assert verify_request(raw_body=body,timestamp=ts,signature=sig,secret=secret,strict=True,now=now).authenticated
     for bad in (str(now-301),str(now+61),str(now+1)):
@@ -84,7 +84,7 @@ def test_auth_rejects_timestamp_replay_and_diag_requires_auth(monkeypatch):
     from main import app
     _configure_lifespan(monkeypatch)
     _configure_lifespan(monkeypatch)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
     with TestClient(app) as client:
         assert client.get("/api/v1/diag").status_code==401
@@ -99,10 +99,10 @@ def test_requote_route_tenant_isolation(monkeypatch):
     async def fake_get(path,params):
         return [{"job_id":"fd_123456","customer_id":"tenant-a","status":"completed","extracted_doors_json":[]}]
     monkeypatch.setattr(api,"_supabase_get",fake_get)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setenv("HMAC_REPLAY_STRICT","false")
     body={"job_id":"fd_123456","customer_id":"tenant-b","canonical_payload":{"doors":[]}}
-    headers={"X-Webhook-Secret":"S"*40}
+    headers={"X-Webhook-Secret":"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"}
     with TestClient(app) as client:
         response=client.post("/api/v1/requote",json=body,headers=headers)
     assert response.status_code==403
@@ -117,9 +117,9 @@ def test_sweep_db_error_is_explicit_503(monkeypatch):
     async def broken(*args,**kwargs): raise RuntimeError("db offline")
     monkeypatch.setattr(api,"_supabase_rpc",fake_rpc)
     monkeypatch.setattr(api,"_supabase_get",broken)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     with TestClient(app) as client:
-        response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"S"*40})
+        response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
     assert response.status_code==503
 
 
@@ -141,9 +141,9 @@ def test_sweep_skips_already_delivered_without_draft_creation(monkeypatch):
         return [{"job_id": "fd_stale123", "worker_id": "old-worker"}]
     monkeypatch.setattr(api,"_supabase_rpc",fake_rpc)
     monkeypatch.setattr(api,"_supabase_get",fake_get)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     with TestClient(app) as client:
-        response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"S"*40})
+        response=client.post("/api/v1/sweep",headers={"X-Webhook-Secret":"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
     assert response.status_code==200
     assert response.json()["jobs"]==[{"job_id":"fd_stale123","action":"skip_already_delivered"}]
     assert calls==["delivered_jobs"]
@@ -156,12 +156,12 @@ def test_diag_outputs_only_safe_scrubbed_runtime_state(monkeypatch):
     async def fake_get(*args,**kwargs):
         return []
     monkeypatch.setattr(api,"_supabase_get",fake_get)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setenv("SUPABASE_URL","https://secret.example.test")
     monkeypatch.setenv("SUPABASE_SECRET_KEY","sb_secret_supersecretvalue")
     with TestClient(app) as client:
-        response=client.get("/api/v1/diag",headers={"X-Webhook-Secret":"S"*40})
-        llm=client.get("/api/v1/diag/llm",headers={"X-Webhook-Secret":"S"*40})
+        response=client.get("/api/v1/diag",headers={"X-Webhook-Secret":"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
+        llm=client.get("/api/v1/diag/llm",headers={"X-Webhook-Secret":"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
     assert response.status_code==200 and llm.status_code==200
     rendered=response.text+llm.text
     assert "sb_secret_supersecretvalue" not in rendered
@@ -173,11 +173,11 @@ def test_timestamp_hmac_route_authentication(monkeypatch):
     from app.engine.replay_guard import sign_request
     from main import app
     _configure_lifespan(monkeypatch)
-    monkeypatch.setenv("WEBHOOK_SECRET","S"*40)
+    monkeypatch.setenv("WEBHOOK_SECRET","B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setenv("HMAC_REPLAY_STRICT","true")
     payload=b""
     timestamp=str(int(time.time()))
-    signature=sign_request(payload,timestamp,"S"*40)
+    signature=sign_request(payload,timestamp,"B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     with TestClient(app) as client:
         response=client.request("GET","/api/v1/diag/llm",content=payload,headers={
             "X-Request-Timestamp":timestamp,"X-Request-Signature":signature,
@@ -188,7 +188,7 @@ def test_replay_guard_rejects_duplicate_signed_request_within_300_seconds():
     from app.engine.replay_guard import _clear_replay_cache
     _clear_replay_cache()
     body = b'{"job_id":"fd-replay-001"}'
-    secret = "S" * 40
+    secret = "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"
     timestamp = "1800000000"
     signature = sign_request(body, timestamp, secret)
     first = verify_request(raw_body=body, timestamp=timestamp, signature=signature,
@@ -242,9 +242,9 @@ def test_sweep_uses_exact_phase3_rpc_and_chunk_schema(monkeypatch):
 
     monkeypatch.setattr(api, "_supabase_rpc", fake_rpc)
     monkeypatch.setattr(api, "_supabase_get", fake_get)
-    monkeypatch.setenv("WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setenv("WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     with TestClient(app) as client:
-        response = client.post("/api/v1/sweep", headers={"X-Webhook-Secret": "S" * 40})
+        response = client.post("/api/v1/sweep", headers={"X-Webhook-Secret": "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
     assert response.status_code == 200
     assert response.json()["jobs"][0]["next_chunk_index"] == 1
     assert calls[0] == ("rpc", "reclaim_stale_leases", {"p_limit": 50})
@@ -263,9 +263,9 @@ def test_sweep_database_read_error_fails_closed_after_rpc(monkeypatch):
 
     monkeypatch.setattr(api, "_supabase_rpc", fake_rpc)
     monkeypatch.setattr(api, "_supabase_get", broken_get)
-    monkeypatch.setenv("WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setenv("WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     with TestClient(app) as client:
-        response = client.post("/api/v1/sweep", headers={"X-Webhook-Secret": "S" * 40})
+        response = client.post("/api/v1/sweep", headers={"X-Webhook-Secret": "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"})
     assert response.status_code == 503
 
 
