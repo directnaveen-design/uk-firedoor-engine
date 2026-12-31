@@ -21,26 +21,51 @@ from openpyxl import load_workbook
 from pypdf import PdfReader
 
 _BLOCK_QUAL_RE = r"(?:\s*\((?:block|wing|zone|bldg|building|tower|phase|core|stair|floor|level)\s+[A-Z0-9-]{1,12}\))"
+# P2-08 / P4-07: Unified UK Door-ID grammar supporting D1, FD1, FD-001, A-101, A/01, B1-024, GF-01, L1/023,
+# block-qualified IDs, and (when allow_numeric=True in door-ID column context) leading-zero/numeric IDs (101, 001).
 _DOOR_ID_BASE = (
-    r"(?:[A-Z]{1,8}[-_ ]?\d{1,5}[A-Z]?(?:[/_-][A-Z0-9]{1,8})?"
-    r"|[A-Z][A-Z0-9]{0,7}(?:[-_][A-Z0-9]{1,8}){2,3})"
+    r"(?:[A-Z]{1,8}[-_ /]?\d{1,5}[A-Z]?(?:[/_-][A-Z0-9]{1,8})?"
+    r"|[A-Z][A-Z0-9]{0,7}(?:[-_/][A-Z0-9]{1,8}){2,3})"
 )
+_NUMERIC_DOOR_ID = re.compile(r"^\d{1,5}[A-Z]?$", re.I)
 _DOOR_ID = re.compile(rf"^{_DOOR_ID_BASE}{_BLOCK_QUAL_RE}?$", re.I)
+_DOOR_ID_WITH_NUMERIC = re.compile(rf"^(?:{_DOOR_ID_BASE}|\d{{1,5}}[A-Z]?){_BLOCK_QUAL_RE}?$", re.I)
 # Reject accidentally concatenated Door IDs (e.g. DOCX <w:br/> turning FD-01 + FD-88 into FD-01FD-88).
 _CONCAT_DOOR_ID = re.compile(r"^[A-Z]{1,5}[-_ ]?\d{1,4}[A-Z]{2,5}[-_ ]?\d{1,4}", re.I)
 _CENSUS_DOOR_ID = re.compile(
     rf"(?<![A-Z0-9])("
-    rf"(?:[A-Z][A-Z0-9]{{0,5}}[-_][A-Z0-9]{{1,6}}[-_]\d{{1,4}}[A-Z]?)"
+    rf"(?:[A-Z][A-Z0-9]{{0,5}}[-_/][A-Z0-9]{{1,6}}[-_/]\d{{1,4}}[A-Z]?)"
     rf"|(?:FD[-_ ]?\d{{1,4}}[A-Z]?)"
     rf"|(?:DR[-_ ]?\d{{1,4}}[A-Z]?)"
-    rf"|(?:D[-_ ]\d{{1,4}}[A-Z]?)"
+    rf"|(?:D[-_ ]?\d{{1,4}}[A-Z]?)"
+    rf"|(?:[A-Z]{{1,3}}/\d{{1,4}}[A-Z]?)"
+    rf"|(?:[A-Z]\d?[-_/]\d{{2,4}}[A-Z]?)"
     rf"){_BLOCK_QUAL_RE}?(?![A-Z0-9])",
     re.I,
 )
-_NON_DOOR_CENSUS_PREFIX = re.compile(r"^(?:BS|EN|ISO|PAS|UK|GB|EI|PH|MAT|SIM|TEST|FDEST|QR)(?:[-_ ]?\d|[-_]|$)", re.I)
-_FIRE_RATING_TOKEN = re.compile(r"^(?:FD|EI)[-_ ]?(?:20|30|45|60|90|120|240)S?$", re.I)
+_NON_DOOR_CENSUS_PREFIX = re.compile(r"^(?:BS|EN|ISO|PAS|UK|GB|EI|PH|MAT|SIM|TEST|FDEST|QR)(?:[-_ /]?\d|[-_/]|$)", re.I)
+_FIRE_RATING_TOKEN = re.compile(r"^(?:FD|EI)[-_ ]?(?:20|30|45|60|90|120|240)[-_ ]?S?$", re.I)
 _COMPACT_FIRE_RATING = re.compile(r"^(?:FD|EI)(?:20|30|45|60|90|120|240)S?$", re.I)
-_BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
+_BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|BS[-_ ]?\d|EN[-_ ]?\d|ISO[-_ ]?\d|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
+_UK_POSTCODE_FULL = re.compile(r"^(?:GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})$", re.I)
+_DATE_TOKEN_FULL = re.compile(r"^(?:\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})$")
+
+# P2-07: Strict canonical fire-rating allowlist.
+CANONICAL_FIRE_RATINGS = frozenset({
+    "FD20", "FD20S", "FD30", "FD30S", "FD45", "FD45S",
+    "FD60", "FD60S", "FD90", "FD90S", "FD120", "FD120S", "FD240", "FD240S",
+    "EI20", "EI20S", "EI30", "EI30S", "EI45", "EI45S",
+    "EI60", "EI60S", "EI90", "EI90S", "EI120", "EI120S", "EI240", "EI240S",
+})
+
+# P2-13: Explicit named UK fire-door gap tolerance policy (mm).
+DEFAULT_GAP_TOLERANCES: dict[str, str] = {
+    "head_lock_hinge_max_mm": "4.0",
+    "threshold_non_smoke_max_mm": "10.0",
+    "threshold_smoke_max_mm": "3.0",
+    "borderline_margin_mm": "0.5",
+}
+
 _STATUS = {
     "pass": "pass", "passed": "pass", "compliant": "pass",
     "fail": "fail", "failed": "fail", "defect": "fail",
@@ -120,18 +145,84 @@ def _derive_leaf_count(door_type: str | None, location: str | None = None, notes
     return None
 
 
-def _normalise_fire_rating(raw: Any) -> str | None:
-    text = str(raw or "").strip().upper()
+def classify_fire_rating(raw: Any) -> tuple[str | None, str]:
+    """Classify a raw fire rating against CANONICAL_FIRE_RATINGS (P2-07).
+
+    Returns (normalised_value, kind) where kind is one of:
+    'canonical', 'missing', 'not_applicable', 'non_fire', 'minute_only', 'unrecognized'.
+    """
+    text = str(raw or "").strip()
     if not text:
-        return None
-    compact = re.sub(r"[\s_-]+", "", text)
-    if re.fullmatch(r"(?:FD|EI)(?:20|30|45|60|90|120|240)S?", compact):
-        return compact
-    return text
+        return None, "missing"
+    low = re.sub(r"\s+", " ", text).casefold()
+    if low in {"unknown", "tbc", "tbd", "not stated", "not supplied", "missing", "-"}:
+        return None, "missing"
+    if low in {"n/a", "na", "not applicable", "none"}:
+        return text, "not_applicable"
+    if re.search(r"\b(?:non[- ]?fire(?:\s+door|\s+rated)?|not\s+fire[- ]?rated|no\s+fire\s+rating)\b", low):
+        return text, "non_fire"
+    compact = re.sub(r"[\s_-]+", "", text.upper())
+    if compact in CANONICAL_FIRE_RATINGS:
+        return compact, "canonical"
+    if re.fullmatch(r"\d{2,3}\s*(?:min|mins|minute|minutes|m)\b", low):
+        return text, "minute_only"
+    return text, "unrecognized"
 
 
-def has_pass_status_defect_contradiction(*values: Any) -> bool:
-    """Detect substantive defects or measured out-of-tolerance gaps in PASS notes only."""
+def _normalise_fire_rating(raw: Any) -> str | None:
+    value, _kind = classify_fire_rating(raw)
+    return value
+
+
+def build_composite_door_uid(
+    door_id: str,
+    *,
+    block: str | None = None,
+    building: str | None = None,
+    floor: str | None = None,
+    location: str | None = None,
+) -> str:
+    """Build a deterministic, location-aware composite door_uid (P2-06 / P3-13)."""
+    base = re.sub(r"\s+", " ", str(door_id or "").strip().upper())
+    parts: list[str] = []
+    for raw in (building, block, floor):
+        val = re.sub(r"[^A-Z0-9]+", "-", str(raw or "").strip().upper()).strip("-")
+        if val and val not in {"UNKNOWN", "NOT-SUPPLIED", "NOT-STATED", "N-A", "NA"} and val not in parts and val not in base:
+            parts.append(val)
+    if not parts and location:
+        loc_val = re.sub(r"[^A-Z0-9]+", "-", str(location).strip().upper()).strip("-")
+        if loc_val and loc_val not in {"UNKNOWN", "NOT-SUPPLIED", "NOT-STATED", "N-A", "NA"} and loc_val not in base:
+            parts.append(loc_val[:24].strip("-"))
+    if not parts:
+        return base
+    return f"{'::'.join(parts)}::{base}"
+
+
+_NON_ACTION_RE = re.compile(
+    r"^\s*(?:none|nil|n/?a|no\s+(?:remedial\s+)?(?:action|works?|repair)(?:s)?\s*(?:required|needed|recorded|necessary)?|"
+    r"no\s+defect(?:s)?|satisfactory|pass(?:ed)?|compliant|ok|good|intact)\s*[.!]*\s*$",
+    re.I,
+)
+_ACTION_VERB_RE = re.compile(
+    r"\b(?:replace|fit|install|renew|adjust|rehang|repair|upgrade|supply|ease|pack|seal|"
+    r"re[- ]?align|re[- ]?fix|re[- ]?secure|re[- ]?seat|plane|trim|refit|remove\s+and\s+replace)\b",
+    re.I,
+)
+
+
+def has_substantive_remedial_action(value: Any) -> bool:
+    """Return True if text contains a substantive remedial instruction/action verb (P4-05)."""
+    text = str(value or "").strip()
+    if not text or _NON_ACTION_RE.match(text):
+        return False
+    # Exclude explicit negations like "do not replace" / "no replacement required"
+    if re.search(r"(?i)\b(?:do\s+not|don't|no\s+need\s+to|not\s+required\s+to)\s+(?:replace|fit|install|renew|adjust|rehang|repair|upgrade|supply|ease|pack|seal)\b", text):
+        return False
+    return bool(_ACTION_VERB_RE.search(text))
+
+
+def has_pass_status_defect_contradiction(*values: Any, tolerances: dict[str, Any] | None = None) -> bool:
+    """Detect substantive defects, action-only instructions, or measured out-of-tolerance gaps in PASS notes."""
     text = " ".join(str(value or "") for value in values).strip()
     if not text:
         return False
@@ -146,12 +237,19 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
     )
     if failure_pattern.search(text):
         return True
+    # P4-05: Catch action-only remedial instructions on PASS doors.
+    for val in values:
+        if has_substantive_remedial_action(val):
+            return True
     measurement_patterns = (
         re.compile(r"(?i)(?P<number>\d+(?:\.\d+)?)\s*mm\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)?\s*gap"),
         re.compile(r"(?i)(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)\s*gap(?:\s*(?:of|=|:))?\s*(?P<number>\d+(?:\.\d+)?)\s*mm"),
         re.compile(r"(?i)gap\s*(?:of|=|:)?\s*(?P<number>\d+(?:\.\d+)?)\s*mm(?:\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold))?"),
     )
     from decimal import Decimal, InvalidOperation
+    tol = {**DEFAULT_GAP_TOLERANCES, **(tolerances or {})}
+    head_max = Decimal(str(tol["head_lock_hinge_max_mm"]))
+    thresh_non_smoke_max = Decimal(str(tol["threshold_non_smoke_max_mm"]))
     for pattern in measurement_patterns:
         for match in pattern.finditer(text):
             clause_start = max(
@@ -170,8 +268,8 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
             except (TypeError, ValueError, InvalidOperation):
                 continue
             where = (match.groupdict().get("where") or "").lower()
-            threshold = Decimal("10.0") if where in {"bottom", "threshold"} else Decimal("4.0")
-            if (measurement >= threshold) if threshold == Decimal("10.0") else (measurement > threshold):
+            threshold = thresh_non_smoke_max if where in {"bottom", "threshold"} else head_max
+            if (measurement >= threshold) if threshold == thresh_non_smoke_max else (measurement > threshold):
                 return True
     return False
 
@@ -197,15 +295,22 @@ def _status_column_value(value: Any) -> str:
     return match.group(1) if match else raw
 
 
-def _is_door_id(value: Any) -> bool:
+def _is_door_id(value: Any, *, allow_numeric: bool = False) -> bool:
     candidate = str(value or "").strip()
     if not candidate or "\n" in candidate or "\r" in candidate:
         return False
-    # Reject compact ratings (FD30S, FD120, EI60S) but allow hyphenated door IDs (FD-120, FD-240)!
-    if _BLOCKED_DOOR_REF.match(candidate) or _COMPACT_FIRE_RATING.match(candidate):
+    # Reject compact ratings (FD30S, FD120, EI60S), standards (BS-476, EN-1634), postcodes, dates.
+    if (
+        _BLOCKED_DOOR_REF.match(candidate)
+        or _COMPACT_FIRE_RATING.match(candidate)
+        or _UK_POSTCODE_FULL.match(candidate)
+        or _DATE_TOKEN_FULL.match(candidate)
+    ):
         return False
     if _CONCAT_DOOR_ID.match(candidate):
         return False
+    if allow_numeric and _NUMERIC_DOOR_ID.fullmatch(candidate):
+        return True
     return bool(_DOOR_ID.fullmatch(candidate))
 
 
@@ -379,24 +484,89 @@ def _is_pure_ease_adjust_action(clause: str) -> bool:
     return True
 
 
+_MULTI_PRODUCT_SPLIT_RE = re.compile(
+    r"\s+(?:and|\+)\s+|\s*,\s*(?=(?:\d+\s*x?\s+)?(?:replace|fit|install|renew|supply|grade|en\s*\d|overhead|door\s+closer|drop[- ]?down|intumescent|smoke|hinge|latch|lock|sign|flush\s+bolt|letterplate))",
+    re.I,
+)
+_PRODUCT_NOUN_RE = re.compile(
+    r"\b(?:closers?|hinges?|seals?|strips?|latches?|locks?|signs?|glazing|vision\s+panels?|flush\s+bolts?|letterplates?|doorsets?|pads?|escutcheons?)\b",
+    re.I,
+)
+
+
+def _split_combined_multi_product_clause(clause: str) -> tuple[list[str], bool]:
+    """Split unambiguous multi-product clauses joined by 'and', '+', or ','.
+
+    Returns (parts, is_ambiguous). Only splits when every resulting part mentions
+    a product noun or starts with an explicit quantity.
+    """
+    text = str(clause or "").strip()
+    if not text:
+        return [], False
+    # Never split single-product phrases containing '&'/'and' descriptors (e.g. 'intumescent & brush smoke seal',
+    # 'leaf and frame assembly', 'perimeter & meeting stile set', 'supply and fit').
+    if len(_PRODUCT_NOUN_RE.findall(text)) <= 1:
+        return [text], False
+    if re.search(r"(?i)\b(?:leaf\s+and\s+frame|intumescent\s+(?:and|&)\s+(?:brush\s+)?smoke|perimeter\s+(?:and|&)\s+meeting\s+stile)\b", text):
+        return [text], False
+    parts = [p.strip(" ,;+") for p in _MULTI_PRODUCT_SPLIT_RE.split(text) if p and p.strip(" ,;+")]
+    if len(parts) <= 1:
+        return [text], False
+    # Filter out pure verb prefix splits like "Replace" + "3 hinges"
+    merged: list[str] = []
+    for p in parts:
+        if merged and not _PRODUCT_NOUN_RE.search(merged[-1]) and not re.search(r"\d", merged[-1]):
+            merged[-1] = f"{merged[-1]} and {p}"
+        else:
+            merged.append(p)
+    if len(merged) <= 1:
+        return [text], False
+    all_have_qty = all(
+        _explicit_action_quantity(p) is not None
+        or re.match(r"^(?:(?:replace|fit|install|renew|supply|upgrade)\s+)?\d+\s*(?:x\s+)?\w+", p, re.I)
+        for p in merged
+    )
+    all_have_product = all(_PRODUCT_NOUN_RE.search(p) for p in merged)
+    if all_have_product and all_have_qty:
+        return merged, False
+    if len(_PRODUCT_NOUN_RE.findall(text)) >= 2 and re.search(r"\s+(?:and|\+)\s+|,\s*", text, re.I):
+        return [text], True
+    return [text], False
+
+
 def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
-    """Split multi-item remedial strings on ';', bullets, or newlines without dropping quantities."""
+    """Split multi-item remedial strings on ';', bullets, newlines, or unambiguous multi-product joins."""
     raw_clauses = [
         _clean_text(part)
         for part in re.split(r"[;\n•\u2022\uf0b7\uf0a7]+", str(proposed_action or ""))
     ]
-    clauses = [c for c in raw_clauses if c]
-    if not clauses:
+    base_clauses = [c for c in raw_clauses if c]
+    if not base_clauses:
         return []
+
+    clauses: list[tuple[str, bool]] = []
+    for c in base_clauses:
+        sub_parts, is_ambig = _split_combined_multi_product_clause(c)
+        for sp in sub_parts:
+            clauses.append((sp, is_ambig))
+
     if len(clauses) == 1:
-        c0 = clauses[0]
-        if _is_pure_ease_adjust_action(c0):
+        c0, is_ambig = clauses[0]
+        if _is_pure_ease_adjust_action(c0) and not is_ambig:
             return [{
                 "part_code": "LABOUR_EASE_ADJUST",
                 "part_needed": c0,
                 "custom_description": c0,
                 "qty": 1,
                 "unit": "Adjustment",
+            }]
+        if is_ambig:
+            return [{
+                "part_code": "UNMAPPED",
+                "part_needed": c0,
+                "custom_description": c0,
+                "qty": None,
+                "multi_product_ambiguous": True,
             }]
         qty, unit = _clause_qty_and_unit(c0)
         if qty is None:
@@ -418,8 +588,8 @@ def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
         return [entry]
 
     items: list[dict[str, Any]] = []
-    for clause in clauses:
-        if _is_pure_ease_adjust_action(clause):
+    for clause, is_ambig in clauses:
+        if _is_pure_ease_adjust_action(clause) and not is_ambig:
             items.append({
                 "part_code": "LABOUR_EASE_ADJUST",
                 "part_needed": clause,
@@ -428,7 +598,20 @@ def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
                 "unit": "Adjustment",
             })
             continue
+        if is_ambig:
+            items.append({
+                "part_code": "UNMAPPED",
+                "part_needed": clause,
+                "custom_description": clause,
+                "qty": None,
+                "multi_product_ambiguous": True,
+            })
+            continue
         qty, unit = _clause_qty_and_unit(clause)
+        if qty is None:
+            m_lead = re.match(r"^(?:(?:replace|fit|install|renew|supply)\s+)?(\d+)\s*(?:x\s+)?\b", clause, re.I)
+            if m_lead:
+                qty = int(m_lead.group(1))
         entry = {
             "part_code": "UNMAPPED",
             "part_needed": clause,
@@ -446,17 +629,27 @@ def _door(
     page: int | None = None,
     *,
     allow_unknown_status: bool = False,
+    allow_numeric_id: bool = False,
     source_tab: str | None = None,
     row_index: int | None = None,
 ) -> dict[str, Any]:
     door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip().upper()
-    if not _is_door_id(door_id):
+    if not _is_door_id(door_id, allow_numeric=allow_numeric_id):
         raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
-    location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip()
-    if not location:
-        floor = str(_first(record, "floor", "level") or "").strip()
-        room = str(_first(record, "room", "room_name", "area") or "").strip()
-        location = " - ".join(part for part in (floor, room) if part)
+    # P2-06 / P3-13: Preserve building, block, floor, room, and location separately.
+    building = str(_first(record, "building", "bldg", "tower") or "").strip() or None
+    block = str(_first(record, "block", "wing", "zone", "core") or "").strip() or None
+    floor = str(_first(record, "floor", "level") or "").strip() or None
+    room = str(_first(record, "room", "room_name", "area") or "").strip() or None
+    raw_location = str(_first(record, "location", "floor_room", "floor_and_room", "floor_location") or "").strip() or None
+    loc_parts = [p for p in (building, block, floor, room) if p]
+    if raw_location:
+        extra_parts = [p for p in (building, block, floor) if p and p.casefold() not in raw_location.casefold()]
+        location = " - ".join([*extra_parts, raw_location]) if extra_parts else raw_location
+    else:
+        location = " - ".join(loc_parts) if loc_parts else None
+    door_uid = build_composite_door_uid(door_id, block=block, building=building, floor=floor, location=location)
+
     raw_findings = _first(
         record, "findings", "observation", "observations", "recorded_observation",
         "recorded_observations", "defects_remedials", "defects_and_remedials",
@@ -521,11 +714,16 @@ def _door(
     except (TypeError, ValueError):
         minutes = None
     materials = _split_action_items(proposed_action) if (status == "fail" and proposed_action) else []
+    if any(m.get("multi_product_ambiguous") for m in materials):
+        review_reasons_local.append("MULTI_PRODUCT_ACTION_AMBIGUOUS")
     qty_col_raw = _first(record, "qty", "quantity")
     if qty_col_raw is not None and str(qty_col_raw).strip() != "":
         parsed_col_qty = _parse_strict_qty_cell(qty_col_raw)
         if parsed_col_qty is None:
             review_reasons_local.append("INVALID_QTY_COLUMN")
+        elif any(m.get("multi_product_ambiguous") for m in materials):
+            # P4-08: Never attach a single dedicated Qty column value to an unsplit multi-product clause.
+            review_reasons_local.append("DEDICATED_QTY_COLUMN_UNRECONCILED")
         elif len(materials) == 1 and materials[0].get("qty") is None:
             materials[0]["qty"] = parsed_col_qty
         elif len(materials) > 1:
@@ -540,15 +738,27 @@ def _door(
             else None
         )
     )
-    rating = _normalise_fire_rating(rating_raw)
+    rating, rating_kind = classify_fire_rating(rating_raw)
+    if rating_kind == "non_fire":
+        review_reasons_local.append("NON_FIRE_RATING_CLASSIFICATION")
+    elif rating_kind == "not_applicable":
+        review_reasons_local.append("NOT_APPLICABLE_FIRE_RATING")
+    elif rating_kind == "minute_only":
+        review_reasons_local.append("AMBIGUOUS_MINUTE_RATING")
+    elif rating_kind == "unrecognized":
+        review_reasons_local.append("UNRECOGNIZED_FIRE_RATING")
     door_out: dict[str, Any] = {
         "door_id": door_id,
-        "door_uid": door_id,
-        "floor": location or None,
+        "door_uid": door_uid,
+        "building": building,
+        "block": block,
+        "floor": floor or location or None,
+        "room": room,
         "location": location or None,
         "door_type": door_type or None,
         "leaf_count": leaf_count,
         "rating": rating,
+        "rating_classification": rating_kind,
         "status": status,
         "original_status": original_status,
         "findings": findings,
@@ -1048,7 +1258,7 @@ def _table_records(
 
 
 _PIPE_CARD_HEADER_RE = re.compile(
-    r"^\s*(?:DOOR|REF|ASSET)\s+([A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+){1,4})\s*\|\s*(.+?)\s*$",
+    rf"^\s*(?:DOOR|REF|ASSET)\s+((?:{_DOOR_ID_BASE}|\d{{1,5}}[A-Z]?){_BLOCK_QUAL_RE}?)\s*\|\s*(.+?)\s*$",
     re.I,
 )
 _PIPE_CARD_TAIL_STATUS_RE = re.compile(
@@ -1066,7 +1276,7 @@ _PIPE_CARD_FOOTER_RE = re.compile(
 
 
 def _parse_single_pipe_card(header_id: str, header_rest: str, body_lines: list[str], page_no: int, row_index: int) -> dict[str, Any] | None:
-    if not _is_door_id(header_id):
+    if not _is_door_id(header_id, allow_numeric=True):
         return None
     rest = header_rest.strip()
     m_status = _PIPE_CARD_TAIL_STATUS_RE.search(rest)
@@ -1163,7 +1373,7 @@ def _parse_single_pipe_card(header_id: str, header_rest: str, body_lines: list[s
         "proposed_action": action_text,
         "surveyor_notes": "; ".join(notes_lines) if notes_lines else None,
     }
-    parsed = _door(kv, page_no, allow_unknown_status=True, row_index=row_index)
+    parsed = _door(kv, page_no, allow_unknown_status=True, allow_numeric_id=True, row_index=row_index)
     parsed["_source_kind"] = "card"
     return parsed
 
@@ -1185,6 +1395,10 @@ def _parse_pipe_card_stream(
         )
         if parsed is not None:
             cards.append(parsed)
+        else:
+            reasons.append(
+                f"UNPARSEABLE_DOOR_ROW: Pipe card '{current['id']}' on page {current['page']} could not be parsed; manual review required."
+            )
         current = None
 
     for page_no, raw_text in page_texts:
@@ -1222,8 +1436,8 @@ def _parse_door_card_blocks(page_text: str, page_no: int) -> tuple[list[dict[str
             if kind and val and kind not in kv:
                 kv[kind] = val
         id_val = kv.get("door_id") or kv.get("door_ref") or kv.get("door_reference") or kv.get("door_no") or kv.get("door_number")
-        if id_val and _is_door_id(id_val):
-            parsed = _door(kv, page_no, allow_unknown_status=True, row_index=idx + 1)
+        if id_val and _is_door_id(id_val, allow_numeric=True):
+            parsed = _door(kv, page_no, allow_unknown_status=True, allow_numeric_id=True, row_index=idx + 1)
             records.append(parsed)
         elif id_val:
             reasons.append(f"UNPARSEABLE_DOOR_ROW: Door card on page {page_no} has unsupported Door ID reference.")
@@ -1301,18 +1515,37 @@ def _extract_document_metadata(page_text: str) -> dict[str, Any]:
         return re.sub(r"\s+", " ", s).strip(" ·|;,-")
 
     _next_label = (
-        r"(?:\s+(?:Project:|Site(?:\s+Address)?:|Client(?:\s*/\s*End[- ]User)?:|"
-        r"Inspecting\s+Contractor:|Job\s+Reference:|Reference\s+Standard:|Standard:|"
+        r"(?:\s+(?:Project:|Site(?:\s+(?:Name|Address))?:|Client(?:\s*/\s*(?:End[- ]User|Managing\s+Agent))?:|"
+        r"Managing\s+Agent:|Inspecting\s+Contractor:|Contractor:|Job\s+Reference:|Reference\s+Standard:|Standard:|"
         r"Survey\s+date:|Inspection\s+Date:|Jurisdiction:|Total\s+door\s+records:|"
         r"Exported\s+Rows:|Door\s+Schedule|Door\s+ID)|\r?\n|$)"
     )
 
-    # 1. Colon-style headers (multi-line safe with re.M and explicit \r?\n lookahead)
+    _label_line_re = re.compile(
+        r"^\s*(?:Project|Site(?:\s+(?:Name|Address))?|Client(?:\s*/\s*(?:End[- ]User|Managing\s+Agent))?|"
+        r"Managing\s+Agent|Inspecting\s+Contractor|Contractor|Job\s+Reference|Reference\s+Standard|Standard|"
+        r"Survey\s+date|Inspection\s+Date|Jurisdiction|Total\s+door\s+records|Exported\s+Rows|"
+        r"Door[- ]by[- ]Door|Door\s+Schedule|Door\s+ID|Page\s+\d+|Status|Fire\s+Rating)\b",
+        re.I,
+    )
+
+    def _capture_wrapped(match: re.Match, full_text: str) -> str:
+        val = _clean_meta(match.group(1))
+        rest = full_text[match.end():]
+        if rest.startswith(("\n", "\r\n")):
+            next_nl = rest.lstrip("\r\n").splitlines()
+            if next_nl:
+                nxt = next_nl[0].strip()
+                if nxt and not _label_line_re.match(nxt) and ":" not in nxt[:28] and len(nxt) <= 90:
+                    val = _clean_meta(f"{val} {nxt}")
+        return val
+
+    # 1. Colon-style headers (multi-line safe with re.M and wrapped continuation support)
     colon_patterns = {
         "site_name": rf"(?:^|\n)\s*(?:Project|Site\s+Name\s*&\s*Address):\s*([^\r\n]+?)(?={_next_label})",
         "site_address": rf"(?:^|\n)\s*(?:Site\s+Address|Site):\s*([^\r\n]+?)(?=\s*(?:·|\|)|{_next_label})",
-        "end_client_name": rf"(?:^|\n)\s*(?:Client\s*/\s*(?:End[- ]User|Managing\s+Agent)|Client):\s*([^\r\n]+?)(?={_next_label})",
-        "contractor_company": rf"(?:^|\n)\s*Inspecting\s+Contractor:\s*([^\r\n]+?)(?={_next_label})",
+        "end_client_name": rf"(?:^|\n)\s*(?:Client\s*/\s*(?:End[- ]User|Managing\s+Agent)|Managing\s+Agent|Client):\s*([^\r\n]+?)(?={_next_label})",
+        "contractor_company": rf"(?:^|\n)\s*(?:Inspecting\s+Contractor|Contractor):\s*([^\r\n]+?)(?={_next_label})",
         "survey_date": rf"(?:^|\n)\s*(?:Survey\s+date|Inspection\s+Date):\s*([^\r\n]+?)(?={_next_label})",
         "jurisdiction": rf"(?:^|\n)\s*Jurisdiction:\s*([^\r\n]+?)(?={_next_label})",
         "job_reference": rf"(?:^|\n)\s*Job\s+Reference:\s*([A-Za-z0-9_./-]+)(?={_next_label})",
@@ -1320,7 +1553,7 @@ def _extract_document_metadata(page_text: str) -> dict[str, Any]:
     for key, pattern in colon_patterns.items():
         match = re.search(pattern, page_text, re.I | re.M)
         if match:
-            val = _clean_meta(match.group(1))
+            val = _capture_wrapped(match, page_text) if key in {"site_name", "site_address", "end_client_name", "contractor_company"} else _clean_meta(match.group(1))
             if val:
                 meta[key] = val
 
@@ -1450,6 +1683,110 @@ def _extract_census_tokens(text: str) -> list[str]:
     return tokens
 
 
+_NON_SCHEDULE_SECTION_RE = re.compile(
+    r"(?im)^\s*(?:appendix(?:\s+[a-z0-9]+)?|legend|glossary|definitions|key\s+to\s+(?:symbols|abbreviations)|"
+    r"summary\s+of\s+findings|terms\s+and\s+conditions|disclaimer|methodology|references|contents)\b"
+)
+
+
+def _derive_coordinate_column_ranges(header_band: list[dict[str, Any]]) -> dict[str, tuple[float, float]] | None:
+    """Derive strictly non-overlapping [x0, x1) column ranges from detected header words (P2-10)."""
+    ordered = sorted(header_band, key=lambda w: float(w["x0"]))
+    anchors: dict[str, float] = {}
+    i = 0
+    while i < len(ordered):
+        txt = str(ordered[i].get("text") or "").strip()
+        nxt = str(ordered[i + 1].get("text") or "").strip() if i + 1 < len(ordered) else ""
+        two = f"{txt} {nxt}".strip()
+        x0 = float(ordered[i]["x0"])
+        if re.match(r"(?i)^(?:door\s+(?:id|ref|no|number)|asset\s+id|ref)$", two):
+            anchors.setdefault("door_id", x0)
+            i += 2
+            continue
+        if re.match(r"(?i)^(?:door|ref|id)$", txt):
+            anchors.setdefault("door_id", x0)
+            i += 1
+            continue
+        if re.match(r"(?i)^(?:fire\s+rating|rating)$", two) or re.match(r"(?i)^rating$", txt):
+            anchors.setdefault("rating", x0)
+            i += 2 if re.match(r"(?i)^fire\s+rating$", two) else 1
+            continue
+        if re.match(r"(?i)^(?:inspection\s+status|survey\s+status)$", two) or re.match(r"(?i)^(?:status|outcome|result)$", txt):
+            anchors.setdefault("status", x0)
+            i += 2 if re.match(r"(?i)^(?:inspection|survey)\s+status$", two) else 1
+            continue
+        if re.match(r"(?i)^(?:location|floor|level|room)$", txt):
+            anchors.setdefault("location", x0)
+            i += 1
+            continue
+        if re.match(r"(?i)^(?:recorded\s+(?:observation|observations|finding|findings)|proposed\s+action|required\s+(?:works|action)|remedial\s+(?:action|works)|defects?\s+(?:and|&|/))", two):
+            anchors.setdefault("findings", x0)
+            i += 2
+            continue
+        if re.match(r"(?i)^(?:findings?|defects?|observations?|notes?|remedials?|actions?)$", txt):
+            anchors.setdefault("findings", x0)
+            i += 1
+            continue
+        i += 1
+
+    if "door_id" not in anchors or "status" not in anchors:
+        return None
+    sorted_cols = sorted(anchors.items(), key=lambda kv: kv[1])
+    ranges: dict[str, tuple[float, float]] = {}
+    for idx, (col_name, start_x) in enumerate(sorted_cols):
+        end_x = sorted_cols[idx + 1][1] if idx + 1 < len(sorted_cols) else float("inf")
+        if end_x <= start_x:
+            return None
+        ranges[col_name] = (0.0 if idx == 0 else start_x, end_x)
+    return ranges
+
+
+def _reconcile_card_with_existing_doors(
+    doors: list[dict[str, Any]],
+    card: dict[str, Any],
+    reasons: list[str],
+    page_label: str,
+) -> None:
+    """Reconcile vertical/pipe card against any summary table row sharing the same Door ID (P2-02)."""
+    cid = str(card["door_id"]).upper()
+    matched = [d for d in doors if str(d["door_id"]).upper() == cid and d.get("door_uid") == card.get("door_uid")]
+    if not matched:
+        matched = [d for d in doors if str(d["door_id"]).upper() == cid and d.get("page") == card.get("page")]
+    if not matched:
+        _append_door_reasons(reasons, card, page_label)
+        doors.append(card)
+        return
+    existing = matched[0]
+    ex_status = str(existing.get("status") or "").lower()
+    card_status = str(card.get("status") or "").lower()
+    if ex_status == "pass" and (card_status == "fail" or card.get("pass_defect_contradiction")):
+        existing["original_status"] = "pass"
+        existing["status"] = "fail"
+        existing["pass_defect_contradiction"] = True
+        if card.get("findings") and card.get("findings") != existing.get("findings"):
+            existing["findings"] = f"{existing.get('findings')}; {card.get('findings')}".strip("; ")
+            existing["finding_verbatim"] = existing["findings"]
+        if card.get("proposed_action"):
+            existing["proposed_action"] = card["proposed_action"]
+            existing["required_works"] = card["proposed_action"]
+            existing["actions_verbatim"] = card["proposed_action"]
+        if card.get("materials"):
+            existing["materials"] = card["materials"]
+        rl = list(existing.get("_review_reasons_list") or [])
+        if "PASS_STATUS_DEFECT_CONTRADICTION" not in rl:
+            rl.append("PASS_STATUS_DEFECT_CONTRADICTION")
+        existing["_review_reasons_list"] = rl
+        existing["_review_reason"] = rl[0]
+        reasons.append(f"{page_label} ({cid}): PASS_STATUS_DEFECT_CONTRADICTION — summary row marked PASS while door card records FAIL/defects; manual review required.")
+    elif ex_status == "fail" and card_status == "pass":
+        existing["pass_defect_contradiction"] = True
+        reasons.append(f"{page_label} ({cid}): PASS_STATUS_DEFECT_CONTRADICTION — door card marked PASS while summary row records FAIL; manual review required.")
+    else:
+        for field in ("floor", "block", "building", "room", "location", "rating", "surveyor_notes"):
+            if not existing.get(field) and card.get(field):
+                existing[field] = card[field]
+
+
 def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     """Parse digital/mixed schedule PDFs; filter hidden/tiny text and classify pages accurately."""
     try:
@@ -1472,7 +1809,6 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     census_ids: list[str] = []
     metadata: dict[str, Any] = _empty_metadata()
     pipe_card_pages: list[tuple[int, str]] = []
-    in_pipe_card_section = False
 
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, raw_page in enumerate(pdf.pages, start=1):
@@ -1484,12 +1820,13 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 continue
 
             page_text = page.extract_text() or ""
+            # P2-01: Scope pipe-card detection PER PAGE (never sticky across subsequent table pages!).
             page_has_pipe_card_header = any(
                 (m := _PIPE_CARD_HEADER_RE.match(ln)) and _PIPE_CARD_TAIL_STATUS_RE.search(m.group(2))
                 for ln in page_text.splitlines()
             )
-            if page_has_pipe_card_header:
-                in_pipe_card_section = True
+            # P2-09: Reset inherited_schedule_keys at unrelated section boundaries (appendix, legend, glossary, etc.).
+            if page_has_pipe_card_header or _NON_SCHEDULE_SECTION_RE.search(page_text):
                 inherited_schedule_keys = None
             if re.search(r"\b(?:door[- ]by[- ]door\s+schedule|door\s+schedule)\b", page_text, re.I):
                 schedule_marker_pages += 1
@@ -1504,7 +1841,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 tables = []
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
 
-            # Accurate page classification: DIGITAL / MIXED / IMAGE_ONLY
+            # P2-04: Accurate page classification: DIGITAL / MIXED / IMAGE_ONLY (always HOLD mixed large-image pages).
             page_area = max(float(raw_page.width) * float(raw_page.height), 1.0)
             has_any_image = bool(raw_page.images)
             large_image = any(
@@ -1522,17 +1859,23 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 reasons.append(f"Image/scanned content detected on page {page_no}; manual review required.")
             elif large_image and has_digital_schedule:
                 page_class = "MIXED"
-                if not tables and not has_door_card_labels and not page_has_pipe_card_header:
-                    reasons.append(f"MIXED_PAGE_LARGE_IMAGE_REVIEW: page {page_no} has a large embedded image without structured digital schedule; manual review required.")
+                reasons.append(
+                    f"MIXED_PAGE_LARGE_IMAGE_REVIEW: page {page_no} contains a large embedded image alongside digital text/schedule; manual OCR review required."
+                )
             else:
                 page_class = "DIGITAL"
             page_classifications.append(page_class)
 
             page_has_schedule_header = False
             page_doors_before = len(doors)
-            if not in_pipe_card_section:
+            # P2-01: Do NOT suppress tables on subsequent pages just because an earlier page had pipe cards.
+            if not page_has_pipe_card_header:
                 for table in tables:
                     has_header = any(_is_schedule_header(row) for row in table[:_HEADER_SCAN_ROWS])
+                    # P2-09: If a headerless table has mismatched column count or looks like a legend/appendix table, reset inheritance.
+                    if not has_header and inherited_schedule_keys is not None:
+                        if not table or not table[0] or len(table[0]) != len(inherited_schedule_keys):
+                            inherited_schedule_keys = None
                     records = _table_records(
                         table,
                         inherited_schedule_keys,
@@ -1540,6 +1883,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         extra_reasons=reasons,
                     )
                     if records is None:
+                        if table and any(any(str(c or "").strip() for c in r) for r in table[:2]):
+                            inherited_schedule_keys = None
                         continue
                     page_has_schedule_header = True
                     if has_header:
@@ -1554,12 +1899,12 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                             rejected_schedule_rows += 1
                             reasons.append(f"{review_reason} Page {page_no}.")
                             continue
-                        parsed_door = _door(row, page_no + page_offset, allow_unknown_status=True, row_index=row.get("__row_index__"))
+                        parsed_door = _door(row, page_no + page_offset, allow_unknown_status=True, allow_numeric_id=True, row_index=row.get("__row_index__"))
                         _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
                         doors.append(parsed_door)
 
-            # Coordinate heuristic when page has no explicit table grid
-            if not page_has_schedule_header and page_text:
+            # P2-10: Coordinate heuristic with dynamic non-overlapping column ranges (fail closed if ambiguous).
+            if not page_has_schedule_header and not page_has_pipe_card_header and page_text:
                 words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
                 bands: list[list[dict[str, Any]]] = []
                 for word in sorted(words, key=lambda item: (item["top"], item["x0"])):
@@ -1568,45 +1913,57 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                     else:
                         bands[-1].append(word)
                 header_top = None
+                header_band: list[dict[str, Any]] | None = None
                 for band in bands:
                     line_text = " ".join(w["text"] for w in band)
                     if re.search(r"\bdoor\s+(?:id|ref|no)\b", line_text, re.I) and re.search(
                         r"\b(?:status|inspection\s+status|survey\s+status|outcome|result)\b", line_text, re.I
                     ):
                         header_top = sum(w["top"] for w in band) / len(band)
+                        header_band = band
                         break
-                if header_top is not None:
-                    for b_idx, band in enumerate(bands):
-                        top = sum(w["top"] for w in band) / len(band)
-                        if top <= header_top + 4:
-                            continue
-                        line = sorted(band, key=lambda item: item["x0"])
-                        door_id = next((w["text"] for w in line if w["x0"] < 82 and _is_door_id(w["text"])), None)
-                        if not door_id:
-                            continue
-                        status_words = [w for w in line if 220 <= w["x0"] < 270]
-                        status = " ".join(w["text"] for w in status_words)
-                        location = " ".join(w["text"] for w in line if 82 <= w["x0"] < 181)
-                        rating = " ".join(w["text"] for w in line if 181 <= w["x0"] < 230)
-                        findings = " ".join(w["text"] for w in line if w["x0"] >= 298)
-                        parsed_door = _door({
-                            "door_id": door_id, "location": location, "rating": rating,
-                            "status": _status_column_value(status), "findings": findings,
-                        }, page_no + page_offset, allow_unknown_status=True, row_index=b_idx + 1)
-                        _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
-                        doors.append(parsed_door)
+                if header_top is not None and header_band is not None:
+                    col_ranges = _derive_coordinate_column_ranges(header_band)
+                    if col_ranges is None:
+                        reasons.append(
+                            f"COORDINATE_HEADER_AMBIGUOUS: page {page_no} schedule header columns could not be resolved without overlap; manual review required."
+                        )
+                    else:
+                        door_lo, door_hi = col_ranges["door_id"]
+                        stat_lo, stat_hi = col_ranges["status"]
+                        loc_rng = col_ranges.get("location")
+                        rat_rng = col_ranges.get("rating")
+                        fnd_rng = col_ranges.get("findings")
+                        for b_idx, band in enumerate(bands):
+                            top = sum(w["top"] for w in band) / len(band)
+                            if top <= header_top + 4:
+                                continue
+                            line = sorted(band, key=lambda item: item["x0"])
+                            door_id = next((w["text"] for w in line if door_lo <= w["x0"] < door_hi and _is_door_id(w["text"])), None)
+                            if not door_id:
+                                continue
+                            status_words = [w for w in line if stat_lo <= w["x0"] < stat_hi]
+                            status = " ".join(w["text"] for w in status_words)
+                            location = " ".join(w["text"] for w in line if loc_rng and loc_rng[0] <= w["x0"] < loc_rng[1])
+                            rating = " ".join(w["text"] for w in line if rat_rng and rat_rng[0] <= w["x0"] < rat_rng[1])
+                            findings = " ".join(w["text"] for w in line if fnd_rng and fnd_rng[0] <= w["x0"] < fnd_rng[1])
+                            parsed_door = _door({
+                                "door_id": door_id, "location": location, "rating": rating,
+                                "status": _status_column_value(status), "findings": findings,
+                            }, page_no + page_offset, allow_unknown_status=True, row_index=b_idx + 1)
+                            _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
+                            doors.append(parsed_door)
 
             # Collect pages containing Bolster/RiskBase pipe-delimited card headers (supports cross-page cards)
             if page_text:
                 pipe_card_pages.append((page_no + page_offset, page_text))
 
-            # Vertical key-value door-card fallback (Bolster / BORIS / RiskBase style)
-            if len(doors) == page_doors_before and page_text:
+            # P2-02: Run vertical key-value door-card extraction INDEPENDENTLY of summary tables and reconcile.
+            if page_text:
                 card_doors, card_reasons = _parse_door_card_blocks(page_text, page_no + page_offset)
                 reasons.extend(card_reasons)
                 for parsed_door in card_doors:
-                    _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
-                    doors.append(parsed_door)
+                    _reconcile_card_with_existing_doors(doors, parsed_door, reasons, f"p.{page_no + page_offset}")
 
             # Multi-page metadata & building/site conflict detection
             page_meta = _extract_document_metadata(page_text)
@@ -1658,6 +2015,14 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         card["floor"] = summary_row["floor"]
                     if not card.get("rating") and summary_row.get("rating"):
                         card["rating"] = summary_row["rating"]
+                    if str(summary_row.get("status") or "").lower() == "pass" and (
+                        str(card.get("status") or "").lower() == "fail" or card.get("pass_defect_contradiction")
+                    ):
+                        card["pass_defect_contradiction"] = True
+                        card["original_status"] = "pass"
+                        reasons.append(
+                            f"p.{card['page']} ({cid}): PASS_STATUS_DEFECT_CONTRADICTION — summary row marked PASS while pipe card records FAIL/defects."
+                        )
                 card.pop("_source_kind", None)
                 _append_door_reasons(reasons, card, f"p.{card['page']}")
                 merged.append(card)
@@ -1683,11 +2048,17 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
         tok for tok in raw_unique_census
         if "(" in tok or not any(other.startswith(f"{tok} (") for other in raw_unique_census)
     ]
-    # Compare parsed unique doors (normalizing block suffix if any) against census
-    parsed_unique_ids = list(dict.fromkeys(d["door_id"] for d in doors))
-    if unique_census_ids and len(unique_census_ids) > len(parsed_unique_ids):
+    # P4-13: Set-based independent census identity parity (catches same-count different-ID mismatches!).
+    parsed_unique_ids = list(dict.fromkeys(str(d["door_id"]).strip().upper() for d in doors))
+    census_set = {str(cid).strip().upper() for cid in unique_census_ids}
+    parsed_set = set(parsed_unique_ids)
+    missing_from_extracted = sorted(census_set - parsed_set) if census_set else []
+    extra_in_extracted = sorted(parsed_set - census_set) if census_set else []
+    if census_set and (missing_from_extracted or extra_in_extracted):
         reasons.append(
-            f"HOLD_EXTRACTION_INCOMPLETE: independent census found {len(unique_census_ids)} unique Door IDs vs {len(parsed_unique_ids)} extracted."
+            f"HOLD_EXTRACTION_INCOMPLETE: independent census ID mismatch — "
+            f"found {len(unique_census_ids)} vs {len(parsed_unique_ids)} extracted "
+            f"(missing={missing_from_extracted[:10]}, extra={extra_in_extracted[:10]})."
         )
     hold = bool(reasons or scanned_pages or not doors)
     return metadata | {
@@ -1701,6 +2072,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
             "independent_total": len(unique_census_ids) if unique_census_ids else None,
             "raw_row_mentions": len(census_ids),
             "unique_ids": unique_census_ids,
+            "missing_ids": missing_from_extracted,
+            "extra_ids": extra_in_extracted,
         },
         "needs_review": hold,
         "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",

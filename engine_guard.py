@@ -133,29 +133,54 @@ def _page_has_image_content(page) -> bool:
     return _resources_contain_image(page.get("/Resources"))
 
 
+def _page_has_large_image(page, min_area_ratio: float = 0.30) -> bool:
+    """Return True if a page embeds an image XObject covering >= min_area_ratio of page area."""
+    try:
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        page_area = max(width * height, 1.0)
+        _found, image_pixels = _inspect_resources_for_images(page.get("/Resources"))
+        if not _found:
+            return False
+        # Typical scanned/schedule images have far more pixels than points, so also guard against
+        # tiny logos (e.g. <= 200x200px) while flagging schedule-sized embedded images.
+        return image_pixels >= max(250_000, int(page_area * min_area_ratio))
+    except ValueError:
+        raise
+    except Exception:
+        return False
+
+
 def smart_extract_text_and_density(chunk_bytes: bytes, start_page: int) -> tuple[str, bool]:
-    """Blank divider pages are neutral; image-backed sparse pages use Vision routing."""
+    """Blank divider pages are neutral; image-backed sparse and mixed pages use Vision/OCR routing."""
     reader = PdfReader(io.BytesIO(chunk_bytes))
     if not reader.pages:
         return "", False
     pages_txt = []
     rich_pages = 0
     scanned_pages = 0
+    mixed_pages = 0
     for idx, page in enumerate(reader.pages):
         txt = (page.extract_text() or "").strip()
         if len(txt) >= 30:
-            rich_pages += 1
+            if _page_has_large_image(page):
+                mixed_pages += 1
+            else:
+                rich_pages += 1
         elif _page_has_image_content(page):
             scanned_pages += 1
         if txt:
             pages_txt.append(f"--- PAGE {start_page + idx} ---\n{txt}")
     full_text = "\n\n".join(pages_txt)
-    effective_pages = rich_pages + scanned_pages
+    effective_pages = rich_pages + scanned_pages + mixed_pages
     ratio = rich_pages / max(1, effective_pages)
     sufficient = (
-        (len(full_text) >= 40 and scanned_pages == 0)
-        or (len(full_text) >= 1200 and scanned_pages <= 2)
-        or (len(full_text) >= 200 and ratio >= 0.60)
+        mixed_pages == 0
+        and (
+            (len(full_text) >= 40 and scanned_pages == 0)
+            or (len(full_text) >= 1200 and scanned_pages <= 2)
+            or (len(full_text) >= 200 and ratio >= 0.60)
+        )
     )
     return full_text, sufficient
 
