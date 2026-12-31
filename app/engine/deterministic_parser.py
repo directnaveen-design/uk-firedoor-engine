@@ -360,6 +360,25 @@ def _clause_qty_and_unit(clause: str) -> tuple[int | None, str]:
     return first_qty, first_unit
 
 
+_EASE_ADJUST_MATCH_RE = re.compile(r"(?i)\bease\b.{0,40}\badjust\b|\badjust\b.{0,40}\bease\b")
+_EASE_ADJUST_REJECT_RE = re.compile(
+    r"(?i)\b(?:replace|supply|fit|install|renew|refit|rake\s+out|pack\s+behind|"
+    r"lipping|re-?pin(?:ned)?\s+(?:hinge|leaf|door)|screw|tape|bead|seal|strip)\w*\b"
+)
+
+
+def _is_pure_ease_adjust_action(clause: str) -> bool:
+    """Return True only for pure labour-only ease/adjust actions with no materials or fixing verbs."""
+    text = str(clause or "").strip()
+    if not text:
+        return False
+    if not _EASE_ADJUST_MATCH_RE.search(text):
+        return False
+    if _EASE_ADJUST_REJECT_RE.search(text):
+        return False
+    return True
+
+
 def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
     """Split multi-item remedial strings on ';', bullets, or newlines without dropping quantities."""
     raw_clauses = [
@@ -371,6 +390,14 @@ def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
         return []
     if len(clauses) == 1:
         c0 = clauses[0]
+        if _is_pure_ease_adjust_action(c0):
+            return [{
+                "part_code": "LABOUR_EASE_ADJUST",
+                "part_needed": c0,
+                "custom_description": c0,
+                "qty": 1,
+                "unit": "Adjustment",
+            }]
         qty, unit = _clause_qty_and_unit(c0)
         if qty is None:
             dim_stripped = _strip_explicit_metric_dimensions(re.sub(r"£\s*\d+\.\d+", "", c0))
@@ -392,6 +419,15 @@ def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
 
     items: list[dict[str, Any]] = []
     for clause in clauses:
+        if _is_pure_ease_adjust_action(clause):
+            items.append({
+                "part_code": "LABOUR_EASE_ADJUST",
+                "part_needed": clause,
+                "custom_description": clause,
+                "qty": 1,
+                "unit": "Adjustment",
+            })
+            continue
         qty, unit = _clause_qty_and_unit(clause)
         entry = {
             "part_code": "UNMAPPED",

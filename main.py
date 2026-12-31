@@ -729,6 +729,26 @@ async def fetch_customer_credit_balance(client: httpx.AsyncClient, customer_id: 
         return None
 
 
+_RATE_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?(?:mm|cm|m)(?![a-z])|[a-z]+")
+
+
+def _rate_match_tokens(value: object) -> list[str]:
+    raw = re.sub(r"^UNMAPPED\s*[:—-]?\s*", "", str(value or ""), flags=re.I)
+    return _RATE_TOKEN_RE.findall(raw.casefold())
+
+
+def _approved_alias_occurs(description: object, alias: object) -> bool:
+    """Require a contiguous token-sequence match with at least 2 tokens (prevents '30min'->'30m' and 1-word hits)."""
+    needle = _rate_match_tokens(alias)
+    if len(needle) < 2:
+        return False
+    haystack = _rate_match_tokens(description)
+    if len(needle) > len(haystack):
+        return False
+    span = len(needle)
+    return any(haystack[i : i + span] == needle for i in range(len(haystack) - span + 1))
+
+
 def _rate_match_key(value: object) -> str:
     raw = re.sub(r"^UNMAPPED\s*[:—-]?\s*", "", str(value or ""), flags=re.I)
     return re.sub(r"[^a-z0-9]+", "", raw.casefold())
@@ -743,22 +763,35 @@ def apply_customer_rate_cards(
     contractor_sku_overrides: list[dict] | None = None,
 ) -> dict:
     """Apply only active, confirmed item rows belonging to this exact customer."""
-    index = {}
-    sku_rows = {}
+    index: dict[str, dict] = {}
+    sku_rows: dict[str, dict] = {}
+    phrase_aliases: list[tuple[str, dict, str]] = []
     for row in rate_rows or []:
         if str(row.get("customer_id") or "") != str(customer_id or ""):
             continue
         if row.get("active") is not True or not row.get("confirmed_at"):
             continue
         canonical = str(row.get("canonical_sku") or "").strip()
-        if canonical:
-            sku_rows[_rate_match_key(canonical)] = row
-        for alias in [canonical, str(row.get("description") or ""), *(row.get("match_aliases") or [])]:
+        canon_key = _rate_match_key(canonical)
+        if canon_key:
+            if canon_key in sku_rows:
+                sku_rows[canon_key] = {"_ambiguous": True, "canonical_sku": canonical}
+            else:
+                sku_rows[canon_key] = row
+        raw_aliases = row.get("match_aliases")
+        safe_aliases = raw_aliases if isinstance(raw_aliases, list) else []
+        for alias in [canonical, str(row.get("description") or ""), *safe_aliases]:
             key = _rate_match_key(alias)
-            if key and key in index and index[key].get("canonical_sku") != canonical:
+            if key and key in index and (
+                index[key].get("_ambiguous") or index[key].get("canonical_sku") != canonical
+            ):
                 index[key] = {"_ambiguous": True}
             elif key:
                 index[key] = row
+        if canonical in PARTS_CATALOG:
+            for alias in safe_aliases:
+                if isinstance(alias, str) and alias.strip():
+                    phrase_aliases.append((canonical, row, alias))
 
     # Additive approved alias_mappings (only maps to an active confirmed customer SKU; flag collisions!)
     for mapping in alias_mappings or []:
@@ -767,11 +800,14 @@ def apply_customer_rate_cards(
         target_key = _rate_match_key(mapping.get("canonical_value"))
         src_key = _rate_match_key(mapping.get("source_alias"))
         if src_key and target_key in sku_rows:
-            target_sku = sku_rows[target_key].get("canonical_sku")
-            if src_key in index and index[src_key].get("canonical_sku") != target_sku:
+            target_row = sku_rows[target_key]
+            target_sku = target_row.get("canonical_sku")
+            if target_row.get("_ambiguous") or (
+                src_key in index and index[src_key].get("canonical_sku") != target_sku
+            ):
                 index[src_key] = {"_ambiguous": True}
             elif src_key not in index:
-                index[src_key] = sku_rows[target_key]
+                index[src_key] = target_row
 
     # Tenant-scoped contractor SKU overrides (active only, exact customer_id match; never silently overwrite another canonical SKU!)
     for ov in contractor_sku_overrides or []:
@@ -782,10 +818,11 @@ def apply_customer_rate_cards(
         target_key = _rate_match_key(ov.get("canonical_sku"))
         src_key = _rate_match_key(ov.get("contractor_sku"))
         if src_key and target_key in sku_rows:
-            if src_key in sku_rows and src_key != target_key:
+            target_row = sku_rows[target_key]
+            if target_row.get("_ambiguous") or (src_key in sku_rows and src_key != target_key):
                 index[src_key] = {"_ambiguous": True}
             else:
-                index[src_key] = sku_rows[target_key]
+                index[src_key] = target_row
 
     unmapped = []
     for door in failed_doors:
@@ -810,17 +847,72 @@ def apply_customer_rate_cards(
             except (InvalidOperation, TypeError, ValueError):
                 qty = 0
             raw_code = str(material.get("part_code") or "").strip()
+
+            # Explicit labour-only door easing/adjustment handling (fail-closed)
+            if raw_code.upper() == "LABOUR_EASE_ADJUST":
+                adj_row = sku_rows.get(_rate_match_key("LABOUR_EASE_ADJUST"))
+                if qty != 1 or not adj_row or adj_row.get("_ambiguous"):
+                    material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                    door_unmapped = True
+                    continue
+                try:
+                    rate = Decimal(str(adj_row.get("unit_material_rate_gbp")))
+                    raw_minutes = adj_row.get("labour_minutes")
+                    if not rate.is_finite() or rate != Decimal("0") or raw_minutes is None or isinstance(raw_minutes, bool):
+                        raise InvalidOperation
+                    mins_dec = Decimal(str(raw_minutes))
+                    if not mins_dec.is_finite() or mins_dec <= 0 or mins_dec != mins_dec.to_integral_value():
+                        raise InvalidOperation
+                    minutes = int(mins_dec)
+                except (InvalidOperation, TypeError, ValueError):
+                    material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                    door_unmapped = True
+                    continue
+                material.update({
+                    "part_code": "LABOUR_EASE_ADJUST",
+                    "part_needed": adj_row.get("description") or "LABOUR_EASE_ADJUST",
+                    "unit": "Adjustment",
+                    "mat_billing_qty": 1,
+                    "lab_install_qty": 1,
+                    "unit_cost_gbp": "0.00",
+                    "line_total_gbp": "0.00",
+                    "is_unmapped": False,
+                })
+                labour_minutes += minutes
+                continue
+
             if raw_code and raw_code.upper() != "UNMAPPED":
                 keys = [_rate_match_key(raw_code)]
             else:
                 keys = [_rate_match_key(material.get(k)) for k in ("part_needed", "custom_description")]
             matches = [index[k] for k in keys if k and k in index]
+            if not matches and (not raw_code or raw_code.upper() == "UNMAPPED"):
+                desc_candidates = [
+                    str(material.get(k) or "").strip()
+                    for k in ("part_needed", "custom_description")
+                    if str(material.get(k) or "").strip()
+                ]
+                phrase_hits: dict[str, dict] = {}
+                for canon, prow, palias in phrase_aliases:
+                    if any(_approved_alias_occurs(desc_txt, palias) for desc_txt in desc_candidates):
+                        canon_key = _rate_match_key(canon)
+                        srow = sku_rows.get(canon_key)
+                        if srow and srow.get("_ambiguous"):
+                            phrase_hits[canon] = {"_ambiguous": True}
+                        else:
+                            phrase_hits[canon] = prow
+                if phrase_hits:
+                    matches = list(phrase_hits.values())
             unique = {str(row.get("canonical_sku")): row for row in matches if not row.get("_ambiguous")}
             if len(unique) != 1 or any(row.get("_ambiguous") for row in matches) or qty <= 0:
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                 door_unmapped = True
                 continue
             row = next(iter(unique.values()))
+            if sku_rows.get(_rate_match_key(row.get("canonical_sku")), {}).get("_ambiguous"):
+                material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                door_unmapped = True
+                continue
             try:
                 rate, raw_minutes = Decimal(str(row.get("unit_material_rate_gbp"))), row.get("labour_minutes")
                 if not rate.is_finite() or rate < 0 or raw_minutes is None or isinstance(raw_minutes, bool):
@@ -2328,6 +2420,12 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                 if item_unit:
                     entry["unit"] = item_unit
                 items.append(entry)
+            elif code == "LABOUR_EASE_ADJUST":
+                if qty != 1:
+                    invalid_qty = True
+                    items.append({"part_code": "UNMAPPED", "qty": None, "part_needed": desc, "custom_description": desc, "unit": "Adjustment"})
+                else:
+                    items.append({"part_code": "LABOUR_EASE_ADJUST", "qty": 1, "part_needed": desc, "custom_description": desc, "unit": "Adjustment"})
             else:
                 if code == "UNMAPPED":
                     resolved = _catalogue_code_from_description(desc, qty, door_rating)
@@ -2351,6 +2449,14 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                 invalid_qty = True
                 items.append({"part_code":"UNMAPPED","qty":None,
                               "part_needed":desc, "custom_description":desc})
+            elif code == "LABOUR_EASE_ADJUST":
+                if qty != 1:
+                    invalid_qty = True
+                    items.append({"part_code":"UNMAPPED","qty":None,
+                                  "part_needed":desc, "custom_description":desc, "unit":"Adjustment"})
+                else:
+                    items.append({"part_code":"LABOUR_EASE_ADJUST","qty":1,
+                                  "part_needed":desc, "custom_description":desc, "unit":"Adjustment"})
             else:
                 if code == "UNMAPPED":
                     resolved = _catalogue_code_from_description(desc, qty, door_rating)
