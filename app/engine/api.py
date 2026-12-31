@@ -94,7 +94,7 @@ async def requote(request: Request, payload: RequoteRequest,
     canonical = payload.canonical_payload
     # The supplied canonical must match the saved extraction; caller cannot replace survey facts.
     saved = job.get("extracted_doors_json")
-    if saved is not None and canonical.get("doors") != saved:
+    if saved is None or canonical.get("doors") != saved:
         raise HTTPException(status_code=409, detail="Canonical payload does not match saved extraction")
     # Preserve the pre-existing commercial approval and predraft-proof locks (Tests 8A and 13).
     if canonical.get("requires_overrun_approval") or canonical.get("overrun_hold"):
@@ -110,7 +110,7 @@ async def requote(request: Request, payload: RequoteRequest,
         baseline = calculate_quote(canonical, {})
         result = calculate_quote(canonical, payload.adjustments)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid re-quote parameters") from exc
     money_fields = ("labour_gbp", "material_base_gbp", "material_total_gbp", "site_fee_gbp",
                     "subtotal_gbp", "vat_gbp", "gross_gbp")
     revision_diff = {}
@@ -168,9 +168,10 @@ async def diagnostics(request: Request, _auth: None = __import__("fastapi").Depe
         db = "reachable"
     except Exception:
         db = "unavailable"
-    return scrub({"status": "ok", "deepseek_enabled": False,
+    deepseek_on = os.getenv("DEEPSEEK_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+    return scrub({"status": "ok", "deepseek_enabled": deepseek_on,
                   "telegram_write_actions_enabled": os.getenv("TELEGRAM_WRITE_ACTIONS_ENABLED", "false").lower() in {"1", "true", "yes"},
-                  "sentry_scrubber_active": True, "database": db})
+                  "sentry_scrubber_active": bool(scrub), "database": db})
 
 
 @router.get("/api/v1/diag/llm")

@@ -101,12 +101,9 @@ def _inspect_resources_for_images(resources, depth: int = 0, seen=None) -> tuple
 
 
 def _resources_contain_image(resources, depth: int = 0) -> bool:
-    """Compatibility wrapper used by scanned-page detection."""
-    try:
-        found, _pixels = _inspect_resources_for_images(resources, depth=depth)
-        return found
-    except Exception:
-        return False
+    """Compatibility wrapper used by scanned-page detection; fails closed on invalid metadata."""
+    found, _pixels = _inspect_resources_for_images(resources, depth=depth)
+    return found
 
 
 def validate_pdf_image_budgets(reader) -> None:
@@ -133,10 +130,7 @@ def validate_pdf_image_budgets(reader) -> None:
 
 
 def _page_has_image_content(page) -> bool:
-    try:
-        return _resources_contain_image(page.get("/Resources"))
-    except Exception:
-        return False
+    return _resources_contain_image(page.get("/Resources"))
 
 
 def smart_extract_text_and_density(chunk_bytes: bytes, start_page: int) -> tuple[str, bool]:
@@ -167,64 +161,140 @@ def smart_extract_text_and_density(chunk_bytes: bytes, start_page: int) -> tuple
 
 
 def parse_email_rates_local(email_text: str, defaults: dict) -> tuple[dict, bool]:
-    """Parse independent commercial fields and identify locally confirmed values."""
-    txt = (email_text or "").strip()
-    out = dict(defaults)
-    out.setdefault("site_fee_gbp", defaults.get("setup_fee_gbp", 0.0))
-    out.setdefault("certification_fee_gbp", 0.0)
-    detected = set()
+    """Parse independent commercial fields from active email body only using exact Decimal math.
 
-    def assign(name: str, value: float, minimum: float, maximum: float, divisor: float = 1.0):
-        value /= divisor
-        if minimum <= value <= maximum:
-            out[name] = value
+    Flags out-of-bounds values (>100% markup, >50% VAT, <£10/hr or >£500/hr, >2dp hourly rate,
+    negative amounts), discounts/credits/rebates, and conflicting duplicate rate mentions in
+    out['_anomalies'] and out['_commercial_flags'] instead of silently truncating or ignoring them.
+    """
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    from app.engine.email_preprocessor import sanitize_email_text
+
+    san = sanitize_email_text(email_text)
+    txt = san["clean_text"].strip()
+    out = dict(defaults)
+    out.setdefault("site_fee_gbp", defaults.get("setup_fee_gbp"))
+    out.setdefault("certification_fee_gbp", 0.0)
+    detected: set[str] = set()
+    anomalies: list[str] = []
+
+    if san.get("stripped_disclaimer_has_rate_hint"):
+        anomalies.append("EMAIL_RATE_HINT_IN_STRIPPED_DISCLAIMER")
+
+    def _dec(raw: str) -> Decimal | None:
+        try:
+            d = Decimal(str(raw).replace(",", "").strip())
+            return d if d.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    def assign_dec(name: str, values: list[Decimal], minimum: Decimal, maximum: Decimal, divisor: Decimal = Decimal("1"), *, check_2dp: bool = False):
+        if not values:
+            return
+        scaled = [v / divisor for v in values]
+        unique_vals = list(dict.fromkeys(scaled))
+        if len(unique_vals) > 1:
+            anomalies.append(f"CONFLICTING_{name.upper()}_IN_EMAIL: {[str(v) for v in unique_vals]}")
             detected.add(name)
+            return
+        val = unique_vals[0]
+        if check_2dp and val != val.quantize(Decimal("0.01")):
+            anomalies.append(f"SUB_PENNY_{name.upper()}_DETECTED: {val}")
+            return
+        if not (minimum <= val <= maximum):
+            anomalies.append(f"OUT_OF_RANGE_{name.upper()}: {val}")
+            return
+        out[name] = float(val)
+        detected.add(name)
 
     if txt:
-        match = re.search(
-            r"(?:£\s*(\d{2,3}(?:\.\d{1,2})?)\s*(?:/\s*hr|/\s*hour|per\s+hour|p/h|ph)\b|"
-            r"\b(?:hourly|joiner|labour|carpenter)\s*(?:rate)?\s*[:=-]?\s*£?\s*(\d{2,3}(?:\.\d{1,2})?))",
-            txt, flags=re.IGNORECASE,
-        )
-        if match:
-            assign("hourly_rate", float(match.group(1) or match.group(2)), 10.0, 500.0)
-        match = re.search(
-            r"(?:(\d{1,2}(?:\.\d{1,2})?)\s*%\s*(?:material\s*)?markup|"
-            r"\bmarkup\s*[:=-]?\s*(\d{1,2}(?:\.\d{1,2})?)\s*%)",
-            txt, flags=re.IGNORECASE,
-        )
-        if match:
-            assign("material_markup", float(match.group(1) or match.group(2)), 0.0, 1.0, 100.0)
-        match = re.search(
-            r"\b(?:site|setup|set-up|prelims?|admin)\s*(?:fee|charge|cost)?\s*[:=-]?\s*£\s*(\d{1,5}(?:\.\d{1,2})?)",
-            txt, flags=re.IGNORECASE,
-        )
-        if match:
-            assign("site_fee_gbp", float(match.group(1)), 0.0, 50000.0)
-        cert_pattern = (
-            r"(?:BM\s*TRADA|certification(?:\s+fee)?|certificate(?:\s+fee)?|Q[- ]?Mark)"
-            r"[^\n£]{0,50}£\s*(\d{1,5}(?:\.\d{1,2})?)"
-        )
-        match = re.search(cert_pattern, txt, flags=re.IGNORECASE)
-        if not match:
-            cert_pattern_reverse = (
-                r"£\s*(\d{1,5}(?:\.\d{1,2})?)\s*(?:for\s+)?"
-                r"(?:BM\s*TRADA|certification|certificate|Q[- ]?Mark)"
-            )
-            match = re.search(cert_pattern_reverse, txt, flags=re.IGNORECASE)
-        if match:
-            assign("certification_fee_gbp", float(match.group(1)), 0.0, 50000.0)
-        match = re.search(
-            r"(?:\bvat\s*[:=-]?\s*(\d{1,2}(?:\.\d{1,2})?)\s*%|(\d{1,2}(?:\.\d{1,2})?)\s*%\s*vat\b)",
-            txt, flags=re.IGNORECASE,
-        )
-        if match:
-            assign("vat_rate", float(match.group(1) or match.group(2)), 0.0, 0.50, 100.0)
+        # 1. Detect negative/discount/credit/rebate commercial instructions explicitly.
+        if re.search(
+            r"(?i)(?:-\s*£\s*\d|£\s*-\s*\d|\bless\s+£\s*\d|\bless\s+\d+(?:\.\d+)?\s*%|\b\d+(?:\.\d+)?\s*%\s*(?:trade\s+)?discount\b|\bdiscount\b|\brebate\b|\bcredit\s+note\b|\bgoodwill\b|\bdeduct\b)",
+            txt,
+        ):
+            anomalies.append("EMAIL_DISCOUNT_OR_NEGATIVE_LINE_DETECTED")
 
-    out["setup_fee_gbp"] = round(float(out.get("site_fee_gbp") or 0) + float(out.get("certification_fee_gbp") or 0), 2)
+        # 2. Hourly labour rate (requires explicit £ or /hr qualifier; preserves full precision for >2dp check).
+        hr_vals: list[Decimal] = []
+        for m in re.finditer(
+            r"(?:£\s*(-?\d+(?:\.\d+)?)\s*(?:/\s*hr|/\s*hour|per\s+hour|p/h|ph)\b|"
+            r"\b(?:hourly|joiner|labour|carpenter)\s*(?:rate)?\s*(?:is|[:=-])?\s*(?:£\s*(-?\d+(?:\.\d+)?)|(-?\d+(?:\.\d+)?)\s*(?:/\s*hr|/\s*hour|per\s+hour|p/h|ph)\b))",
+            txt, flags=re.IGNORECASE,
+        ):
+            raw_num = m.group(1) or m.group(2) or m.group(3)
+            d = _dec(raw_num)
+            if d is not None:
+                hr_vals.append(d)
+        assign_dec("hourly_rate", hr_vals, Decimal("10"), Decimal("500"), check_2dp=True)
+
+        # 3. Material markup (anchor prevents '100%' matching '00%' or '125%' matching '25%'!).
+        mk_vals: list[Decimal] = []
+        for m in re.finditer(
+            r"(?:(?<![\d.])(-?\d{1,4}(?:\.\d+)?)\s*%\s*(?:material\s*)?markup\b|"
+            r"\bmarkup\s*(?:is|[:=-])?\s*(?<![\d.])(-?\d{1,4}(?:\.\d+)?)\s*%)",
+            txt, flags=re.IGNORECASE,
+        ):
+            raw_num = m.group(1) or m.group(2)
+            d = _dec(raw_num)
+            if d is not None:
+                mk_vals.append(d)
+        assign_dec("material_markup", mk_vals, Decimal("0"), Decimal("1"), Decimal("100"))
+
+        # 4. Site / setup fee (supports both 'site fee £0' / 'site fee: 0' AND reversed '£0 site fee'!).
+        sf_vals: list[Decimal] = []
+        for m in re.finditer(
+            r"(?:\b(?:site|setup|set-up|prelims?|admin)\s*(?:fee|charge|cost)\s*(?:is|[:=-])?\s*(?:£\s*(-?\d{1,6}(?:\.\d+)?)|(?<![\d.£-])(0)(?![\d.%]))|"
+            r"£\s*(-?\d{1,6}(?:\.\d+)?)\s+(?:site|setup|set-up|prelims?|admin)\s*(?:fee|charge|cost)\b)",
+            txt, flags=re.IGNORECASE,
+        ):
+            raw_num = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+            d = _dec(raw_num)
+            if d is not None:
+                sf_vals.append(d)
+        assign_dec("site_fee_gbp", sf_vals, Decimal("0"), Decimal("50000"))
+
+        # 5. Certification fee.
+        cert_vals: list[Decimal] = []
+        cert_pattern = (
+            r"(?:BM\s*TRADA|certification|certificate|Q[- ]?Mark)"
+            r"[^\n£]{0,30}\b(?:fee|charge|cost)\b[^\n£]{0,20}£\s*(-?\d{1,6}(?:\.\d+)?)"
+        )
+        for m in re.finditer(cert_pattern, txt, flags=re.IGNORECASE):
+            d = _dec(m.group(1))
+            if d is not None and d != 0:
+                cert_vals.append(d)
+        cert_pattern_reverse = (
+            r"£\s*(-?\d{1,6}(?:\.\d+)?)\s*(?:for\s+)?"
+            r"(?:BM\s*TRADA|certification|certificate|Q[- ]?Mark)\s*(?:fee|charge|cost)"
+        )
+        for m in re.finditer(cert_pattern_reverse, txt, flags=re.IGNORECASE):
+            d = _dec(m.group(1))
+            if d is not None and d != 0:
+                cert_vals.append(d)
+        assign_dec("certification_fee_gbp", cert_vals, Decimal("0.01"), Decimal("50000"))
+
+        # 6. VAT rate (anchor prevents '100% VAT' matching '00% VAT'!).
+        vat_vals: list[Decimal] = []
+        for m in re.finditer(
+            r"(?:\bvat(?:\s+rate)?\s*(?:is|[:=-])?\s*(?<![\d.])(-?\d{1,4}(?:\.\d+)?)\s*%|"
+            r"(?<![\d.])(-?\d{1,4}(?:\.\d+)?)\s*%\s*vat\b)",
+            txt, flags=re.IGNORECASE,
+        ):
+            raw_num = m.group(1) or m.group(2)
+            d = _dec(raw_num)
+            if d is not None:
+                vat_vals.append(d)
+        assign_dec("vat_rate", vat_vals, Decimal("0"), Decimal("0.50"), Decimal("100"))
+
+    sf = Decimal(str(out.get("site_fee_gbp") or 0))
+    cf = Decimal(str(out.get("certification_fee_gbp") or 0))
+    out["setup_fee_gbp"] = float((sf + cf).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     out["_detected_fields"] = detected
-    rate_hint = bool(re.search(
-        r"[£%]|\b(?:rate|markup|fee|prelim|vat|BM\s*TRADA|certification|Q[- ]?Mark)\b",
+    out["_anomalies"] = list(dict.fromkeys(anomalies))
+    out["_commercial_flags"] = list(out["_anomalies"])
+    rate_hint = bool(anomalies or re.search(
+        r"[£%]|\b(?:rate|markup|fee|prelim|vat|discount|rebate|credit\s+note|BM\s*TRADA|certification|Q[- ]?Mark)\b",
         txt, flags=re.IGNORECASE,
     ))
     return out, not rate_hint
@@ -283,7 +353,9 @@ def apply_trial_cap(
 
 
 def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_labour_fn) -> bool:
-    """Merge duplicate SKUs at max quantity; add only genuinely distinct identities."""
+    """Merge duplicate SKUs at max quantity; preserve malformed entries as UNMAPPED and avoid 600-min cap."""
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    money = Decimal("0.01")
     old = existing_door.get("materials") or []
     incoming = new_door.get("materials") or []
 
@@ -297,14 +369,26 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
     added = False
     for material in incoming:
         if not isinstance(material, dict):
+            old.append({"part_code": "UNMAPPED", "part_needed": "Malformed material entry", "qty": None, "is_unmapped": True})
+            changed = added = True
             continue
         sku = signature(material)
         if not sku:
+            entry = dict(material)
+            entry["part_code"] = "UNMAPPED"
+            entry["is_unmapped"] = True
+            old.append(entry)
+            changed = added = True
             continue
-        try:
-            qty = max(1, int(material.get("qty") or 1))
-        except (TypeError, ValueError):
-            qty = 1
+        raw_qty = material.get("qty")
+        qty = None
+        if raw_qty not in (None, "") and not isinstance(raw_qty, bool):
+            try:
+                parsed_q = Decimal(str(raw_qty))
+                if parsed_q.is_finite() and parsed_q > 0 and parsed_q == parsed_q.to_integral_value():
+                    qty = int(parsed_q)
+            except (InvalidOperation, TypeError, ValueError):
+                qty = None
         current = by_sku.get(sku)
         if current is None:
             current = dict(material)
@@ -312,17 +396,22 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
             by_sku[sku] = current
             changed = added = True
             continue
-        try:
-            current_qty = max(1, int(current.get("qty") or 1))
-        except (TypeError, ValueError):
-            current_qty = 1
-        if qty > current_qty:
+        raw_cur = current.get("qty")
+        current_qty = None
+        if raw_cur not in (None, "") and not isinstance(raw_cur, bool):
+            try:
+                parsed_cur = Decimal(str(raw_cur))
+                if parsed_cur.is_finite() and parsed_cur > 0 and parsed_cur == parsed_cur.to_integral_value():
+                    current_qty = int(parsed_cur)
+            except (InvalidOperation, TypeError, ValueError):
+                current_qty = None
+        if qty is not None and (current_qty is None or qty > current_qty):
             current["qty"] = qty
             try:
-                rate = float(current.get("unit_cost_gbp") or 0)
-            except (TypeError, ValueError):
-                rate = 0.0
-            current["line_total_gbp"] = round(qty * rate, 2)
+                rate = Decimal(str(current.get("unit_cost_gbp"))) if current.get("unit_cost_gbp") not in (None, "") else None
+            except (InvalidOperation, TypeError, ValueError):
+                rate = None
+            current["line_total_gbp"] = float((rate * qty).quantize(money, rounding=ROUND_HALF_UP)) if rate is not None else None
             changed = True
     if not changed:
         return False
@@ -338,17 +427,27 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
 
     existing_door["materials"] = old
     existing_door["materials_summary"] = "; ".join(
-        f"{m.get('qty', 1)}x {m.get('part_needed') or m.get('part_code') or 'UNMAPPED'}"
+        f"{m.get('qty')}x {m.get('part_needed') or m.get('part_code') or 'UNMAPPED'}"
+        if m.get("qty") is not None else str(m.get("part_needed") or m.get("part_code") or "UNMAPPED")
         for m in old if isinstance(m, dict)
     )
-    existing_door["total_parts_gbp"] = round(
-        sum(float(m.get("line_total_gbp") or 0) for m in old if isinstance(m, dict)), 2
+    has_missing_total = any(
+        m.get("is_unmapped") or m.get("line_total_gbp") in (None, "")
+        for m in old if isinstance(m, dict)
+    )
+    existing_door["total_parts_gbp"] = None if has_missing_total else float(
+        sum((Decimal(str(m["line_total_gbp"])) for m in old if isinstance(m, dict)), Decimal("0.00")).quantize(money, rounding=ROUND_HALF_UP)
     )
     existing_door["is_unmapped"] = any(bool(m.get("is_unmapped")) for m in old if isinstance(m, dict))
     if existing_door.get("has_est_time") and new_door.get("has_est_time"):
-        old_mins = int(existing_door.get("labour_mins") or 0)
-        new_mins = int(new_door.get("labour_mins") or 0)
-        existing_door["labour_mins"] = min(600, old_mins + new_mins) if added else max(old_mins, new_mins)
+        try:
+            old_mins = max(0, int(Decimal(str(existing_door.get("labour_mins") or 0))))
+            new_mins = max(0, int(Decimal(str(new_door.get("labour_mins") or 0))))
+        except (InvalidOperation, TypeError, ValueError):
+            existing_door["has_est_time"] = False
+            existing_door["labour_mins"] = None
+        else:
+            existing_door["labour_mins"] = (old_mins + new_mins) if added else max(old_mins, new_mins)
     elif not existing_door.get("has_est_time"):
         existing_door["labour_mins"] = standard_labour_fn(old)
     return True
@@ -364,11 +463,6 @@ def count_scanned_pages(pdf_bytes: bytes) -> int:
         1 for page in reader.pages
         if len((page.extract_text() or "").strip()) < 30 and _page_has_image_content(page)
     )
-    """Count pages with sparse (<30 chars) selectable text for hybrid billing telemetry."""
-    if not pdf_bytes:
-        return 0
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    return sum(1 for page in reader.pages if len((page.extract_text() or "").strip()) < 30)
 
 
 # Explicit memory ceiling helpers for 512MB Render instances.

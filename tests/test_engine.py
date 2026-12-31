@@ -312,7 +312,14 @@ def test_grouped_door_parser_and_excel_text_handle_adversarial_strings(raw, form
     assert all(isinstance(door_id, str) for door_id in parsed_ids)
 
     safe_value = generators.safe_excel_text(candidate)
-    assert safe_value.startswith("'")
+    assert not safe_value.startswith("'") or candidate.lstrip("\x00\x01\t\n\r ").startswith("'")
+    wb_tmp = openpyxl.Workbook()
+    cell_tmp = wb_tmp.active["A1"]
+    generators.set_safe_text_cell(cell_tmp, candidate)
+    assert cell_tmp.data_type == "s"
+    assert cell_tmp.number_format == "@"
+    if safe_value and safe_value[0] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        assert cell_tmp.quotePrefix is True
     assert not any(ord(char) < 32 or ord(char) == 127 for char in safe_value)
 
 
@@ -702,8 +709,9 @@ def test_request_string_max_lengths_memory_tier_and_tally_pii():
         main.ProcessJobRequest(job_id="fd_len123",building_name="x"*241)
     with pytest.raises(ValidationError):
         main.ProcessJobRequest(job_id="fd_len123",client_name="x"*201)
+    assert main.ProcessJobRequest(job_id="fd_len123",email_text="x"*12001).email_text
     with pytest.raises(ValidationError):
-        main.ProcessJobRequest(job_id="fd_len123",email_text="x"*12001)
+        main.ProcessJobRequest(job_id="fd_len123",email_text="x"*500001)
     from engine_guard import CHUNK_CONCURRENCY
     assert CHUNK_CONCURRENCY==1
     url=generators.build_tally_link("Private Site","D-001","private defect")
@@ -786,7 +794,8 @@ def test_rate_provenance_forces_review_only_when_not_profile_confirmed():
     flagged, flagged_reasons = main.shared_review_decision(*args, rates_source=None)
     confirmed, confirmed_reasons = main.shared_review_decision(*args, rates_source="profile_confirmed")
     assert flagged is True
-    assert any("provenance" in reason.lower() for reason in flagged_reasons)
+    assert any("rate profile" in reason.lower() for reason in flagged_reasons)
+    assert not any("profile_confirmed" in reason for reason in flagged_reasons)
     assert confirmed is False
     assert not confirmed_reasons
 
@@ -872,7 +881,8 @@ def test_sentry_redacts_uk_postcodes():
     scrubbed = main._sentry_before_send(event, {})
     assert "SW1A 1AA" not in scrubbed["message"]
     assert "M1 1AE" not in scrubbed["message"]
-    assert scrubbed["message"].count("[REDACTED_POSTCODE]") == 2
+    assert scrubbed["message"] == "[REDACTED_EVENT_MESSAGE]"
+    assert main.scrub_pii_text(event["message"]).count("[REDACTED_POSTCODE]") == 2
 
 
 

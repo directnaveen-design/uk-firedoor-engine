@@ -41,7 +41,7 @@ SCREEN_BUTTONS = [
     ("Ask Ops AI", "ask"), ("Settings", "settings"),
 ]
 JOB_SELECT = "job_id,external_job_key,customer_id,status,qa_flag,delivery_mode,credits_charged,attempt_count,sla_deadline_uk,processing_started_at,delivered_at,created_at,updated_at,door_count,pdf_page_count,goodwill_absorbed_credits"
-LEGACY_JOB_SELECT = "job_id,customer_id,status,delivery_status,delivery_mode,attempt_count,delivery_started_at,delivered_at,draft_status,draft_created_at,draft_error_code,created_at,updated_at"
+LEGACY_JOB_SELECT = "job_id,customer_id,status,delivery_status,draft_status,draft_created_at,draft_error_code,created_at,updated_at"
 CUSTOMER_SELECT = "customer_id,company_name,customer_code,status,account_status,credit_balance,cycle_start_date,cycle_end_date,created_at,updated_at"
 CREDIT_LOT_SELECT = "id,customer_id,plan_code,granted_doors,reserved_doors,used_doors,revoked_doors,remaining_doors,effective_expiry_at,lot_status,single_use_lock"
 LEDGER_SELECT = "ledger_id,customer_id,entry_type,ledger_state,credits_delta,balance_after,job_id,expiry_date,created_at"
@@ -166,7 +166,7 @@ def _fmt(value: Any) -> str:
     return html.escape(scrub_text(str(value))[:160])
 
 def _screen(title: str, lines: list[str], screen: str, page: int = 0, pages: int = 1, *, back: str = "menu", context: dict[str, Any] | None = None) -> tuple[str, dict]:
-    body = [f"🏠 <b>{scrub_text(title)[:100]}</b>", *lines, "", f"<i>Checked: {utc_stamp()}</i>"]
+    body = [f"🏠 <b>{html.escape(scrub_text(title)[:100])}</b>", *lines, "", f"<i>Checked: {utc_stamp()}</i>"]
     text = "\n".join(body)
     if len(text) > MAX_TELEGRAM_TEXT:
         text = text[:MAX_TELEGRAM_TEXT - 24] + "\n[Output shortened]"
@@ -182,7 +182,9 @@ async def fetch_rows(client, table: str, select: str, params: dict | None = None
     )
     response.raise_for_status()
     rows = response.json()
-    return rows[:50] if isinstance(rows, list) else []
+    if not isinstance(rows, list):
+        raise RuntimeError(f"Unexpected PostgREST response shape for {table}")
+    return rows[:50]
 
 # The repository functions below receive an already configured client with these
 # attributes set by main.py. Tests inject a minimal fake client.
@@ -274,6 +276,8 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
         combined = {str(row.get("job_id")): row for row in survey_rows if row.get("job_id")}
         combined.update({str(row.get("job_id")): row for row in legacy_rows if row.get("job_id")})
         return list(combined.values())
+    if survey_error is not None and not legacy_rows:
+        raise RuntimeError("survey_jobs read failed") from survey_error
     return survey_rows if survey_rows else legacy_rows
 
 async def _query_customers(client, sub: str, customer_id: str = "") -> list[dict]:
@@ -319,14 +323,14 @@ async def next_best_actions(client) -> list[str]:
     incidents = await fetch_rows(client, "incidents", INCIDENT_SELECT, {"status": "eq.open", "order": "occurred_at.desc", "limit": "10"})
     severity_rank = {"CRITICAL": 0, "HIGH": 1, "WARN": 2, "WARNING": 2, "MEDIUM": 3, "LOW": 4}
     for row in incidents:
-        severity = str(row.get("severity") or "UNKNOWN").upper()
+        severity = html.escape(scrub_text(str(row.get("severity") or "UNKNOWN").upper())[:20])
         layer = scrub_text(str(row.get("layer") or "operations"))
-        actions.append((severity_rank.get(severity, 5), str(row.get("occurred_at") or ""), f"Review {severity} incident in {html.escape(layer[:36])}"))
+        actions.append((severity_rank.get(str(row.get("severity") or "").upper(), 5), str(row.get("occurred_at") or ""), f"Review {severity} incident in {html.escape(layer[:36])}"))
     alerts = await fetch_rows(client, "exceptions_and_alerts", "alert_id,severity,source_type,resolution_status,created_at", {"resolution_status": "eq.open", "order": "created_at.desc", "limit": "10"})
     for row in alerts:
-        severity = str(row.get("severity") or "UNKNOWN").upper()
+        severity = html.escape(scrub_text(str(row.get("severity") or "UNKNOWN").upper())[:20])
         source = scrub_text(str(row.get("source_type") or "exception"))
-        actions.append((severity_rank.get(severity, 5) + 1, str(row.get("created_at") or ""), f"Review open {severity} {html.escape(source[:32])} item"))
+        actions.append((severity_rank.get(str(row.get("severity") or "").upper(), 5) + 1, str(row.get("created_at") or ""), f"Review open {severity} {html.escape(source[:32])} item"))
     actions.sort(key=lambda item: (item[0], item[1]))
     return [f"{i}. {line}" for i, (_rank, _stamp, line) in enumerate(actions[:5], 1)] or ["No priority items found in the inspected records."]
 
@@ -455,7 +459,7 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
                 for r in rows:
                     status = str(r.get("status") or "unknown")
                     counts[status] = counts.get(status, 0) + 1
-                workload_lines = [f"• {k}: {v}" for k, v in sorted(counts.items())]
+                workload_lines = [f"• {_fmt(k)}: {v}" for k, v in sorted(counts.items())]
                 if not workload_lines:
                     workload_lines = ["No job rows returned."]
                 return render("Dashboard · Workload", [*workload_lines, "Next Best Action:", *priorities], "dashboard")
@@ -505,13 +509,18 @@ async def resolve_screen(client, screen: str, sub: str = "", argument: str = "",
             rows = await _query_credits(client, "ledger")
             lines = [f"• {_fmt(r.get('entry_type'))}/{_fmt(r.get('ledger_state'))} · Δ {_fmt(r.get('credits_delta'))} · {_fmt(r.get('created_at'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]
         else:
+            def _safe_int_val(raw_v: Any) -> int:
+                try:
+                    return int(raw_v or 0) if not isinstance(raw_v, bool) else 0
+                except (TypeError, ValueError):
+                    return 0
             rows = await _query_credits(client, sub or "summary")
             if sub == "available":
-                rows = [r for r in rows if int(r.get("remaining_doors") or 0) > 0]
+                rows = [r for r in rows if _safe_int_val(r.get("remaining_doors")) > 0]
             elif sub == "reserved":
-                rows = [r for r in rows if int(r.get("reserved_doors") or 0) > 0]
+                rows = [r for r in rows if _safe_int_val(r.get("reserved_doors")) > 0]
             elif sub == "captured":
-                rows = [r for r in rows if int(r.get("used_doors") or 0) > 0]
+                rows = [r for r in rows if _safe_int_val(r.get("used_doors")) > 0]
             elif sub == "expiring":
                 rows = [r for r in rows if r.get("effective_expiry_at")]
             lines = [f"• lot {_fmt(r.get('plan_code'))} · remaining {_fmt(r.get('remaining_doors'))} · reserved {_fmt(r.get('reserved_doors'))} · used {_fmt(r.get('used_doors'))} · expiry {_fmt(r.get('effective_expiry_at'))}" for r in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]]

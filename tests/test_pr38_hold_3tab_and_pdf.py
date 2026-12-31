@@ -110,7 +110,7 @@ def test_zero_fail_all_pass_has_explicit_action_placeholder_and_passes_xray(tmp_
     assert wb.sheetnames == SHEETS
     actions = wb["QS_Unpriced_Actions"]
     action_rows = list(actions.iter_rows(min_row=2, values_only=True))
-    assert action_rows == [("—", "CLEAR", "—", "No unpriced remedial actions required", "—")]
+    assert action_rows == [("—", "—", "CLEAR", "—", "No unpriced remedial actions required", "—")]
     assert not any(cell.data_type == "f" for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     assert not any("£" in str(cell.value or "") for ws in wb.worksheets for row in ws.iter_rows() for cell in row)
     wb.close()
@@ -131,9 +131,9 @@ def test_job_level_reasons_are_carried_to_actions_without_false_clean_placeholde
     )
     wb = openpyxl.load_workbook(xlsx, data_only=False)
     actions = list(wb["QS_Unpriced_Actions"].iter_rows(min_row=2, values_only=True))
-    job_rows = [row for row in actions if row[0] == "JOB-LEVEL"]
+    job_rows = [row for row in actions if row[1] == "JOB-LEVEL"]
     assert len(job_rows) == 3
-    joined = " ".join(str(row[3]) for row in job_rows)
+    joined = " ".join(str(row[4]) for row in job_rows)
     for expected in ("Manual source reconciliation", "Customer specification confirmation",
                      "Source page classification"):
         assert expected in joined
@@ -164,7 +164,7 @@ def test_all_non_pass_statuses_receive_qs_triage_rows_and_existing_defects_remai
     actions = list(wb["QS_Unpriced_Actions"].iter_rows(min_row=2, values_only=True))
     by_door = {}
     for row in actions:
-        by_door.setdefault(row[0], []).append(str(row[3]))
+        by_door.setdefault(row[1], []).append(str(row[4]))
     for door_id in ("FD-09", "FD-10", "FD-11", "FD-12", "FD-13", "FD-15", "FD-20", "FD-21", "FD-22"):
         assert door_id in by_door
     assert any("exclusion" in value.lower() for value in by_door["FD-20"])
@@ -184,14 +184,16 @@ def test_natural_door_id_order_is_identical_in_xlsx_and_pdf(tmp_path):
     wb = openpyxl.load_workbook(xlsx, data_only=True)
     xlsx_ids = [
         str(row[0])
-        for row in wb["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=1, max_col=1, values_only=True)
+        for row in wb["Client_Tender_Schedule"].iter_rows(min_row=2, min_col=2, max_col=2, values_only=True)
         if row[0] and re.fullmatch("(?i)FD-[0-9]+", str(row[0]))
     ]
     wb.close()
     expected = ["FD-1", "FD-2", "fd-08", "FD-10", "FD-19"]
     assert [x.casefold() for x in xlsx_ids] == [x.casefold() for x in expected]
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages).split())
-    pdf_ids = [m.group(0) for m in re.finditer(r"(?i)\bFD-(?:1|2|08|10|19)\b", pdf_text)]
+    # Deduplicate Open Hold Register echoes by checking text after "Client Tender Schedule" section heading.
+    sched_text = pdf_text.split("Client Tender Schedule", 1)[-1]
+    pdf_ids = [m.group(0) for m in re.finditer(r"(?i)\bFD-(?:1|2|08|10|19)\b", sched_text)]
     assert [x.casefold() for x in pdf_ids] == [x.casefold() for x in expected]
 
 
@@ -204,9 +206,10 @@ def test_excel_escape_apostrophe_is_hidden_only_on_pdf_plain_text_path(tmp_path)
     ]
     _info, xlsx, pdf, _failed, _excluded = _build(tmp_path, records)
     wb = openpyxl.load_workbook(xlsx, data_only=False)
-    locations = [wb["Client_Tender_Schedule"].cell(row, 2).value for row in (7, 8)]
-    assert locations == [safe_excel_text(raw_equal), safe_excel_text(raw_escaped)]
-    assert all(str(value).startswith("'=") for value in locations)
+    loc_cells = [wb["Client_Tender_Schedule"].cell(row, 3) for row in (2, 3)]
+    assert [c.value for c in loc_cells] == [raw_equal, raw_escaped]
+    assert loc_cells[0].quotePrefix is True and loc_cells[0].data_type == "s"
+    assert loc_cells[1].data_type == "s" and loc_cells[1].number_format == "@"
     wb.close()
     pdf_text = " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages).split())
     assert "'=1+1 Corridor West" not in pdf_text

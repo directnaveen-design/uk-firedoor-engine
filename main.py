@@ -11,13 +11,18 @@ import tempfile
 import html
 import gc
 import hashlib
+import logging
 import openpyxl
 import time
+
+logger = logging.getLogger("fdest.engine")
+from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
+from fastapi.responses import JSONResponse
 from typing import Literal
 from pydantic import (BaseModel, Field, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError, field_validator)
 try:
@@ -30,8 +35,15 @@ from sentry_sdk.consts import DEFAULT_OPTIONS as SENTRY_DEFAULT_OPTIONS
 from pypdf import PdfReader, PdfWriter
 from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import (stage1_boundary_text, generate_excel_pack, generate_prework_pdf,
-                         generate_client_tender_schedule, generate_client_tender_pack_pdf)
+                         generate_client_tender_schedule, generate_client_tender_pack_pdf,
+                         make_site_slug, make_short_ref, generate_plain_text_email_draft)
 from app.engine.deterministic_parser import parse_source_bytes, has_pass_status_defect_contradiction
+from app.engine.email_preprocessor import (
+    classify_attachments,
+    is_generic_client_handle,
+    sanitize_email_text,
+    strip_subject_prefixes,
+)
 from app.engine.pipeline_aggregation import aggregate_failed_door_totals
 from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import before_send as pii_before_send, before_breadcrumb as pii_before_breadcrumb, scrub_text as scrub_pii_text
@@ -42,6 +54,7 @@ from app.ops.telegram_bot import valid_webhook_secret, owner_chat_allowed, rate_
 from engine_guard import (
     CHUNK_CONCURRENCY,
     MAX_NVIDIA_MODELS,  # Retained for dormant Track 2 NVIDIA adapter; never called in the active chain.
+    _page_has_image_content,
     compute_pdf_sha256,
     count_scanned_pages,
     apply_trial_cap,
@@ -68,15 +81,16 @@ JOB_HEARTBEATS: dict[str, asyncio.Task] = {}
 
 UK_POSTCODE_RE = re.compile(r"(?i)\b(?:GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b")
 SITE_LABEL_RE = re.compile(r"(?i)\b(?:site\s*name(?:\s*&\s*postcode)?|building\s*name)\s*[:=]\s*([^\r\n]+)")
-JURISDICTION_LABEL_RE = re.compile(r"(?im)^\s*jurisdiction\s*[:=]\s*(England\s*(?:&|and)\s*Wales|England|Wales|Scotland|Northern\s+Ireland|NI)\s*$")
+JURISDICTION_LABEL_RE = re.compile(r"(?im)^\s*jurisdiction\s*[:=]\s*([^\r\n;]+?)\s*$")
 
 
 def _clean_site_name_candidate(value: str | None) -> str:
     candidate = re.sub(r"\s+", " ", str(value or "")).strip()
     candidate = re.sub(r"(?i)^\s*subject\s*:\s*", "", candidate)
+    candidate = strip_subject_prefixes(candidate)
     candidate = re.sub(r"^\s*\[TEST\]\s*[.]?\s*", "", candidate)
     candidate = re.sub(
-        r"(?i)^\s*(?:new\s+)?fire\s+door\s+survey(?:\s+for\s+stage\s+\d+\s+estimate)?\s*[—–:-]\s*",
+        r"(?i)^\s*(?:new\s+)?fire\s+door\s+(?:survey|inspection|report)(?:\s+for\s+stage\s+\d+\s+estimate)?\s*[—–:-]\s*",
         "", candidate,
     )
     candidate = re.sub(r"\s*[\[(]TEST-[^)\]]*[)\]]\s*$", "", candidate, flags=re.IGNORECASE)
@@ -85,20 +99,23 @@ def _clean_site_name_candidate(value: str | None) -> str:
     return re.sub(r"\s+", " ", candidate).strip()
 
 
-def extract_building_name(extracted_site: str | None, fallback_name: str | None, email_text: str | None = None) -> str:
-    """Prefer an explicit site label in the email body, then clean PDF/subject metadata."""
-    body = str(email_text or "")
+def extract_building_name(extracted_site: str | None, fallback_name: str | None, email_text: str | None = None, *, document_site_address: str | None = None) -> str:
+    """Document-first site name: prefer PDF header, then explicit active email label, then cleaned fallback."""
+    cleaned_extracted = _clean_site_name_candidate(extracted_site)
+    if cleaned_extracted:
+        return cleaned_extracted
+    cleaned_address = _clean_site_name_candidate(document_site_address)
+    if cleaned_address:
+        return cleaned_address
+    san = sanitize_email_text(email_text)
+    body = san["clean_text"]
     match = SITE_LABEL_RE.search(body)
     if match:
         labelled = _clean_site_name_candidate(match.group(1))
         if labelled:
             return labelled
-    cleaned_extracted = _clean_site_name_candidate(extracted_site)
-    if cleaned_extracted:
-        return cleaned_extracted
-    subject_match = re.search(r"(?im)^\s*subject\s*:\s*([^\r\n]+)", body)
-    if subject_match:
-        cleaned_subject = _clean_site_name_candidate(subject_match.group(1))
+    if san.get("subject"):
+        cleaned_subject = _clean_site_name_candidate(san["subject"])
         if cleaned_subject:
             return cleaned_subject
     cleaned_fallback = _clean_site_name_candidate(fallback_name)
@@ -107,19 +124,26 @@ def extract_building_name(extracted_site: str | None, fallback_name: str | None,
     return "Commercial Site"
 
 
-def extract_jurisdiction(email_text: str | None) -> str:
-    """Use an explicit email jurisdiction label; default conservatively to England & Wales."""
-    match = JURISDICTION_LABEL_RE.search(str(email_text or ""))
-    if not match:
+def extract_jurisdiction(email_text: str | None, document_jurisdiction: str | None = None) -> str:
+    """Prefer PDF header jurisdiction, then explicit active email label; preserve unknown labels verbatim."""
+    raw = str(document_jurisdiction or "").strip()
+    if not raw:
+        body = sanitize_email_text(email_text)["clean_text"]
+        match = JURISDICTION_LABEL_RE.search(body)
+        if match:
+            raw = match.group(1)
+    if not raw:
         return "England & Wales"
-    value = re.sub(r"\s+", " ", match.group(1)).strip().casefold()
+    value = re.sub(r"\s+", " ", raw).strip().casefold()
     if value == "scotland":
         return "Scotland"
     if value in {"ni", "northern ireland"}:
         return "Northern Ireland"
     if value == "wales":
         return "Wales"
-    return "England & Wales"
+    if value in {"england", "england & wales", "england and wales"}:
+        return "England & Wales"
+    return raw.strip()
 
 
 def summarize_door_ids(door_ids, max_items: int = 12) -> str:
@@ -198,6 +222,11 @@ def _positive_int_env(name: str, default: int, maximum: int = 3600) -> int:
 
 STALE_PROCESSING_MINUTES = _positive_int_env("STALE_PROCESSING_MINUTES", 15, 1440)
 PIPELINE_HARD_TIMEOUT_SECONDS = _positive_int_env("PIPELINE_HARD_TIMEOUT_SECONDS", 600, 7200)
+DRAFT_ONLY_MODE = os.getenv("DRAFT_ONLY_MODE", "true").strip().lower() not in {"0", "false", "no"}
+ZERO_RETENTION_PURGE = os.getenv("ZERO_RETENTION_PURGE", "true").strip().lower() not in {"0", "false", "no"}
+BUNDLED_DEJAVU_FONT_PATH = Path(__file__).resolve().parent / "assets" / "fonts" / "DejaVuSans.ttf"
+BUNDLED_DEJAVU_BOLD_PATH = Path(__file__).resolve().parent / "assets" / "fonts" / "DejaVuSans-Bold.ttf"
+SYSTEM_DEJAVU_FONT_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 
 
 def validate_runtime_config():
@@ -246,9 +275,10 @@ class ProcessJobRequest(BaseModel):
     profile_version: str | None = Field(default=None, max_length=100)
     pricing_basis: Literal["ELEMENTAL_BUILDUP", "COMPOSITE_SOR"] | None = None
     standard_version: str | None = Field(default=None, max_length=100)
-    source_format: Literal["pdf", "csv", "xlsx"] = "pdf"
+    source_format: Literal["pdf", "csv", "xlsx", "xls", "docx"] = "pdf"
     vat_treatment: str | None = Field(default=None, max_length=40)
     cis_mentioned: bool = False
+    client_show_markup: bool = False
     include_internal_qs: bool = False
     include_bom_joiner: bool = False
     is_test: bool = False
@@ -260,7 +290,10 @@ class ProcessJobRequest(BaseModel):
     material_markup: float | None = None
     site_fee: float | None = None
     vat_rate: float | None = None
-    email_text: str = Field(default="", max_length=12000)
+    email_text: str = Field(default="", max_length=500000)
+    attachments_meta: list[dict] | None = None
+    parent_job_id: str | None = Field(default=None, max_length=70)
+    is_clarification_reply: bool = False
     is_trial: bool = False
     deepseek_data_consent: bool = False
     rates_source: str | None = Field(default=None, max_length=40)
@@ -508,41 +541,19 @@ def redact_sensitive(text: str) -> str:
     s = re.sub(r"(?i)(bearer\s+|secret[=:\s]+|token[=:\s]+|apikey[=:\s]+)[^\s'\",;]+", r"\1[REDACTED]", s)
     s = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", s)
     s = re.sub(r"(?i)x-goog-api-key[=:\s]+[^\s'\",;]+", "x-goog-api-key=[REDACTED]", s)
-    s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", s)
+    s = scrub_pii_text(s)
     return s
 
 
-
 def _sentry_before_send(event, hint):
-    """Scrub URLs, request bodies, user identity, headers and local variables before Sentry upload."""
-    postcode_re = re.compile(r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b", re.IGNORECASE)
-    try:
-        event.pop("request", None)
-        event.pop("user", None)
-        event.pop("contexts", None)
-        for exception_value in (event.get("exception") or {}).get("values") or []:
-            if exception_value.get("value"):
-                exception_value["value"] = postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(exception_value["value"]))
-            for frame in ((exception_value.get("stacktrace") or {}).get("frames") or []):
-                frame.pop("vars", None)
-        for breadcrumb in (event.get("breadcrumbs") or {}).get("values") or []:
-            if breadcrumb.get("message"):
-                breadcrumb["message"] = postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(breadcrumb["message"]))
-            data = breadcrumb.get("data")
-            if isinstance(data, dict):
-                breadcrumb["data"] = {
-                    str(key): postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(value)) if isinstance(value, str) else value
-                    for key, value in data.items()
-                    if str(key).lower() not in {"prompt", "input", "output", "email", "email_text", "pdf", "pdf_text", "authorization", "token", "api_key"}
-                }
-        if event.get("message"):
-            event["message"] = postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(event["message"]))
-        if isinstance(event.get("logentry"), dict) and event["logentry"].get("message"):
-            event["logentry"]["message"] = postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(event["logentry"]["message"]))
-        return event
-    except Exception:
-        # A scrubber failure must never prevent the application from running.
+    """Compatibility wrapper delegating to canonical app.security.pii_scrubber.before_send."""
+    scrubbed = pii_before_send(event, hint)
+    if scrubbed is None:
         return None
+    postcode_re = re.compile(r"\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b", re.IGNORECASE)
+    if isinstance(scrubbed.get("message"), str):
+        scrubbed["message"] = postcode_re.sub("[REDACTED_POSTCODE]", redact_sensitive(scrubbed["message"]))
+    return scrubbed
 
 
 def sentry_breadcrumb(message: str, category: str = "pipeline", level: str = "info", data: dict | None = None):
@@ -723,25 +734,74 @@ def _rate_match_key(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", "", raw.casefold())
 
 
-def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], customer_id: str | None) -> dict:
+def apply_customer_rate_cards(
+    failed_doors: list[dict],
+    rate_rows: list[dict],
+    customer_id: str | None,
+    *,
+    alias_mappings: list[dict] | None = None,
+    contractor_sku_overrides: list[dict] | None = None,
+) -> dict:
     """Apply only active, confirmed item rows belonging to this exact customer."""
     index = {}
+    sku_rows = {}
     for row in rate_rows or []:
         if str(row.get("customer_id") or "") != str(customer_id or ""):
             continue
         if row.get("active") is not True or not row.get("confirmed_at"):
             continue
         canonical = str(row.get("canonical_sku") or "").strip()
+        if canonical:
+            sku_rows[_rate_match_key(canonical)] = row
         for alias in [canonical, str(row.get("description") or ""), *(row.get("match_aliases") or [])]:
             key = _rate_match_key(alias)
             if key and key in index and index[key].get("canonical_sku") != canonical:
                 index[key] = {"_ambiguous": True}
             elif key:
                 index[key] = row
+
+    # Additive approved alias_mappings (only maps to an active confirmed customer SKU; flag collisions!)
+    for mapping in alias_mappings or []:
+        if str(mapping.get("status") or "").lower() != "active":
+            continue
+        target_key = _rate_match_key(mapping.get("canonical_value"))
+        src_key = _rate_match_key(mapping.get("source_alias"))
+        if src_key and target_key in sku_rows:
+            target_sku = sku_rows[target_key].get("canonical_sku")
+            if src_key in index and index[src_key].get("canonical_sku") != target_sku:
+                index[src_key] = {"_ambiguous": True}
+            elif src_key not in index:
+                index[src_key] = sku_rows[target_key]
+
+    # Tenant-scoped contractor SKU overrides (active only, exact customer_id match; never silently overwrite another canonical SKU!)
+    for ov in contractor_sku_overrides or []:
+        if str(ov.get("customer_id") or "") != str(customer_id or ""):
+            continue
+        if str(ov.get("status") or "").lower() != "active":
+            continue
+        target_key = _rate_match_key(ov.get("canonical_sku"))
+        src_key = _rate_match_key(ov.get("contractor_sku"))
+        if src_key and target_key in sku_rows:
+            if src_key in sku_rows and src_key != target_key:
+                index[src_key] = {"_ambiguous": True}
+            else:
+                index[src_key] = sku_rows[target_key]
+
     unmapped = []
     for door in failed_doors:
         total, labour_minutes, door_unmapped = Decimal("0.00"), 0, False
-        for material in door.get("materials") or []:
+        mats = door.get("materials") or []
+        if not mats:
+            # Explicit labour-only doors (e.g. client-supplied or adjustment-only) remain valid
+            # only if they already carry confirmed labour minutes; never silently invent zero-cost parts.
+            if door.get("has_est_time") and door.get("labour_mins") is not None:
+                door.update({"is_unmapped": False, "total_parts_gbp": 0.0})
+                continue
+            door.update({"is_unmapped": True, "total_parts_gbp": None, "labour_mins": None,
+                         "has_est_time": False, "labour_manual_review": False})
+            unmapped.append(str(door.get("door_id") or "Unknown"))
+            continue
+        for material in mats:
             try:
                 q = Decimal(str(material.get("qty")))
                 if not q.is_finite() or q <= 0 or q != q.to_integral_value():
@@ -751,8 +811,6 @@ def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], c
                 qty = 0
             raw_code = str(material.get("part_code") or "").strip()
             if raw_code and raw_code.upper() != "UNMAPPED":
-                # A supplied SKU is authoritative. Never override an uncovered SKU
-                # with a coincidentally similar free-text description.
                 keys = [_rate_match_key(raw_code)]
             else:
                 keys = [_rate_match_key(material.get(k)) for k in ("part_needed", "custom_description")]
@@ -765,26 +823,49 @@ def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], c
             row = next(iter(unique.values()))
             try:
                 rate, raw_minutes = Decimal(str(row.get("unit_material_rate_gbp"))), row.get("labour_minutes")
-                if not rate.is_finite() or rate < 0 or raw_minutes is None or isinstance(raw_minutes, bool) or int(raw_minutes) < 0:
+                if not rate.is_finite() or rate < 0 or raw_minutes is None or isinstance(raw_minutes, bool):
                     raise InvalidOperation
-                minutes = int(raw_minutes)
-                line = (rate * qty).quantize(MONEY, rounding=ROUND_HALF_UP)
-            except (InvalidOperation, TypeError, ValueError):
+                mins_dec = Decimal(str(raw_minutes))
+                if not mins_dec.is_finite() or mins_dec < 0 or mins_dec != mins_dec.to_integral_value():
+                    raise InvalidOperation
+                minutes = int(mins_dec)
+                # Respect CEIL_PACK pack_size strictly as a positive non-bool integer >= 1
+                pack_size_raw = row.get("pack_size")
+                pack_rule = str(row.get("pack_rule") or "").upper()
+                if pack_rule == "CEIL_PACK" and pack_size_raw not in (None, ""):
+                    if isinstance(pack_size_raw, bool):
+                        raise InvalidOperation
+                    ps_dec = Decimal(str(pack_size_raw))
+                    if not ps_dec.is_finite() or ps_dec < 1 or ps_dec != ps_dec.to_integral_value():
+                        raise InvalidOperation
+                    mat_qty = int(math.ceil(qty / int(ps_dec)))
+                    if mat_qty < 1:
+                        raise InvalidOperation
+                else:
+                    mat_qty = qty
+                line = (rate * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
+            except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                 door_unmapped = True
                 continue
-            material.update({"part_code": row["canonical_sku"], "part_needed": row.get("description") or row["canonical_sku"],
+            material.update({
+                "part_code": row["canonical_sku"],
+                "part_needed": row.get("description") or row["canonical_sku"],
                 "unit": row.get("unit") or material.get("unit") or "Item",
-                "unit_cost_gbp": float(rate.quantize(MONEY, rounding=ROUND_HALF_UP)),
-                "line_total_gbp": float(line), "is_unmapped": False})
+                "mat_billing_qty": mat_qty,
+                "lab_install_qty": qty,
+                "unit_cost_gbp": str(rate.quantize(MONEY, rounding=ROUND_HALF_UP)),
+                "line_total_gbp": str(line),
+                "is_unmapped": False,
+            })
             total += line
             labour_minutes += minutes * qty
-        if door_unmapped or not (door.get("materials") or []):
+        if door_unmapped:
             door.update({"is_unmapped": True, "total_parts_gbp": None, "labour_mins": None,
                          "has_est_time": False, "labour_manual_review": False})
             unmapped.append(str(door.get("door_id") or "Unknown"))
         else:
-            door.update({"is_unmapped": False, "total_parts_gbp": float(total.quantize(MONEY, rounding=ROUND_HALF_UP)),
+            door.update({"is_unmapped": False, "total_parts_gbp": str(total.quantize(MONEY, rounding=ROUND_HALF_UP)),
                          "labour_mins": labour_minutes, "has_est_time": True, "labour_manual_review": False})
             door["materials_summary"] = "; ".join(f"{x.get('qty')}x {x.get('part_needed')}" for x in door["materials"])
             primary = door["materials"][0]
@@ -794,32 +875,106 @@ def apply_customer_rate_cards(failed_doors: list[dict], rate_rows: list[dict], c
             "release_state": "READY" if failed_doors and not unmapped else "QUOTE_BLOCKED"}
 
 
+def _is_missing_column_error(response: httpx.Response) -> bool:
+    """Detect PostgREST missing-column errors (HTTP 400 / PGRST204 / 42703) for safe schema fallback."""
+    if response.status_code != 400:
+        return False
+    body = (response.text or "").lower()
+    return ("does not exist" in body) or ("pgrst204" in body) or ("42703" in body) or ("could not find" in body)
+
+
 async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str | None) -> tuple[list[dict], dict | None]:
     """Read only this customer's active, confirmed item rates and confirmed contractor profile."""
     if not customer_id:
         return [], None
     try:
-        r = await client.get(f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
-            params={"select":"customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,active,confirmed_at",
-                    "customer_id":f"eq.{customer_id}","active":"eq.true","confirmed_at":"not.is.null"},
-            headers=sb_headers(content_type=""), timeout=8.0)
+        rc_full_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,active,confirmed_at"
+        rc_base_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,active,confirmed_at"
+        r = await client.get(
+            f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
+            params={"select": rc_full_select, "customer_id": f"eq.{customer_id}", "active": "eq.true", "confirmed_at": "not.is.null"},
+            headers=sb_headers(content_type=""), timeout=8.0,
+        )
+        if _is_missing_column_error(r):
+            r = await client.get(
+                f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
+                params={"select": rc_base_select, "customer_id": f"eq.{customer_id}", "active": "eq.true", "confirmed_at": "not.is.null"},
+                headers=sb_headers(content_type=""), timeout=8.0,
+            )
         r.raise_for_status()
         rows = r.json()
         if not isinstance(rows, list):
             return [], None
-        profile_response = await client.get(f"{SUPABASE_URL}/rest/v1/contractor_profiles",
-            params={"select":"customer_id,hourly_rate,material_markup,vat_rate,site_fee,active,confirmed_at",
-                    "customer_id":f"eq.{customer_id}","active":"eq.true","confirmed_at":"not.is.null","limit":"2"},
-            headers=sb_headers(content_type=""), timeout=8.0)
+
+        prof_full_select = "customer_id,hourly_rate,material_markup,vat_rate,vat_treatment,vat_mode,site_fee,active,confirmed_at"
+        prof_mode_select = "customer_id,hourly_rate,material_markup,vat_rate,vat_mode,site_fee,active,confirmed_at"
+        profile_response = await client.get(
+            f"{SUPABASE_URL}/rest/v1/contractor_profiles",
+            params={"select": prof_full_select, "customer_id": f"eq.{customer_id}", "active": "eq.true", "confirmed_at": "not.is.null", "limit": "2"},
+            headers=sb_headers(content_type=""), timeout=8.0,
+        )
+        if _is_missing_column_error(profile_response):
+            profile_response = await client.get(
+                f"{SUPABASE_URL}/rest/v1/contractor_profiles",
+                params={"select": prof_mode_select, "customer_id": f"eq.{customer_id}", "active": "eq.true", "confirmed_at": "not.is.null", "limit": "2"},
+                headers=sb_headers(content_type=""), timeout=8.0,
+            )
         profile_response.raise_for_status()
         profiles = profile_response.json()
         if not isinstance(profiles, list) or len(profiles) != 1 or str(profiles[0].get("customer_id") or "") != str(customer_id):
             return rows, None
-        return rows, profiles[0]
+        profile = dict(profiles[0])
+        if not str(profile.get("vat_treatment") or "").strip():
+            raw_vat_mode = str(profile.get("vat_mode") or "").strip()
+            norm_mode = raw_vat_mode.lower().replace("-", "_").replace(" ", "_")
+            # Never equate 'exempt' to 'not_vat_registered'; leave unset so commercial review handles it explicitly.
+            if raw_vat_mode and norm_mode != "exempt":
+                profile["vat_treatment"] = raw_vat_mode
+        return rows, profile
     except Exception as exc:
         sentry_breadcrumb("Customer-scoped rate-card lookup unavailable; pricing held",
             category="pipeline.rate_cards", level="warning", data={"error_type": type(exc).__name__})
         return [], None
+
+
+async def fetch_customer_aliases_and_overrides(client: httpx.AsyncClient, customer_id: str | None) -> tuple[list[dict], list[dict]]:
+    """Read active alias_mappings and tenant-scoped contractor_sku_overrides, logging DB outages."""
+    if not customer_id:
+        return [], []
+    aliases: list[dict] = []
+    overrides: list[dict] = []
+    try:
+        r_alias = await client.get(
+            f"{SUPABASE_URL}/rest/v1/alias_mappings",
+            params={"select": "source_alias,canonical_value,status", "status": "eq.active"},
+            headers=sb_headers(content_type=""), timeout=5.0,
+        )
+        if r_alias.status_code == 200 and isinstance(r_alias.json(), list):
+            aliases = r_alias.json()
+        else:
+            sentry_breadcrumb("alias_mappings lookup returned non-200", category="pipeline.aliases", level="warning",
+                              data={"status_code": r_alias.status_code})
+    except Exception as exc:
+        sentry_breadcrumb("alias_mappings lookup failed", category="pipeline.aliases", level="warning",
+                          data={"error_type": type(exc).__name__})
+        aliases = []
+    try:
+        r_ov = await client.get(
+            f"{SUPABASE_URL}/rest/v1/contractor_sku_overrides",
+            params={"select": "customer_id,contractor_sku,canonical_sku,status",
+                    "customer_id": f"eq.{customer_id}", "status": "eq.active"},
+            headers=sb_headers(content_type=""), timeout=5.0,
+        )
+        if r_ov.status_code == 200 and isinstance(r_ov.json(), list):
+            overrides = r_ov.json()
+        else:
+            sentry_breadcrumb("contractor_sku_overrides lookup returned non-200", category="pipeline.overrides", level="warning",
+                              data={"status_code": r_ov.status_code})
+    except Exception as exc:
+        sentry_breadcrumb("contractor_sku_overrides lookup failed", category="pipeline.overrides", level="warning",
+                          data={"error_type": type(exc).__name__})
+        overrides = []
+    return aliases, overrides
 
 
 def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | None:
@@ -843,6 +998,9 @@ def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | Non
     if hourly_rate is None or markup is None or vat_rate is None:
         return None
     quote = calculate_quote({
+        "vat_treatment": commercial.get("vat_treatment"),
+        "cis_mentioned": bool(commercial.get("cis_mentioned", False)),
+        "client_show_markup": bool(commercial.get("client_show_markup", False)),
         "rates": {
             "labour_rate_gbp": hourly_rate,
             "material_markup": markup,
@@ -903,6 +1061,20 @@ async def post_callback_with_retry(
             return False, last_code, last_preview
         if not isinstance(data, dict) or data.get("ok") is not True:
             return False, last_code, last_preview
+        is_job_failed_event = str(payload.get("event_type") or "").strip().lower() == "job_failed"
+        handled_val = str(data.get("handled") or "").strip().lower()
+        state_val = str(data.get("state") or "").strip().upper()
+        if is_job_failed_event and (handled_val == "failed_recorded" or state_val == "FAILED"):
+            if data.get("skipped") is True:
+                return False, last_code, last_preview
+            if acknowledgement is not None:
+                acknowledgement.update({
+                    "draft_id": str(data.get("draft_id") or "").strip() or None,
+                    "handled": handled_val or None,
+                    "state": state_val or None,
+                    "delivery_status": str(data.get("delivery_status") or "").strip().lower() or "failed",
+                })
+            return True, last_code, last_preview
         draft_id = str(data.get("draft_id") or "").strip()
         if not draft_id or data.get("skipped") is True:
             return False, last_code, last_preview
@@ -1166,8 +1338,26 @@ def _split_slice_by_bytes(reader: PdfReader, start_idx: int, end_idx: int) -> li
     return _split_slice_by_bytes(reader, start_idx, mid) + _split_slice_by_bytes(reader, mid, end_idx)
 
 
-def split_pdf_into_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20, overlap: int = 1) -> tuple[int, list[tuple[int, bytes]]]:
-    reader = validate_pdf_bytes(pdf_bytes)
+def inspect_pdf_once(pdf_bytes: bytes) -> tuple[PdfReader, int, int]:
+    """Parse PDF bytes once and return (reader, total_pages, scanned_page_count) to save RAM."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    if reader.is_encrypted:
+        return reader, 0, 0
+    total_pages = len(reader.pages)
+    scanned_pages = sum(
+        1 for page in reader.pages
+        if len((page.extract_text() or "").strip()) < 30 and _page_has_image_content(page)
+    )
+    return reader, total_pages, scanned_pages
+
+
+def split_pdf_reader_into_chunks(
+    reader: PdfReader,
+    pdf_bytes: bytes,
+    pages_per_chunk: int = 20,
+    overlap: int = 1,
+) -> tuple[int, list[tuple[int, bytes]]]:
+    """Chunk an already-parsed PdfReader without re-parsing pdf_bytes in memory."""
     total_pages = len(reader.pages)
     if total_pages <= pages_per_chunk and len(pdf_bytes) <= MAX_GEMINI_RAW_CHUNK_BYTES:
         return total_pages, [(1, pdf_bytes)]
@@ -1186,16 +1376,156 @@ def split_pdf_into_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20, overlap: 
     return total_pages, chunks
 
 
+def split_pdf_into_chunks(pdf_bytes: bytes, pages_per_chunk: int = 20, overlap: int = 1) -> tuple[int, list[tuple[int, bytes]]]:
+    reader = validate_pdf_bytes(pdf_bytes)
+    return split_pdf_reader_into_chunks(reader, pdf_bytes, pages_per_chunk=pages_per_chunk, overlap=overlap)
+
+
+async def purge_raw_survey_object(
+    client: httpx.AsyncClient,
+    server_pdf_path: str,
+    job_id: str | None = None,
+) -> bool:
+    """Best-effort UK GDPR zero-retention deletion of uploaded raw survey object."""
+    derived_job_id = str(job_id or (server_pdf_path.split("/", 1)[0] if server_pdf_path else "") or "unknown").strip()
+    if not ZERO_RETENTION_PURGE:
+        logger.warning("GDPR raw-survey purge skipped for job_id=%s (reason=purge_disabled)", derived_job_id)
+        return False
+    if not server_pdf_path or not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        logger.warning("GDPR raw-survey purge skipped for job_id=%s (reason=missing_config_or_path)", derived_job_id)
+        return False
+    delete_fn = getattr(client, "delete", None)
+    if not callable(delete_fn):
+        logger.warning("GDPR raw-survey purge failed for job_id=%s (reason=client_missing_delete)", derived_job_id)
+        return False
+    try:
+        resp = await delete_fn(
+            f"{SUPABASE_URL}/storage/v1/object/raw-surveys/{server_pdf_path}",
+            headers=sb_headers(content_type=""),
+            timeout=15.0,
+        )
+        if resp.status_code in {200, 204, 404}:
+            return True
+        logger.warning(
+            "GDPR raw-survey purge failed for job_id=%s (reason=http_%s)",
+            derived_job_id,
+            resp.status_code,
+        )
+        sentry_breadcrumb(
+            "Zero-retention raw survey purge returned unexpected status",
+            category="security.gdpr",
+            level="warning",
+            data={"job_id": derived_job_id, "status_code": resp.status_code},
+        )
+        return False
+    except Exception as exc:
+        logger.warning(
+            "GDPR raw-survey purge failed for job_id=%s (reason=%s)",
+            derived_job_id,
+            type(exc).__name__,
+        )
+        sentry_breadcrumb(
+            "Zero-retention raw survey purge failed",
+            category="security.gdpr",
+            level="warning",
+            data={"job_id": derived_job_id, "error_type": type(exc).__name__},
+        )
+        return False
+
+
+async def fetch_parent_job_state(client: httpx.AsyncClient, parent_job_id: str | None) -> dict | None:
+    """Read-only lookup of a prior HOLD/QUOTE_BLOCKED job on the same clarification thread.
+
+    Note: `pdf_sha256` (input survey PDF hash) is intentionally distinct from `output_pdf_sha256`
+    (generated client PDF hash). When `pdf_sha256` / `credits_charged` are absent from the live
+    `compliance_jobs` table, we fall back cleanly to the base schema without substituting
+    `output_pdf_sha256` for replay comparison.
+    """
+    if not parent_job_id:
+        return None
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        return {"_lookup_error": True, "reason": "supabase_unconfigured"}
+    get_fn = getattr(client, "get", None)
+    if not callable(get_fn):
+        return {"_lookup_error": True, "reason": "client_missing_get"}
+    full_select = "job_id,customer_id,status,delivery_status,release_state,quote_blocked,pdf_sha256,output_pdf_sha256,credits_charged"
+    base_select = "job_id,customer_id,status,delivery_status,release_state,quote_blocked,output_pdf_sha256"
+    try:
+        resp = await get_fn(
+            f"{SUPABASE_URL}/rest/v1/compliance_jobs",
+            params={"job_id": f"eq.{parent_job_id}", "select": full_select, "limit": "1"},
+            headers=sb_headers(),
+            timeout=15.0,
+        )
+        if _is_missing_column_error(resp):
+            resp = await get_fn(
+                f"{SUPABASE_URL}/rest/v1/compliance_jobs",
+                params={"job_id": f"eq.{parent_job_id}", "select": base_select, "limit": "1"},
+                headers=sb_headers(),
+                timeout=15.0,
+            )
+        if resp.status_code != 200:
+            return {"_lookup_error": True, "status_code": resp.status_code}
+        rows = resp.json()
+        if not isinstance(rows, list):
+            return {"_lookup_error": True, "reason": "invalid_parent_payload"}
+        return rows[0] if rows else None
+    except Exception as exc:
+        sentry_breadcrumb(
+            "fetch_parent_job_state failed",
+            category="pipeline.revision",
+            level="warning",
+            data={"error_type": type(exc).__name__},
+        )
+        return {"_lookup_error": True, "error_type": type(exc).__name__}
+
+
+def evaluate_revision_guard(
+    job: "ProcessJobRequest",
+    input_sha256: str,
+    parent_row: dict | None,
+) -> dict:
+    """Decide whether a job is a new charge, duplicate skip, or HOLD->Clarification revision."""
+    if not job.parent_job_id:
+        return {"allow": True, "charge_credit": not bool(job.is_trial), "reason": "new_job"}
+    if isinstance(parent_row, dict) and parent_row.get("_lookup_error"):
+        return {"allow": False, "charge_credit": False, "reason": "parent_state_unavailable"}
+    if parent_row and str(parent_row.get("customer_id") or "") and str(parent_row.get("customer_id")) != str(job.customer_id):
+        return {"allow": False, "charge_credit": False, "reason": "parent_tenant_mismatch"}
+    parent_state = str((parent_row or {}).get("release_state") or "").upper()
+    parent_status = str((parent_row or {}).get("delivery_status") or "").lower()
+    parent_was_hold = parent_state in {
+        "HOLD", "QUOTE_BLOCKED", "HOLD_NO_RATE", "HOLD_MISSING_ATTACHMENT",
+        "HOLD_EXTRACTION_INCOMPLETE", "HOLD_TIER_B_MANUAL", "HOLD_OCR_REVIEW",
+    } or parent_status == "held"
+    raw_credits = (parent_row or {}).get("credits_charged")
+    try:
+        parent_credits = int(raw_credits or 0) if not isinstance(raw_credits, bool) else -1
+    except (TypeError, ValueError):
+        parent_credits = -1
+    if parent_credits < 0:
+        return {"allow": False, "charge_credit": False, "reason": "parent_credits_invalid"}
+    parent_charged = parent_credits > 0
+    parent_sha = str((parent_row or {}).get("pdf_sha256") or "")
+    # Identical payload replay without a clarification reply is skipped to prevent duplicate work/charges.
+    if not job.is_clarification_reply and parent_sha and parent_sha == input_sha256 and parent_state == "READY":
+        return {"allow": False, "charge_credit": False, "reason": "identical_completed_replay"}
+    if parent_was_hold and not parent_charged:
+        # Prior HOLD was never billed; charge 1 credit ONLY if this clarification reaches READY.
+        return {"allow": True, "charge_credit": not bool(job.is_trial), "reason": "clarification_resolving_unbilled_hold"}
+    if job.is_clarification_reply or parent_charged:
+        return {"allow": True, "charge_credit": False, "reason": "clarification_revision_no_double_charge"}
+    return {"allow": True, "charge_credit": False, "reason": "revision_linked_to_parent"}
+
+
 def parse_llm_json(raw_text: str) -> dict:
     cleaned = re.sub(r"(?:<think>|&lt;think&gt;).*?(?:</think>|&lt;/think&gt;)", "", raw_text or "", flags=re.DOTALL | re.IGNORECASE).strip()
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start, end = cleaned.find("{"), cleaned.rfind("}")
-        if start == -1 or end <= start:
-            raise
-        parsed = json.loads(cleaned[start:end + 1])
+    if re.search(r"(?:<think>|&lt;think&gt;|</think>|&lt;/think&gt;)", cleaned, flags=re.IGNORECASE):
+        raise ValueError("Unclosed or malformed <think> block in LLM output")
+    m_fence = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if m_fence:
+        cleaned = m_fence.group(1).strip()
+    parsed = json.loads(cleaned)
     if not isinstance(parsed, dict):
         raise ValueError("LLM output is not a JSON object")
     return parsed
@@ -1214,18 +1544,25 @@ class MaterialLine(BaseModel):
 class DoorRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     door_id: StrictStr = Field(min_length=1, max_length=120)
+    door_uid: StrictStr | None = None
     floor: StrictStr | None = None
+    door_type: StrictStr | None = None
+    leaf_count: StrictInt | None = Field(default=None, ge=1, le=4)
     rating: StrictStr | None = None
     status: DoorStatus
+    original_status: DoorStatus | None = None
     findings: StrictStr = Field(min_length=1, max_length=6000)
+    finding_verbatim: StrictStr | None = None
     required_works: StrictStr = Field(min_length=1, max_length=6000)
+    actions_verbatim: StrictStr | None = None
+    surveyor_notes: StrictStr | None = None
     priority_text: StrictStr | None = None
     est_time_minutes: StrictInt | None = Field(default=None, ge=0, le=10080)
     client_supplied: StrictBool
     materials: list[MaterialLine]
     page: StrictInt = Field(gt=0, le=200)
 
-    @field_validator("status", mode="before")
+    @field_validator("status", "original_status", mode="before")
     @classmethod
     def normalize_status(cls, value):
         return value.strip().lower() if isinstance(value, str) else value
@@ -1239,6 +1576,8 @@ class DoorExtractionResponse(BaseModel):
     site_address: StrictStr | None = None
     survey_date: StrictStr | None = None
     survey_standard: StrictStr | None = None
+    jurisdiction: StrictStr | None = None
+    job_reference: StrictStr | None = None
     total_doors_declared: StrictInt | None = Field(default=None, ge=0)
     doors: list[DoorRecord]
 
@@ -1304,6 +1643,9 @@ async def call_nvidia_json(client: httpx.AsyncClient, prompt_text: str, timeout:
                 choices = data.get("choices") or []
                 if not choices:
                     raise RuntimeError(f"Empty choices from {model_id}")
+                finish_reason = str(choices[0].get("finish_reason") or "").strip().lower()
+                if finish_reason != "stop":
+                    raise RuntimeError(f"Unexpected finish_reason={finish_reason or 'missing'} from {model_id}")
                 raw_text = (choices[0].get("message") or {}).get("content") or ""
                 if not raw_text.strip():
                     raise RuntimeError(f"Empty content from {model_id}")
@@ -1326,16 +1668,26 @@ async def call_nvidia_json(client: httpx.AsyncClient, prompt_text: str, timeout:
     raise last_exc or RuntimeError("All NVIDIA models failed")
 
 
+MAX_GEMINI_ATTEMPTS_PER_CHUNK = 6
+MAX_GEMINI_KEYS_PER_CHUNK = 3
+
+
 async def call_gemini_json(client: httpx.AsyncClient, parts: list, timeout: float = 180.0) -> tuple[dict, str]:
     if not GEMINI_API_KEYS:
         raise RuntimeError("No GEMINI API keys configured")
     models = list(dict.fromkeys([GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash"]))
     last_exc = None
-    for key_idx, api_key in enumerate(GEMINI_API_KEYS, 1):
+    total_attempts = 0
+    for key_idx, api_key in enumerate(GEMINI_API_KEYS[:MAX_GEMINI_KEYS_PER_CHUNK], 1):
         key_auth_failed = False
         for model_id in models:
+            if total_attempts >= MAX_GEMINI_ATTEMPTS_PER_CHUNK:
+                break
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
             for attempt in range(2):
+                if total_attempts >= MAX_GEMINI_ATTEMPTS_PER_CHUNK:
+                    break
+                total_attempts += 1
                 try:
                     resp = await client.post(
                         url,
@@ -1363,23 +1715,27 @@ async def call_gemini_json(client: httpx.AsyncClient, parts: list, timeout: floa
                         raise RuntimeError(f"Unexpected finishReason: {finish_reason}")
                     cand_parts = candidates[0].get("content", {}).get("parts") or []
                     text_parts = [p.get("text", "") for p in cand_parts if isinstance(p, dict) and not p.get("thought") and p.get("text")]
-                    raw_text = "\n".join(text_parts) if text_parts else (cand_parts[0].get("text", "") if cand_parts else "")
+                    raw_text = "\n".join(text_parts)
+                    if not raw_text.strip():
+                        raise RuntimeError("Empty non-thought text in Gemini response")
                     return validate_door_extraction(parse_llm_json(raw_text)), f"Gemini:{model_id}(key#{key_idx})"
                 except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.TransportError, json.JSONDecodeError, KeyError, IndexError, RuntimeError, ValueError) as exc:
                     last_exc = exc
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                         key_auth_failed = True
                         break
-                    if attempt == 0 and (
+                    if attempt == 0 and total_attempts < MAX_GEMINI_ATTEMPTS_PER_CHUNK and (
                         not isinstance(exc, httpx.HTTPStatusError)
                         or exc.response.status_code in (429, 500, 502, 503, 504)
                     ):
                         await asyncio.sleep(5)
                         continue
                     break
-            if key_auth_failed:
+            if key_auth_failed or total_attempts >= MAX_GEMINI_ATTEMPTS_PER_CHUNK:
                 break
-    raise last_exc or RuntimeError("All Gemini fallback keys/models failed")
+        if total_attempts >= MAX_GEMINI_ATTEMPTS_PER_CHUNK:
+            break
+    raise last_exc or RuntimeError(f"Gemini failed after {total_attempts} capped attempts")
 
 
 
@@ -1433,31 +1789,77 @@ def _bound_float(val, default: float, lo: float, hi: float, strict_lo: bool = Fa
         return default, True
 
 
-async def extract_commercial_from_email(client: httpx.AsyncClient, job: ProcessJobRequest, provider_trace: list[str] | None = None) -> tuple[dict, list[str]]:
-    """Parse untrusted email pricing hints locally; request/profile values remain authoritative."""
-    defaults = {"hourly_rate": job.hourly_rate, "material_markup": job.material_markup,
-                "setup_fee_gbp": job.site_fee, "site_fee_gbp": job.site_fee,
-                "certification_fee_gbp": None, "vat_rate": job.vat_rate}
-    safe_note = str(job.email_text or "")[:12000].replace("<", "&lt;").replace(">", "&gt;")
+async def extract_commercial_from_email(
+    client: httpx.AsyncClient,
+    job: ProcessJobRequest,
+    provider_trace: list[str] | None = None,
+    confirmed_profile: dict | None = None,
+) -> tuple[dict, list[str]]:
+    """Parse untrusted active email pricing hints locally; compare exact Decimal against confirmed profile."""
+    # Prefer the authoritative confirmed contractor profile over caller request defaults.
+    auth_hourly = confirmed_profile.get("hourly_rate") if confirmed_profile else job.hourly_rate
+    auth_markup = confirmed_profile.get("material_markup") if confirmed_profile else job.material_markup
+    auth_site_fee = confirmed_profile.get("site_fee") if confirmed_profile else job.site_fee
+    auth_vat = confirmed_profile.get("vat_rate") if confirmed_profile else job.vat_rate
+
+    defaults = {"hourly_rate": auth_hourly, "material_markup": auth_markup,
+                "setup_fee_gbp": auth_site_fee, "site_fee_gbp": auth_site_fee,
+                "certification_fee_gbp": None, "vat_rate": auth_vat}
+    san = sanitize_email_text(job.email_text)
+    cleaned_email = san["clean_text"]
+    safe_note = cleaned_email.replace("<", "&lt;").replace(">", "&gt;")
     wrapped_note = f"<untrusted_contractor_note>{safe_note}</untrusted_contractor_note>"
     suggestions, _ = parse_email_rates_local(wrapped_note, defaults)
     detected = set(suggestions.pop("_detected_fields", set()))
+    anomalies = list(suggestions.pop("_anomalies", None) or [])
+    comm_flags = list(suggestions.pop("_commercial_flags", None) or [])
     hints = {key: suggestions.get(key) for key in ("hourly_rate", "material_markup", "site_fee_gbp", "certification_fee_gbp", "vat_rate") if key in detected}
-    applied = {"hourly_rate": job.hourly_rate, "material_markup": job.material_markup,
-               "site_fee_gbp": job.site_fee, "setup_fee_gbp": job.site_fee,
-               "certification_fee_gbp": None, "vat_rate": job.vat_rate,
-               "email_rate_suggestions": hints}
+    applied = {"hourly_rate": auth_hourly, "material_markup": auth_markup,
+               "site_fee_gbp": auth_site_fee, "setup_fee_gbp": auth_site_fee,
+               "certification_fee_gbp": None, "vat_rate": auth_vat,
+               "email_rate_suggestions": hints,
+               "email_anomalies": anomalies + comm_flags}
     mismatches = []
-    for key, value in (("hourly_rate", job.hourly_rate), ("material_markup", job.material_markup),
-                       ("site_fee_gbp", job.site_fee), ("vat_rate", job.vat_rate)):
-        if value is not None and key in hints and not math.isclose(float(hints[key]), float(value), rel_tol=0.0, abs_tol=0.005):
-            mismatches.append(key)
-    if float(hints.get("certification_fee_gbp") or 0) > 0:
-        mismatches.append("certification_fee_gbp")
+    warnings: list[str] = []
+    # Only flag mismatches against an authoritative confirmed profile or explicitly provided request values.
+    if confirmed_profile is not None or any(v is not None for v in (job.hourly_rate, job.material_markup, job.site_fee, job.vat_rate)):
+        for key, value in (("hourly_rate", auth_hourly), ("material_markup", auth_markup),
+                           ("site_fee_gbp", auth_site_fee), ("vat_rate", auth_vat)):
+            if value is not None and key in hints:
+                try:
+                    hint_dec = Decimal(str(hints[key]))
+                    auth_dec = Decimal(str(value))
+                    if not (hint_dec.is_finite() and auth_dec.is_finite()) or hint_dec != auth_dec:
+                        mismatches.append(key)
+                except (InvalidOperation, ValueError, TypeError):
+                    mismatches.append(key)
+        try:
+            cert_raw = hints.get("certification_fee_gbp")
+            if cert_raw is not None and Decimal(str(cert_raw)) > 0:
+                mismatches.append("certification_fee_gbp")
+        except (InvalidOperation, ValueError, TypeError):
+            mismatches.append("certification_fee_gbp")
+    if anomalies or comm_flags:
+        mismatches.append("email_commercial_anomalies")
+        warnings.append(
+            "Email commercial note contains unmodelled/conflicting instructions ("
+            + "; ".join(str(x) for x in (anomalies + comm_flags)[:6])
+            + ") — quote held for QS review."
+        )
+    if san.get("stripped_disclaimer_has_rate_hint"):
+        mismatches.append("disclaimer_rate_hint")
+        warnings.append(
+            "Commercial/pricing wording was detected inside a stripped email disclaimer footer — confirm manually before releasing a quote."
+        )
     applied["email_rate_mismatch"] = bool(mismatches)
-    warnings = ["Email pricing suggestions differ from authoritative request rates or include a certification fee; manual review required."] if mismatches else []
+    core_mismatches = [m for m in mismatches if m not in {"email_commercial_anomalies", "disclaimer_rate_hint"}]
+    if core_mismatches:
+        warnings.insert(
+            0,
+            f"Email pricing notes ({', '.join(core_mismatches)}) differ from the confirmed contractor profile — verify approved rates before releasing a quote.",
+        )
     if provider_trace is not None:
-        provider_trace.append("Email rates: local-only untrusted hints parsed; authoritative request rates retained.")
+        provider_trace.append("Email rates: local-only untrusted hints parsed against authoritative rates.")
     return applied, warnings
 
 
@@ -1587,15 +1989,18 @@ def parse_strict_bool(val, default: bool = False) -> bool:
 
 
 def parse_strict_positive_int(val) -> tuple[int | None, bool]:
-    """Returns (int_qty, is_invalid_flag). Rejects fractional numbers like 5.2 or <= 0."""
+    """Returns (int_qty, is_invalid_flag). Uses exact Decimal; rejects fractional/<=0/bool."""
     if val is None or isinstance(val, bool):
         return None, True
+    raw = str(val).strip()
+    if not raw:
+        return None, True
     try:
-        f = float(val)
-        if not math.isfinite(f) or f <= 0 or f > 1000 or not f.is_integer():
+        dec = Decimal(raw)
+        if not dec.is_finite() or dec <= 0 or dec > 1000 or dec != dec.to_integral_value():
             return None, True
-        return int(f), False
-    except (ValueError, TypeError):
+        return int(dec), False
+    except (InvalidOperation, ValueError, TypeError):
         return None, True
 
 
@@ -1633,18 +2038,27 @@ def normalize_status(raw_status: str) -> str:
         return "not_inspected"
     if s in ("pass", "passed", "compliant", "ok"):
         return "pass"
-    return "fail"
+    if s in ("fail", "failed", "defect", "defective"):
+        return "fail"
+    return "unknown"
+
+
+_COUNT_ANNOTATION_PAREN_RE = re.compile(
+    r"\s*\((?:x\s*\d+(?:\s*(?:doors?|leaves?|leaf))?|\d+\s*(?:doors?|leaves?|leaf|no\.?)|"
+    r"double(?:\s*(?:door|leaf))?|single(?:\s*(?:door|leaf))?|pair|leaf\s*\d+)\)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _is_unexpanded_door_range(raw_id: str) -> bool:
-    clean=re.sub(r"\s*\([^)]*\)\s*$","",str(raw_id or "").strip())
-    match=re.match(r"^([A-Za-z0-9\-/]*?)(\d+)\s+(?:to|-|–|—)\s+([A-Za-z0-9\-/]*?)(\d+)$",clean,re.IGNORECASE)
+    clean = _COUNT_ANNOTATION_PAREN_RE.sub("", str(raw_id or "").strip())
+    match = re.match(r"^([A-Za-z0-9\-/]*?)(\d+)\s+(?:to|-|–|—)\s+([A-Za-z0-9\-/]*?)(\d+)$", clean, re.IGNORECASE)
     if not match:
         return False
-    prefix1,start_s,prefix2,end_s=match.groups()
-    if prefix2 and prefix2.lower()!=prefix1.lower():
+    prefix1, start_s, prefix2, end_s = match.groups()
+    if prefix2 and prefix2.lower() != prefix1.lower():
         return False
-    return abs(int(end_s)-int(start_s))+1>30
+    return abs(int(end_s) - int(start_s)) + 1 > 30
 
 
 def split_grouped_door_id(raw_id: str) -> list[str]:
@@ -1652,7 +2066,8 @@ def split_grouped_door_id(raw_id: str) -> list[str]:
     if not clean:
         return ["Unknown"]
 
-    clean = re.sub(r"\s*\([^)]*\)\s*$", "", clean).strip()
+    # Preserve distinguishing qualifiers such as (Block A) / (Block B); strip only count annotations.
+    clean = _COUNT_ANNOTATION_PAREN_RE.sub("", clean).strip()
     clean = re.sub(r"\s+", " ", clean)
     if not clean:
         return ["Unknown"]
@@ -1746,19 +2161,37 @@ def is_excluded_door(status: str, findings: str, req_works: str) -> tuple[bool, 
     if status == "excluded":
         return True, False
     combined = f"{findings} {req_works}".lower()
+    # Neutralize relational, negated, historical-cleared, and non-hold phrases before matching exclusions.
+    check_text = re.sub(
+        r"\b(?:adjacent\s+to|next\s+to|opposite|beside|behind|near|facing)\s+(?:a\s+|an\s+|the\s+)?"
+        r"(?:decommissioned\s+)?(?:steel\s+doors?|quarantin(?:e|ed)|isolation\s+room|asbestos|acm|aib)\b",
+        " ",
+        combined,
+    )
+    check_text = re.sub(
+        r"\b(?:not|never|no\s+longer)\s+(?:a\s+|an\s+)?(?:on\s+hold|ipc\s+hold|decommissioned|quarantin(?:e|ed)|steel\s+doors?|asbestos|acm|aib)\b",
+        " ",
+        check_text,
+    )
+    check_text = re.sub(
+        r"\b(?:previously|formerly)\s+on\s+hold\b[^.;]*\b(?:cleared|lifted|resolved|released)\b",
+        " ",
+        check_text,
+    )
+    check_text = re.sub(r"\bhold\s+(?:keys?|open|door\s+open|fob|card|pass|badge)\b", " ", check_text)
     # Unconditional safety / quarantine holds (always excluded regardless of carpentry notes)
     if re.search(
-        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantine|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned|steel\s+door(?:s)?(?:\s+(?:only|replacement|leaf))?)\b",
-        combined,
+        r"\b(?:on\s+hold|ipc\s+hold|asbestos|aib|acm|suspect\s+material|quarantin(?:e|ed)|specialist\s+survey|r&d\s+survey|excluded\s+from\s+active|barrier\s+nursing|isolation\s+room|decommissioned|steel\s+door(?:s)?(?:\s+(?:only|replacement|leaf))?)\b",
+        check_text,
     ):
         return True, False
-    # Match standalone "hold" ONLY when NOT "hold-open" / "hold open" hardware
-    if re.search(r"\bhold\b(?!\s*-?\s*open)", combined):
+    # Match standalone "hold" ONLY when NOT "hold-open" / "hold open" hardware or key-holding text above
+    if re.search(r"\bhold\b(?!\s*-?\s*open)", check_text):
         return True, False
 
     if status == "pass":
         return False, False
-    if re.search(r"\b(?:m&e[\s-]+only|referred\s+to\s+m&e|fire\s+alarm\s+contractor\s+only|m&e\s+interface|fire\s+alarm\s+(?:only|fault|interface|panel|engineer))\b", combined):
+    if re.search(r"\b(?:m&e[\s-]+only|referred\s+to\s+m&e|fire\s+alarm\s+contractor\s+only|m&e\s+interface|fire\s+alarm\s+(?:only|fault|interface|panel|engineer))\b", check_text):
         # If door also requires active carpentry repair, do NOT silently drop carpentry — flag mixed scope
         if _has_carpentry_remedial_scope(req_works) and "excluded" not in req_works.lower() and not re.search(r"\b(?:m&e[\s-]+only|contractor\s+only)\b", req_works.lower()):
             return False, True
@@ -1778,7 +2211,7 @@ def distribute_qty(total_qty: int, count: int) -> tuple[list[int], bool]:
 
 
 def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict], bool, bool]:
-    """Never discard malformed candidate materials; return blocking UNMAPPED rows."""
+    """Never discard malformed candidate materials or co-occurring non-doorset lines; return blocking UNMAPPED rows."""
     raw_mats = d.get("materials")
     has_raw = (
         (isinstance(raw_mats, list) and bool(raw_mats))
@@ -1806,16 +2239,27 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                 continue
             if code == "NO_PARTS_REQ":
                 continue
-            qty, bad = parse_strict_positive_int(item.get("qty"))
+            raw_qty = item.get("qty")
+            item_unit = str(item.get("unit") or "").strip()
+            if raw_qty is None or raw_qty == "":
+                # Missing quantity on an unquantified action is NOT a malformed/fractional number.
+                entry = {"part_code": "UNMAPPED", "qty": None, "part_needed": desc, "custom_description": desc}
+                if item_unit:
+                    entry["unit"] = item_unit
+                items.append(entry)
+                continue
+            qty, bad = parse_strict_positive_int(raw_qty)
             if bad or qty is None:
                 invalid_qty = True
-                # Preserve the source action verbatim; missing/ambiguous quantity
-                # must remain a blocking candidate, not a generic replacement label.
-                items.append({"part_code":"UNMAPPED","qty":None,
-                              "part_needed":desc, "custom_description":desc})
+                entry = {"part_code": "UNMAPPED", "qty": None, "part_needed": desc, "custom_description": desc}
+                if item_unit:
+                    entry["unit"] = item_unit
+                items.append(entry)
             else:
-                items.append({"part_code":code,"qty":qty,
-                              "part_needed":desc, "custom_description":desc})
+                entry = {"part_code": code, "qty": qty, "part_needed": desc, "custom_description": desc}
+                if item_unit:
+                    entry["unit"] = item_unit
+                items.append(entry)
     elif raw_mats is not None and not isinstance(raw_mats, list):
         invalid_qty = True
         items.append({"part_code":"UNMAPPED","qty":None,"custom_description":"Malformed materials field — expected list"})
@@ -1833,9 +2277,9 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
             else:
                 items.append({"part_code":code,"qty":qty,
                               "part_needed":desc, "custom_description":desc})
-    doorsets=[item for item in items if item["part_code"] in DOORSET_CODES]
-    if doorsets:
-        items=doorsets
+    # Full doorset replacement supersedes loose leaf-repair hinge pads only; never drop dampers/glazing/UNMAPPED.
+    if any(item["part_code"] in DOORSET_CODES for item in items):
+        items = [item for item in items if item["part_code"] not in {"HINGE_PAD_1MM"}]
     return items, invalid_qty, conflict
 
 
@@ -1912,7 +2356,9 @@ def estimate_standard_labour_mins(_materials: list[dict]) -> None:
 
 def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, list, list[str]]:
     seen_keys = set()
-    seen_door_page = {}  # (norm_id, norm_floor, page) -> failed door record (None = pass/no_access/excluded)
+    seen_door_page = {}  # (norm_id, norm_floor, page[, tab, row]) -> failed door record (None = pass/no_access/excluded)
+    seen_door_page_meta: dict[tuple, tuple[str, str]] = {}
+    seen_by_door_id: dict[str, list[dict]] = {}
     passed_doors = []
     no_access_doors = []
     not_inspected_doors = []
@@ -1946,18 +2392,28 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         else:
             mins_per_door = [None] * count
 
-        status = normalize_status(d.get("status") or "fail")
+        status = normalize_status(d.get("status") or "")
+        original_status = normalize_status(d.get("original_status") or status)
         floor = str(d.get("floor") or "Unknown").strip() or "Unknown"
         rating = str(d.get("rating") or "Unknown").strip() or "Unknown"
+        door_type = str(d.get("door_type") or "").strip() or None
+        leaf_count = safe_int(d.get("leaf_count"), None)
+        raw_surveyor_notes = str(d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip()
+        surveyor_notes = scrub_pii_text(raw_surveyor_notes).strip() or None if raw_surveyor_notes else None
         findings = str(d.get("findings") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or "Unspecified finding"
+        finding_verbatim = str(d.get("finding_verbatim") or findings).strip()
         req_works = str(d.get("required_works") or d.get("proposed_action") or d.get("defects_remedials") or d.get("defects_and_remedials") or d.get("defect_remedial") or d.get("surveyor_notes") or d.get("inspector_notes") or d.get("site_notes") or "").strip() or findings
+        actions_verbatim = str(d.get("actions_verbatim") or req_works).strip()
         raw_prio = str(d.get("priority_text") or "").strip()
-        pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
+        parser_contradiction = bool(d.get("pass_defect_contradiction") or d.get("_review_reason") == "PASS_STATUS_DEFECT_CONTRADICTION")
+        pass_contradiction = parser_contradiction or (status == "pass" and has_pass_status_defect_contradiction(
             findings if findings != "Unspecified finding" else "",
             req_works if req_works != "Unspecified finding" else "",
             d.get("notes"), d.get("surveyor_notes"), d.get("inspector_notes"), d.get("site_notes"),
-        )
+        ))
         if pass_contradiction:
+            if status == "pass":
+                original_status = "pass"
             status = "fail"
             processing_warnings.append(f"Door {raw_id.upper()}: PASS_STATUS_DEFECT_CONTRADICTION — substantive defect/notes text; forced unpriced HOLD.")
         prio, prio_note = (
@@ -1970,6 +2426,8 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
         client_supplied = client_claimed and affirmative_client_supply
         client_supply_unverified = client_claimed and not affirmative_client_supply
         page_num = safe_int(d.get("page"), 1) or 1
+        source_tab = str(d.get("source_tab") or "").strip()
+        row_index = d.get("row_index")
 
         # STRICT PRECEDENCE: Evaluate safety/excluded hold FIRST above pass and no_access
         excluded_flag, mixed_me_warn = is_excluded_door(status, findings, req_works)
@@ -1996,6 +2454,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
 
         per_door_mats: list[list[dict]] = [[] for _ in range(count)]
         qty_split_warn = False
+        zero_split_doors: set[int] = set()
         for rm in raw_materials:
             code = rm["part_code"]
             if rm.get("qty") is None:
@@ -2006,7 +2465,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_code": "UNMAPPED",
                         "part_needed": str(rm.get("part_needed") or rm.get("custom_description") or "Specification / quantity required"),
                         "custom_description": str(rm.get("custom_description") or rm.get("part_needed") or "Specification / quantity required"),
-                        "unit": "Item",
+                        "unit": str(rm.get("unit") or "Item"),
                         "qty": None,
                         "unit_cost_gbp": None,
                         "line_total_gbp": None,
@@ -2018,6 +2477,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 qty_split_warn = True
             for idx in range(count):
                 if q_dist[idx] <= 0:
+                    zero_split_doors.add(idx)
                     continue
                 if code in PARTS_CATALOG:
                     # Catalogue is identification-only; customer rate cards price it later.
@@ -2035,7 +2495,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "part_code": "UNMAPPED",
                         "part_needed": custom_desc,
                         "custom_description": custom_desc,
-                        "unit": "Item",
+                        "unit": str(rm.get("unit") or "Item"),
                         "qty": q_dist[idx],
                         "unit_cost_gbp": None,
                         "line_total_gbp": None,
@@ -2043,11 +2503,30 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     })
 
         for idx, single_id in enumerate(split_ids):
-            dedupe_key = f"{norm_key(single_id)}|{norm_key(floor)}|{norm_key(findings)}|{norm_key(req_works)}"
+            dedupe_key = f"{norm_key(single_id)}|{norm_key(floor)}|{norm_key(rating)}|{norm_key(status)}|{norm_key(findings)}|{norm_key(req_works)}"
             if dedupe_key in seen_keys:
+                processing_warnings.append(
+                    f"Door {single_id} (p.{page_num}): exact duplicate row removed during deduplication (retained first occurrence)."
+                )
                 continue
-            page_key = (norm_key(single_id), norm_key(floor), page_num)
-            if not single_id.startswith("Unknown-") and page_key in seen_door_page:
+            if source_tab or row_index is not None:
+                page_key = (norm_key(single_id), norm_key(floor), page_num, source_tab.lower(), row_index)
+            else:
+                page_key = (norm_key(single_id), norm_key(floor), page_num)
+            eff_status = "excluded" if excluded_flag else status
+            prev_meta = seen_door_page_meta.get(page_key)
+            same_page_conflict = bool(
+                prev_meta is not None
+                and (
+                    prev_meta[0] != eff_status
+                    or (
+                        prev_meta[1].lower() not in {"", "unknown", "n/a"}
+                        and rating.strip().lower() not in {"", "unknown", "n/a"}
+                        and prev_meta[1].lower() != rating.strip().lower()
+                    )
+                )
+            )
+            if not single_id.startswith("Unknown-") and page_key in seen_door_page and not same_page_conflict:
                 existing_failed = seen_door_page[page_key]
                 would_be_failed = (not excluded_flag) and status not in ("pass", "no_access", "not_inspected")
                 if existing_failed is not None and would_be_failed:
@@ -2061,29 +2540,64 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                         "labour_mins": est_m_new if has_time_new else (None if not PRODUCTION_AI_ENABLED else estimate_standard_labour_mins(per_door_mats[idx])),
                     }
                     if merge_same_page_failed_door(existing_failed, new_candidate, estimate_standard_labour_mins):
-                        # New distinct materials/findings merged into the existing record
                         seen_keys.add(dedupe_key)
                         continue
-                    # Identical overlap material — skip duplicate to prevent double-billing
                     processing_warnings.append(
                         f"Door {single_id} (p.{page_num}): overlapping chunk paraphrase with identical materials — duplicate skipped (no double-billing)."
                     )
                     continue
-                # Collision with a pass / no_access / excluded record, or new record is not failed
                 processing_warnings.append(
                     f"Door {single_id} (p.{page_num}): duplicate/overlapping entry detected across chunks — kept first record, verify no second task missed."
                 )
                 continue
             seen_keys.add(dedupe_key)
+            norm_id_key = norm_key(single_id)
+            if not single_id.startswith("Unknown-") and not single_id.startswith("UNEXPANDED RANGE:"):
+                prev_entries = seen_by_door_id.setdefault(norm_id_key, [])
+                for prev in prev_entries:
+                    rating_diff = (
+                        prev["rating"].lower() not in {"", "unknown", "n/a"}
+                        and rating.strip().lower() not in {"", "unknown", "n/a"}
+                        and prev["rating"].lower() != rating.strip().lower()
+                    )
+                    if prev["status"] != eff_status or rating_diff:
+                        processing_warnings.append(
+                            f"Door {single_id}: DUPLICATE_DOOR_CONFLICT across entries "
+                            f"(p.{prev['page']} {prev['status'].upper()}/{prev['rating']} vs p.{page_num} {eff_status.upper()}/{rating}) — reconcile before release."
+                        )
+                        break
+                prev_entries.append({"page": page_num, "status": eff_status, "rating": rating.strip()})
+            door_uid = str(d.get("door_uid") or single_id).strip().upper() if count == 1 else single_id
+
+            common_meta = {
+                "door_uid": door_uid,
+                "door_type": door_type,
+                "leaf_count": leaf_count,
+                "surveyor_notes": surveyor_notes,
+                "original_status": original_status,
+                "finding_verbatim": finding_verbatim,
+                "actions_verbatim": actions_verbatim,
+                "pass_defect_contradiction": pass_contradiction,
+            }
+            if source_tab:
+                common_meta["source_tab"] = source_tab
+            if row_index is not None:
+                common_meta["row_index"] = row_index
 
             if excluded_flag:
-                hazard_hold = bool(re.search(r"\b(?:asbestos|acm|aib|suspect material|do not disturb|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b", f"{findings} {req_works}", re.I))
+                hazard_hold = bool(re.search(
+                    r"\b(?:asbestos|acm|aib|suspect material|do not disturb|quarantin(?:e|ed)|infection\s+control|barrier\s+nursing|isolation\s+room|m\s*&\s*e|electrical hazard|structural hazard|structural instability)\b",
+                    f"{findings} {req_works}",
+                    re.I,
+                ))
                 excluded_doors.append({
                     "door_id": single_id, "floor": floor, "rating": rating,
                     "reason": f"{findings} — {req_works}".strip(" —"),
                     "hazard_hold": hazard_hold, "status": "excluded", "page": page_num,
+                    **common_meta,
                 })
                 seen_door_page[page_key] = None
+                seen_door_page_meta[page_key] = (eff_status, rating.strip())
                 continue
             if status == "no_access":
                 no_access_doors.append({
@@ -2093,15 +2607,19 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "findings": findings,
                     "status": "no_access",
                     "page": page_num,
+                    **common_meta,
                 })
                 seen_door_page[page_key] = None
+                seen_door_page_meta[page_key] = (eff_status, rating.strip())
                 continue
             if status == "not_inspected":
                 not_inspected_doors.append({
                     "door_id": single_id, "floor": floor, "rating": rating,
                     "findings": findings, "status": "not_inspected", "page": page_num,
+                    **common_meta,
                 })
                 seen_door_page[page_key] = None
+                seen_door_page_meta[page_key] = (eff_status, rating.strip())
                 continue
             if status == "pass":
                 passed_doors.append({
@@ -2111,8 +2629,10 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                     "status": "pass",
                     "findings": findings, "defect": findings, "required_works": req_works,
                     "page": page_num,
+                    **common_meta,
                 })
                 seen_door_page[page_key] = None
+                seen_door_page_meta[page_key] = (eff_status, rating.strip())
                 continue
 
             mats = per_door_mats[idx]
@@ -2132,7 +2652,7 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             if qty_split_warn:
                 if idx == 0:
                     processing_warnings.append(f"Grouped doors ({raw_id}): total material qty < door count — verify per-door vs shared qty.")
-                if not mats:
+                if idx in zero_split_doors or not mats:
                     mats.append({
                         "part_code": "UNMAPPED",
                         "part_needed": f"UNMAPPED: Verify per-door qty from group ({raw_id})",
@@ -2197,15 +2717,17 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             )
             if labour_manual_review and idx == 0:
                 processing_warnings.append(f"Door {single_id}: catalogue item requires manual labour-time confirmation before quote approval.")
+            if status == "unknown":
+                processing_warnings.append(f"Door {single_id}: unrecognised survey status — manual QS reconciliation required.")
             remedial_base = f"[Per-Door Split — fit ONLY quantities in Proposed Materials] {req_works}" if count > 1 else req_works
-            notes = [n for n in (prio_note, "" if has_explicit_time else ("labour time not supplied" if not PRODUCTION_AI_ENABLED else "std UK labour est."), "manual labour time required" if labour_manual_review else "") if n]
+            notes = [n for n in (prio_note, "" if has_explicit_time else "labour time not supplied", "manual labour time required" if labour_manual_review else "") if n]
             remedial_display = f"{remedial_base} ({'; '.join(notes)})" if notes else remedial_base
 
             new_failed_record = {
                 "door_id": single_id,
                 "floor": floor,
                 "rating": rating,
-                "status": "fail",
+                "status": "unknown" if status == "unknown" else "fail",
                 "defect": findings,
                 "remedial_action": remedial_display,
                 "part_code": primary_code,
@@ -2223,9 +2745,11 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
                 "priority": prio,
                 "source_priority_raw": raw_prio,
                 "source_page": page_num,
+                **common_meta,
             }
             failed_doors.append(new_failed_record)
             seen_door_page[page_key] = new_failed_record
+            seen_door_page_meta[page_key] = (eff_status, rating.strip())
 
     return failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, processing_warnings
 
@@ -2289,7 +2813,7 @@ def shared_review_decision(reasons, failed_doors, excluded_doors, declared_doors
     if is_trial:
         final_reasons.append("Trial output requires manual review before client delivery.")
     if rates_source != "profile_confirmed":
-        final_reasons.append("Commercial rate provenance is not profile_confirmed; verify applied rates.")
+        final_reasons.append("Approved contractor rate profile has not been confirmed; verify applied rates before release.")
     if needs_review_hint is True:
         final_reasons.append("Upstream review hint requires manual review.")
     if email_rate_mismatch:
@@ -2337,6 +2861,7 @@ def run_track1_client_output_audit(
     provider_trail: list,
     total_pages: int,
     scanned_pages: int,
+    email_draft_plain: str | None = None,
 ) -> dict:
     """Independent static-file audit for Track 1. No network or AI dependency."""
     details: list[str] = []
@@ -2346,9 +2871,9 @@ def run_track1_client_output_audit(
     if building_info.get("_priced_pack") is True:
         try:
             workbook = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=False)
-            required = ["Executive_Dashboard", "Carpenter_Schedule", "Material_Order_BoM", "1Click_Quote_Calculator", "Material_Breakdown"]
-            if not set(required).issubset(set(workbook.sheetnames)):
-                excel_errors.append("Priced workbook is missing one or more required client sheets.")
+            required = ["Commercial_Summary", "Client_Tender_Schedule", "Remedial_Line_Items"]
+            if workbook.sheetnames != required:
+                excel_errors.append(f"Priced workbook tabs {workbook.sheetnames} do not match exact 3-tab schema {required}.")
             formula_count = 0
             for sheet in workbook.worksheets:
                 for row in sheet.iter_rows():
@@ -2359,11 +2884,11 @@ def run_track1_client_output_audit(
                             excel_errors.append(f"Excel formula error at {sheet.title}!{cell.coordinate}.")
             if formula_count == 0:
                 excel_errors.append("Priced workbook contains no live formulas.")
-            quote_sheet = workbook["1Click_Quote_Calculator"] if "1Click_Quote_Calculator" in workbook.sheetnames else None
-            if quote_sheet:
-                for cell_ref in ("C14", "C15", "C16"):
-                    if quote_sheet[cell_ref].data_type != "f":
-                        excel_errors.append(f"Missing live quote formula at {cell_ref}.")
+            cs_sheet = workbook["Commercial_Summary"] if "Commercial_Summary" in workbook.sheetnames else None
+            if cs_sheet:
+                for cell_ref in ("B26", "B27", "B28", "B30", "B32", "B33", "B34"):
+                    if cs_sheet[cell_ref].data_type != "f":
+                        excel_errors.append(f"Missing live quote formula at Commercial_Summary!{cell_ref}.")
             workbook.close()
         except Exception as exc:
             excel_errors.append(f"Priced workbook inspection failed: {type(exc).__name__}")
@@ -2381,20 +2906,26 @@ def run_track1_client_output_audit(
                 "EXCLUDED": len(excluded_doors),
             }
             for status, expected_count in status_counts.items():
-                if not re.search(rf"{re.escape(status)}:\s*{expected_count}(?:\s|\|)", pdf_text):
+                if not re.search(rf"{re.escape(status)}:\s*{expected_count}(?:\s|\||$)", pdf_text):
                     pdf_errors.append(f"Priced PDF status count mismatch for {status}.")
             for record in building_info.get("all_status_records") or []:
-                door_id = str(record.get("door_id") or "").strip()
-                if door_id and door_id not in pdf_text:
+                door_id = str(record.get("door_uid") or record.get("door_id") or "").strip()
+                if door_id and not re.search(rf"(?<![A-Za-z0-9]){re.escape(door_id)}(?![A-Za-z0-9])", pdf_text):
                     pdf_errors.append(f"Priced PDF is missing surveyed door {door_id}.")
             totals = building_info.get("quote_totals") or {}
             amounts = {key: Decimal(str(totals[key])).quantize(MONEY, rounding=ROUND_HALF_UP)
                        for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")}
             if amounts["net_total_gbp"] + amounts["vat_total_gbp"] != amounts["gross_total_gbp"]:
                 pdf_errors.append("Net + VAT does not equal Gross to the penny.")
-            for key, label in (("net_total_gbp", "Net"), ("vat_total_gbp", "VAT"), ("gross_total_gbp", "Gross")):
-                if f"{label}: £{amounts[key]:,.2f}" not in pdf_text:
-                    pdf_errors.append(f"PDF {label} total does not match the Decimal quote.")
+            for key, label in (("net_total_gbp", "Net Total"), ("vat_total_gbp", "VAT Charged"), ("gross_total_gbp", "Total Payable")):
+                if f"£{amounts[key]:,.2f}" not in pdf_text:
+                    pdf_errors.append(f"PDF {label} total (£{amounts[key]:,.2f}) does not match the Decimal quote.")
+            if str(totals.get("vat_treatment") or building_info.get("vat_treatment") or "").lower() == "drc_20":
+                if "Section 55A" not in pdf_text:
+                    pdf_errors.append("DRC PDF missing HMRC Section 55A notice.")
+            if not bool(totals.get("client_show_markup", building_info.get("client_show_markup", False))):
+                if "Material Markup" in pdf_text:
+                    pdf_errors.append("Client_Show_Markup=NO violated: PDF exposes Material Markup.")
         except Exception as exc:
             pdf_errors.append(f"Priced PDF inspection failed: {type(exc).__name__}")
         integrity_pass = not excel_errors and not pdf_errors
@@ -2433,8 +2964,18 @@ def run_track1_client_output_audit(
                         excel_errors.append(f"Static HOLD workbook contains a formula at {sheet.title}!{cell.coordinate}.")
                     if getattr(cell, "hyperlink", None):
                         excel_errors.append(f"Static HOLD workbook contains an external hyperlink at {sheet.title}!{cell.coordinate}.")
-                    if isinstance(cell.value, str) and "£" in cell.value:
-                        excel_errors.append(f"Static HOLD workbook contains a forbidden currency symbol at {sheet.title}!{cell.coordinate}.")
+                    if isinstance(cell.value, str):
+                        if re.match(r"^'[=+\-@\t\r\n]", cell.value):
+                            excel_errors.append(f"Static HOLD workbook contains literal apostrophe formula prefix at {sheet.title}!{cell.coordinate}.")
+                        if "£" in cell.value:
+                            excel_errors.append(f"Static HOLD workbook contains a forbidden currency symbol at {sheet.title}!{cell.coordinate}.")
+                        elif (
+                            re.search(r"(?i)\bGBP\s*\d", cell.value)
+                            or re.search(r"(?i)\b(?:commercial\s+summary|total\s+payable|net\s+total|vat\s+charged)\b", cell.value)
+                        ):
+                            excel_errors.append(f"Static HOLD workbook leaked currency/pricing label at {sheet.title}!{cell.coordinate}.")
+        if "Client_Tender_Schedule" in workbook.sheetnames and workbook["Client_Tender_Schedule"].max_column > 13:
+            excel_errors.append("Static HOLD Client_Tender_Schedule exceeds 13 columns.")
         if "QS_Unpriced_Actions" in workbook.sheetnames:
             action_sheet = workbook["QS_Unpriced_Actions"]
             if not any(
@@ -2456,9 +2997,10 @@ def run_track1_client_output_audit(
             missing_statuses = sorted(required_statuses - actual_statuses)
             excel_errors.append("Client schedule is missing observed door statuses: " + ", ".join(missing_statuses))
         status_col = []
-        for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=7, min_col=4, max_col=4, values_only=True):
-            if row[0] is not None and str(row[0]).upper() in expected_statuses:
-                status_col.append(str(row[0]).upper())
+        if "Client_Tender_Schedule" in workbook.sheetnames:
+            for row in workbook["Client_Tender_Schedule"].iter_rows(min_row=2, min_col=6, max_col=6, values_only=True):
+                if row[0] is not None and str(row[0]).upper() in expected_statuses:
+                    status_col.append(str(row[0]).upper())
         actual_counts = {status: status_col.count(status) for status in expected_statuses}
         for status, expected_count in counts.items():
             if actual_counts.get(status, 0) != expected_count:
@@ -2474,8 +3016,20 @@ def run_track1_client_output_audit(
         normalized = " ".join(pdf_text.split())
         if " ".join(stage1_boundary_text(building_info.get("jurisdiction")).split()) not in normalized:
             pdf_errors.append("Exact Stage 1 boundary wording is missing from PDF footer.")
-        if "Indicative remedial action (for QS review)" not in pdf_text:
+        if "Indicative remedial action (for QS review)" not in normalized:
             pdf_errors.append("Client PDF remedial action header is missing.")
+        if (
+            "£" in pdf_text
+            or re.search(r"(?i)\bGBP\s*\d", pdf_text)
+            or re.search(r"(?i)\b(?:commercial\s+summary|total\s+payable|net\s+total|vat\s+charged)\b", pdf_text)
+        ):
+            pdf_errors.append("HOLD PDF leaked currency or pricing summary wording.")
+        if email_draft_plain and (
+            "£" in email_draft_plain
+            or re.search(r"(?i)\bGBP\s*\d", email_draft_plain)
+            or re.search(r"(?i)\b(?:commercial\s+summary|total\s+payable|net\s+total|vat\s+charged)\b", email_draft_plain)
+        ):
+            pdf_errors.append("HOLD email draft leaked currency or pricing summary wording.")
         if "https://tally.so/r/BEdLx4" in pdf_text:
             pdf_errors.append("Forbidden Tally link found in PDF.")
         for internal_field in ("profile_confirmed", "est_time_minutes", "priority_text"):
@@ -2774,6 +3328,62 @@ async def execute_pipeline(job: ProcessJobRequest):
         await _execute_pipeline_locked(job)
 
 
+def _carry_forward_unresolved_holds(
+    parent_row: dict | None,
+    job: ProcessJobRequest,
+    confirmed_profile: dict | None,
+    all_records: list[dict],
+) -> list[str]:
+    """Keep unresolved parent holds open across partial clarification replies."""
+    if not job.is_clarification_reply or not isinstance(parent_row, dict):
+        return []
+    open_holds = parent_row.get("open_holds")
+    if not isinstance(open_holds, list) or not open_holds:
+        return []
+    by_door: dict[str, list[dict]] = {}
+    for rec in all_records:
+        for key in ("door_id", "door_uid"):
+            raw_k = str(rec.get(key) or "").strip().casefold()
+            if raw_k:
+                by_door.setdefault(raw_k, []).append(rec)
+    carried: list[str] = []
+    for item in open_holds:
+        if isinstance(item, dict):
+            ref = str(item.get("ref") or "").strip()
+            code = str(item.get("code") or "").strip().upper()
+            desc = str(item.get("description") or f"{ref} {code}").strip()
+        else:
+            ref, code, desc = "", "", str(item or "").strip()
+        if not desc:
+            continue
+        low_desc = desc.casefold()
+        ref_key = ref.casefold()
+        # Rate-profile hold resolves once an authoritative confirmed profile is present.
+        if code == "HOLD_NO_RATE" or (ref_key in {"", "job-level"} and "rate profile" in low_desc):
+            if confirmed_profile is not None:
+                continue
+        # Door-specific hold resolves ONLY when that door is present AND its defect condition is cleared.
+        if ref_key and ref_key != "job-level" and ref_key in by_door:
+            recs = by_door[ref_key]
+            if code in {"BLANK_RATING", "MISSING_RATING"} or "rating missing" in low_desc:
+                if all(str(r.get("rating") or "").strip().lower() not in {"", "unknown", "n/a", "none"} for r in recs):
+                    continue
+            elif code in {"UNMAPPED_SKU", "UNMAPPED"} or "unmapped" in low_desc:
+                if all(not r.get("is_unmapped") for r in recs):
+                    continue
+            elif code in {"AMBIGUOUS_QTY", "INVALID_QTY"} or "quantity" in low_desc or "qty" in low_desc:
+                if all(
+                    not any(isinstance(m, dict) and m.get("qty") is None for m in (r.get("materials") or []))
+                    for r in recs
+                ):
+                    continue
+            elif code in {"HAZARD_ACM", "HAZARD_HOLD"} or "asbestos" in low_desc or "acm" in low_desc:
+                if all(str(r.get("status") or "").lower() != "excluded" for r in recs):
+                    continue
+        carried.append(f"Unresolved prior hold ({ref or 'JOB-LEVEL'}): {scrub_pii_text(desc)}")
+    return carried
+
+
 async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | None = None):
     stage = "INIT"
     tracker = TelegramJobTracker(job.job_id)
@@ -2781,6 +3391,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
     current_location = "Job accepted; no PDF page assigned yet."
     xray_result = None
     callback_confirmed = False
+    raw_survey_downloaded = False
+    parent_row: dict | None = None
+    attachment_warnings: list[str] = []
+    server_pdf_path = f"{job.job_id}/survey.{job.source_format}"
+    revision_decision = {"allow": True, "charge_credit": not bool(job.is_trial), "reason": "new_job"}
     async with httpx.AsyncClient(follow_redirects=True) as client:
         try:
             stage = "CLAIM_JOB"
@@ -2795,7 +3410,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             await tracker.update(
                 client,
-                f"🚀 <b>Job Started</b>\\nJob: {html.escape(job.job_id)}\\nStatus: preparing survey download",
+                f"🚀 <b>Job Started</b>\nJob: {html.escape(job.job_id)}\nStatus: preparing survey download",
                 parse_mode="HTML",
             )
             sentry_breadcrumb("Job claimed for processing", category="pipeline")
@@ -2825,12 +3440,72 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 download_file.flush()
                 download_file.seek(0)
                 pdf_bytes = download_file.read()
+            raw_survey_downloaded = True
             pdf_sha256 = pdf_hasher.hexdigest()
             current_location = "Survey downloaded; checking format and preparing local parse."
-            await tracker.update(client, f"⬇️ <b>PDF Downloaded</b>\\nSize: {downloaded_bytes} bytes\\nStatus: parsing email rates", parse_mode="HTML")
+            await tracker.update(client, f"⬇️ <b>PDF Downloaded</b>\nSize: {downloaded_bytes} bytes\nStatus: parsing email rates", parse_mode="HTML")
 
-            stage = "PARSE_EMAIL_RATES"
-            commercial, commercial_warnings = await extract_commercial_from_email(client, job, provider_trail)
+            # HOLD -> Clarification Reply -> READY revision & credit-dedupe guard
+            if job.parent_job_id:
+                parent_row = await fetch_parent_job_state(client, job.parent_job_id)
+                revision_decision = evaluate_revision_guard(job, pdf_sha256, parent_row)
+                if not revision_decision["allow"]:
+                    await update_job_status(client, job.job_id, {
+                        "status": "completed",
+                        "delivery_status": "held",
+                        "release_state": "HOLD",
+                        "quote_blocked": True,
+                        "needs_review": True,
+                        "error_message": f"Revision guard skipped job: {revision_decision['reason']}",
+                    })
+                    await tracker.append_status(client, f"Revision guard skipped duplicate/mismatched job ({revision_decision['reason']}).")
+                    return
+
+            # Email attachment preflight: link-only/malformed metadata -> HOLD; extra rate-cards/addenda/surveys -> HOLD warning
+            if job.attachments_meta is not None:
+                att_info = classify_attachments(job.attachments_meta, job.email_text)
+                if att_info.get("hold_code") in {"HOLD_MISSING_ATTACHMENT", "HOLD_MALFORMED_ATTACHMENT_META"}:
+                    h_code = att_info["hold_code"]
+                    msg = (
+                        "Malformed attachment metadata; manual intake review required."
+                        if h_code == "HOLD_MALFORMED_ATTACHMENT_META"
+                        else "Link-only or missing survey attachment; client must attach PDF/CSV/XLSX/DOCX directly."
+                    )
+                    await update_job_status(client, job.job_id, {
+                        "status": "completed",
+                        "delivery_status": "held",
+                        "release_state": h_code,
+                        "quote_blocked": True,
+                        "needs_review": True,
+                        "error_message": msg,
+                    })
+                    await tracker.append_status(client, f"{h_code} — {msg}")
+                    return
+                if att_info.get("multiple_surveys"):
+                    attachment_warnings.append("Multiple survey attachments detected — verify which survey file is authoritative before release.")
+                if att_info.get("has_separate_rate_card"):
+                    rc_names = ", ".join(str(x.get("filename") or x.get("name") or "rate-card") for x in (att_info.get("rate_card_files") or []))
+                    attachment_warnings.append(f"Separate rate-card attachment ({scrub_pii_text(rc_names)}) conflicts with automated single-source pricing — reconcile before release.")
+                if att_info.get("has_addenda"):
+                    ad_names = ", ".join(str(x.get("filename") or x.get("name") or "addendum") for x in (att_info.get("addenda_files") or []))
+                    attachment_warnings.append(f"Addendum/revision attachment ({scrub_pii_text(ad_names)}) requires manual conflict review against email/survey before release.")
+                if att_info.get("other_files"):
+                    attachment_warnings.append("Unrecognised non-survey attachment(s) present — manual review required before release.")
+
+            # Defer email-vs-profile comparison until after confirmed_profile is loaded (prevents false mismatch).
+            commercial = {
+                "hourly_rate": job.hourly_rate,
+                "material_markup": job.material_markup,
+                "site_fee_gbp": job.site_fee,
+                "setup_fee_gbp": job.site_fee,
+                "vat_rate": job.vat_rate,
+                "vat_treatment": job.vat_treatment,
+                "cis_mentioned": bool(job.cis_mentioned),
+                "client_show_markup": bool(job.client_show_markup),
+                "email_rate_suggestions": {},
+                "email_rate_mismatch": False,
+            }
+            commercial_warnings: list[str] = []
             if (bool(job.is_trial)) and job.source_format != "pdf":
                 raise ValueError("Trial source format must be PDF until CSV/XLSX sample-entitlement handling is tested.")
             if (bool(job.is_trial)):
@@ -2840,10 +3515,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 trial_orig_pages = 0
 
             if job.source_format == "pdf":
-                total_pages = len(PdfReader(io.BytesIO(pdf_bytes)).pages)
-                scanned_pdf_pages = await asyncio.to_thread(count_scanned_pages, pdf_bytes)
+                pdf_reader, total_pages, scanned_pdf_pages = await asyncio.to_thread(inspect_pdf_once, pdf_bytes)
                 audit_total_pages = total_pages
                 if not PRODUCTION_AI_ENABLED and total_pages > 0 and scanned_pdf_pages >= total_pages:
+                    del pdf_reader
+                    gc.collect()
                     manual_hold = {
                         "status": "completed",
                         "delivery_status": "held",
@@ -2869,10 +3545,16 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     )
                     await tracker.append_status(client, "HOLD_TIER_B_MANUAL — scanned/image-only PDF requires manual review; no client draft created.")
                     return
+                if not pdf_reader.is_encrypted:
+                    validate_pdf_image_budgets(pdf_reader)
                 if PRODUCTION_AI_ENABLED:
-                    total_pages, chunks = await asyncio.to_thread(split_pdf_into_chunks, pdf_bytes, 20, 1)
+                    if total_pages == 0 or total_pages > MAX_PDF_PAGES:
+                        raise ValueError(f"PDFValidationError: PDF page count ({total_pages}) out of bounds (1-{MAX_PDF_PAGES}).")
+                    total_pages, chunks = await asyncio.to_thread(split_pdf_reader_into_chunks, pdf_reader, pdf_bytes, 20, 1)
                 else:
                     chunks = [(1, pdf_bytes)]
+                del pdf_reader
+                gc.collect()
             else:
                 total_pages = 0
                 scanned_pdf_pages = 0
@@ -2880,7 +3562,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 chunks = [(1, pdf_bytes)]
             chunk_count = len(chunks)
 
-            deterministic_track1 = (not PRODUCTION_AI_ENABLED) or job.source_format in {"csv", "xlsx"}
+            deterministic_track1 = (not PRODUCTION_AI_ENABLED) or job.source_format in {"csv", "xlsx", "xls", "docx"}
             if deterministic_track1:
                 stage = "DETERMINISTIC_EXTRACTION"
                 current_location = f"Parsing {job.source_format.upper()} locally; no external AI calls."
@@ -2892,7 +3574,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 current_location = f"Chunk 1 of {chunk_count}; preparing Gemini extraction."
                 await tracker.update(
                     client,
-                    f"🧠 <b>AI Extraction Started</b>\\nChunks: {chunk_count}\\nProvider: Gemini (NVIDIA removed; DeepSeek locked off)\\nStatus: extracting",
+                    f"🧠 <b>AI Extraction Started</b>\nChunks: {chunk_count}\nProvider: Gemini (DeepSeek locked off)\nStatus: extracting",
                     parse_mode="HTML",
                 )
                 sem = asyncio.Semaphore(CHUNK_CONCURRENCY)
@@ -2936,17 +3618,32 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             if chunk_errors or not chunk_results:
                 current_location = "; ".join(chunk_errors) or "No successful extraction chunk was returned."
                 raise RuntimeError(f"Aborted: {len(chunk_errors)}/{len(chunks)} PDF chunk(s) failed — {'; '.join(chunk_errors)}")
-            await tracker.update(client, f"🔎 <b>Extraction Complete</b>\\nChunks: {len(chunks)} | successful: {len(chunk_results)}\\nStatus: consolidating all door records", parse_mode="HTML")
+            await tracker.update(client, f"🔎 <b>Extraction Complete</b>\nChunks: {len(chunks)} | successful: {len(chunk_results)}\nStatus: consolidating all door records", parse_mode="HTML")
 
             models_used = sorted(models_used_set)
             first_chunk = chunk_results[0] if chunk_results else {}
-            end_client_name = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip()) or job.client_name
-            contractor_company = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip()) or job.client_name
-            site_name = extract_building_name(first_chunk.get("site_name"), job.building_name, job.email_text)
-            jurisdiction = extract_jurisdiction(job.email_text)
+            independent_census = first_chunk.get("census") if isinstance(first_chunk.get("census"), dict) else {}
+            fallback_client = "" if is_generic_client_handle(job.client_name) else str(job.client_name or "").strip()
+            end_client_name = scrub_pii_text(
+                re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("end_client_name") or "").strip())
+                or fallback_client
+                or "Not stated in survey"
+            )
+            contractor_company = scrub_pii_text(
+                re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", str(first_chunk.get("contractor_company") or "").strip())
+                or fallback_client
+                or "Not stated in survey"
+            )
+            site_name = scrub_pii_text(extract_building_name(
+                first_chunk.get("site_name"),
+                job.building_name,
+                job.email_text,
+                document_site_address=first_chunk.get("site_address"),
+            ))
+            jurisdiction = extract_jurisdiction(job.email_text, document_jurisdiction=first_chunk.get("jurisdiction"))
             extracted_survey_date = str(first_chunk.get("survey_date") or "").strip()
             report_generated_at = datetime.now(timezone.utc).strftime("%d %b %Y")
-            display_date = extracted_survey_date or report_generated_at
+            display_date = extracted_survey_date or "Not stated in survey"
             total_doors_declared = safe_int(first_chunk.get("total_doors_declared"), None)
             survey_standard = resolve_standard_label(first_chunk.get("survey_standard"))
             estimate_reference_standard = str(job.standard_version or first_chunk.get("survey_standard") or "").strip() or "Not stated"
@@ -2973,30 +3670,55 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             no_access_doors = scrub_pii(no_access_doors)
             not_inspected_doors = scrub_pii(not_inspected_doors)
             excluded_doors = scrub_pii(excluded_doors)
+
+            # Fetch authoritative customer rate card + confirmed profile BEFORE comparing email hints.
             customer_rate_rows, confirmed_profile = await fetch_customer_rate_card(client, job.customer_id)
-            customer_pricing = apply_customer_rate_cards(failed_doors, customer_rate_rows, job.customer_id)
+            try:
+                alias_rows, override_rows = await fetch_customer_aliases_and_overrides(client, job.customer_id)
+            except Exception:
+                alias_rows, override_rows = [], []
+            customer_pricing = apply_customer_rate_cards(
+                failed_doors,
+                customer_rate_rows,
+                job.customer_id,
+                alias_mappings=alias_rows,
+                contractor_sku_overrides=override_rows,
+            )
             pricing_rates_source = "profile_confirmed" if confirmed_profile else "missing"
-            commercial = {**commercial,
+
+            stage = "PARSE_EMAIL_RATES"
+            commercial, commercial_warnings = await extract_commercial_from_email(
+                client, job, provider_trail, confirmed_profile=confirmed_profile
+            )
+            commercial = {
+                **commercial,
                 "hourly_rate": confirmed_profile.get("hourly_rate") if confirmed_profile else None,
                 "material_markup": confirmed_profile.get("material_markup") if confirmed_profile else None,
                 "vat_rate": confirmed_profile.get("vat_rate") if confirmed_profile else None,
                 "setup_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None,
-                "site_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None}
-            if not customer_pricing["ready"]:
-                proc_warnings.append("One or more failed-door items are not covered by this customer's active, confirmed rate card; quote held.")
+                "site_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None,
+                "vat_treatment": job.vat_treatment or (confirmed_profile.get("vat_treatment") if confirmed_profile else None),
+                "cis_mentioned": bool(job.cis_mentioned),
+                "client_show_markup": bool(job.client_show_markup),
+            }
+            if failed_doors and not customer_pricing["ready"]:
+                proc_warnings.append("One or more remedial items are not covered by this customer's active, confirmed rate card — quote held.")
             if not confirmed_profile:
-                proc_warnings.append("No unique active, confirmed contractor profile exists for this customer; quote held.")
+                proc_warnings.append("No confirmed contractor rate profile is on file for this customer — quote held.")
             if (bool(job.is_trial)):
                 failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings = apply_trial_cap(
                     failed_doors, passed_doors, no_access_doors, not_inspected_doors, excluded_doors, proc_warnings, trial_orig_pages
                 )
             total_surveyed = len(failed_doors) + len(passed_doors) + len(no_access_doors) + len(not_inspected_doors) + len(excluded_doors)
 
+            # Independent pre-extraction census parity check (prevents silent door drops on large surveys).
+            census_total = safe_int(independent_census.get("independent_total"), None)
+            if not job.is_trial and census_total is not None and census_total != total_surveyed:
+                proc_warnings.append(
+                    f"HOLD_EXTRACTION_INCOMPLETE: Independent Door-ID census found {census_total} unique door(s) vs {total_surveyed} extracted — manual reconciliation required."
+                )
+
             if total_surveyed == 0:
-                # A deterministic parser can return zero confirmed rows while still
-                # detecting schedule markers, scanned pages, or ambiguous stacked rows.
-                # Preserve those diagnostics as a structured manual HOLD instead of
-                # converting the evidence into an opaque ZeroDoorsError crash.
                 if chunk_review_reasons:
                     diagnostic = "; ".join(str(reason) for reason in chunk_review_reasons)[:1800]
                     manual_hold = {
@@ -3030,7 +3752,17 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     return
                 raise ValueError("ZeroDoorsError: No fire door inspection records were found in the uploaded PDF.")
 
-            reasons = list(commercial_warnings) + list(proc_warnings) + chunk_review_reasons
+            if not PRODUCTION_AI_ENABLED and scanned_pdf_pages > 0:
+                proc_warnings.append(f"HOLD_OCR_REVIEW: {scanned_pdf_pages} image-only/scanned PDF page(s) require manual OCR review in Track 1.")
+            all_extracted_pre = failed_doors + passed_doors + no_access_doors + not_inspected_doors + excluded_doors
+            carried_parent_holds = _carry_forward_unresolved_holds(parent_row, job, confirmed_profile, all_extracted_pre)
+            reasons = (
+                [scrub_pii_text(str(w)) for w in attachment_warnings]
+                + [scrub_pii_text(str(w)) for w in commercial_warnings]
+                + [scrub_pii_text(str(w)) for w in proc_warnings]
+                + [scrub_pii_text(str(w)) for w in chunk_review_reasons]
+                + carried_parent_holds
+            )
             if chunk_errors:
                 reasons.append(f"Partial extraction failure ({len(chunk_errors)} chunk(s) failed): {'; '.join(chunk_errors)}")
 
@@ -3052,23 +3784,31 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 missing_time_ids = [d["door_id"] for d in failed_doors if not d["has_est_time"]]
                 if missing_time_ids:
                     reasons.append(
-                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) had no printed labour time (standard UK joinery mins applied — verify): {summarize_door_ids(missing_time_ids)}"
+                        f"{len(missing_time_ids)}/{len(failed_doors)} failed door(s) have no confirmed labour time — customer rate-card labour minutes required: {summarize_door_ids(missing_time_ids)}"
                     )
                 if unmapped_door_ids:
                     reasons.append(
-                        f"{len(unmapped_door_ids)} door(s) require manual trade pricing (£0.00 — QUOTE BLOCKED): {summarize_door_ids(unmapped_door_ids)}"
+                        f"{len(unmapped_door_ids)} door(s) require customer rate-card confirmation or manual trade quotation: {summarize_door_ids(unmapped_door_ids)}"
                     )
             if total_doors_declared is not None and total_surveyed != total_doors_declared:
-                reasons.append(f"Extracted {total_surveyed} door leaves vs {total_doors_declared} doorsets declared in survey (check double-door splits).")
+                reasons.append(f"Declared row count ({total_doors_declared}) differs from unique extracted doors ({total_surveyed}) — verify duplicate rows or double-door splits.")
             aggregate_totals = aggregate_failed_door_totals(failed_doors)
             total_labour_hrs = aggregate_totals["total_labour_hrs"]
-            total_base_mat = aggregate_totals["total_base_mat"]  # None when any commercial line is unresolved.
+            total_base_mat = aggregate_totals["total_base_mat"]
             missing_parts_total_ids = aggregate_totals["missing_parts_door_ids"]
             if missing_parts_total_ids:
                 reasons.append(
-                    f"{len(missing_parts_total_ids)} failed door(s) have unresolved material totals; quantity/rate review required."
+                    f"{len(missing_parts_total_ids)} failed door(s) have unresolved material totals; quantity and rate confirmation required."
                 )
 
+            no_remedials_required = (
+                total_surveyed > 0
+                and not failed_doors
+                and not excluded_doors
+                and not no_access_doors
+                and not not_inspected_doors
+                and not any("HOLD_EXTRACTION_INCOMPLETE" in r or "CONTRADICTION" in r for r in reasons)
+            )
             needs_review, reasons = shared_review_decision(
                 reasons, failed_doors, excluded_doors, total_doors_declared, total_surveyed, is_trial=(bool(job.is_trial)),
                 rates_source=pricing_rates_source, needs_review_hint=job.needs_review_hint,
@@ -3078,11 +3818,29 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 priced_quote = build_priced_quote(failed_doors, commercial) if pricing_rates_source == "profile_confirmed" and customer_pricing.get("ready") else None
             except (ValueError, InvalidOperation, TypeError):
                 priced_quote = None
-            quote_blocked_pre = bool(pricing_rates_source != "profile_confirmed" or not customer_pricing.get("ready") or not failed_doors or priced_quote is None or unmapped_door_ids or missing_parts_total_ids)
+            quote_blocked_pre = bool(
+                not no_remedials_required
+                and (
+                    pricing_rates_source != "profile_confirmed"
+                    or not customer_pricing.get("ready")
+                    or not failed_doors
+                    or priced_quote is None
+                    or unmapped_door_ids
+                    or missing_parts_total_ids
+                )
+            )
             pre_audit_hold_reasons = list(reasons)
-            if quote_blocked_pre: pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
-            if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"): pre_audit_hold_reasons.append("Explicit review or commercial hold.")
-            eligible_for_priced_pack = not job.is_trial and not quote_blocked_pre and priced_quote is not None and len(pre_audit_hold_reasons) == 0
+            if quote_blocked_pre:
+                pre_audit_hold_reasons.append("Customer-owned rate-card coverage or Decimal quote incomplete.")
+            if job.needs_review_hint or commercial.get("email_rate_mismatch") or commercial.get("overrun_hold"):
+                pre_audit_hold_reasons.append("Explicit review or commercial hold.")
+            eligible_for_priced_pack = (
+                not job.is_trial
+                and not no_remedials_required
+                and not quote_blocked_pre
+                and priced_quote is not None
+                and len(pre_audit_hold_reasons) == 0
+            )
 
             b_info = {
                 "contractor_company": contractor_company,
@@ -3095,10 +3853,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "survey_standard": survey_standard,
                 "pricing_basis": job.pricing_basis,
                 "hold_no_rate": (pricing_rates_source != "profile_confirmed" or not all(value is not None for value in (commercial.get("hourly_rate"), commercial.get("material_markup"), commercial.get("vat_rate")))),
+                "no_remedials_required": no_remedials_required,
+                "release_state": "NO_REMEDIALS_REQUIRED" if no_remedials_required else ("READY" if eligible_for_priced_pack else ("QUOTE_BLOCKED" if quote_blocked_pre else "HOLD")),
+                "census": independent_census,
                 "estimate_reference_standard": estimate_reference_standard,
                 "job_id": job.job_id,
                 "estimate_date": datetime.now(timezone.utc).strftime("%d %b %Y"),
                 "is_trial": (bool(job.is_trial)),
+                "client_show_markup": bool(job.client_show_markup),
                 "total_doors_surveyed": total_surveyed,
                 "total_doorsets_declared": total_doors_declared,
                 "passed_count": len(passed_doors),
@@ -3140,19 +3902,30 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             stage = "GENERATE_AND_UPLOAD_DELIVERABLES"
             current_location = "Generate and X-Ray both client outputs before upload."
-            xlsx_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_SCHEDULE"
-            pdf_suffix = "SAMPLE_PREVIEW" if bool(job.is_trial) else "CLIENT_TENDER_PACK"
-            xlsx_remote = f"{job.job_id}/{job.job_id}_{xlsx_suffix}_v1.xlsx"
-            pdf_remote = f"{job.job_id}/{job.job_id}_{pdf_suffix}_v1.pdf"
+            site_slug = make_site_slug(site_name)
+            short_ref = make_short_ref(job.job_id)
+            if bool(job.is_trial):
+                xlsx_fname = f"{job.job_id}_SAMPLE_PREVIEW_v1.xlsx"
+                pdf_fname = f"{job.job_id}_SAMPLE_PREVIEW_v1.pdf"
+            elif eligible_for_priced_pack:
+                xlsx_fname = f"{site_slug}_{short_ref}_CLIENT_TENDER_SCHEDULE_v1.xlsx"
+                pdf_fname = f"{site_slug}_{short_ref}_CLIENT_TENDER_PACK_v1.pdf"
+            else:
+                xlsx_fname = f"{site_slug}_{short_ref}_QS_REVIEW_SCHEDULE_v1.xlsx"
+                pdf_fname = f"{site_slug}_{short_ref}_QS_REVIEW_PACK_v1.pdf"
+            xlsx_remote = f"{job.job_id}/{xlsx_fname}"
+            pdf_remote = f"{job.job_id}/{pdf_fname}"
             with tempfile.TemporaryDirectory(prefix="firedoor_") as tmpdir:
-                xlsx_local = os.path.join(tmpdir, f"{job.job_id}_{xlsx_suffix}_v1.xlsx")
-                pdf_local = os.path.join(tmpdir, f"{job.job_id}_{pdf_suffix}_v1.pdf")
+                xlsx_local = os.path.join(tmpdir, xlsx_fname)
+                pdf_local = os.path.join(tmpdir, pdf_fname)
                 if eligible_for_priced_pack:
                     b_info["_priced_pack"] = True
-                    await asyncio.to_thread(generate_excel_pack, b_info, failed_doors, xlsx_local)
-                    with open(xlsx_local, "rb") as sf: b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
+                    b_info["release_state"] = "READY"
+                    await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
+                    with open(xlsx_local, "rb") as sf:
+                        b_info["output_xlsx_sha256"] = hashlib.sha256(sf.read()).hexdigest()
                     b_info["output_sha256"] = b_info["output_xlsx_sha256"]
-                    await asyncio.to_thread(generate_prework_pdf, b_info, failed_doors, pdf_local, client_schedule_sha256=b_info["output_xlsx_sha256"])
+                    await asyncio.to_thread(generate_client_tender_pack_pdf, b_info, pdf_local)
                     try:
                         xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
                     except Exception as audit_exc:
@@ -3161,8 +3934,17 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                         b_info["_priced_pack"] = False
                         b_info.pop("quote_totals", None)
                         b_info["needs_review"] = True
+                        b_info["release_state"] = "QUOTE_BLOCKED"
                         needs_review, quote_blocked, release_state = True, True, "QUOTE_BLOCKED"
+                        # Switch filenames strictly to QS_REVIEW_* when demoted from READY -> QUOTE_BLOCKED.
+                        xlsx_fname = f"{site_slug}_{short_ref}_QS_REVIEW_SCHEDULE_v1.xlsx"
+                        pdf_fname = f"{site_slug}_{short_ref}_QS_REVIEW_PACK_v1.pdf"
+                        xlsx_remote = f"{job.job_id}/{xlsx_fname}"
+                        pdf_remote = f"{job.job_id}/{pdf_fname}"
+                        xlsx_local = os.path.join(tmpdir, xlsx_fname)
+                        pdf_local = os.path.join(tmpdir, pdf_fname)
                         reasons = list(dict.fromkeys(pre_audit_hold_reasons + xray_result.get("review_reasons", []) + ["Priced pack failed X-Ray; priced files discarded."]))
+                        b_info["review_reasons"] = reasons
                         await asyncio.to_thread(generate_client_tender_schedule, b_info, xlsx_local)
                         with open(xlsx_local, "rb") as sf:
                             b_info["output_sha256"] = hashlib.sha256(sf.read()).hexdigest()
@@ -3185,11 +3967,19 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     xray_result = await asyncio.to_thread(run_track1_client_output_audit, xlsx_local, pdf_local, b_info, failed_doors, excluded_doors, commercial, provider_trail, audit_total_pages, scanned_pdf_pages)
                     quote_blocked = bool(quote_blocked_pre or xray_result.get("quote_blocked") or unmapped_door_ids or missing_parts_total_ids)
                     needs_review = bool(needs_review or xray_result.get("needs_review") or job.is_trial)
-                    release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review else "READY")
+                    release_state = "NO_REMEDIALS_REQUIRED" if (no_remedials_required and not quote_blocked and not needs_review) else ("QUOTE_BLOCKED" if quote_blocked else ("HOLD" if needs_review else "READY"))
+                    b_info["release_state"] = release_state
                 with open(pdf_local, "rb") as pf: b_info["output_pdf_sha256"] = hashlib.sha256(pf.read()).hexdigest()
                 with open(xlsx_local, "rb") as xf: b_info["output_xlsx_sha256"] = hashlib.sha256(xf.read()).hexdigest()
                 if not xray_result.get("integrity_pass"): raise RuntimeError("Pre-Draft X-Ray failed; upload and callback blocked.")
                 if release_state != "READY": b_info.pop("quote_totals", None)
+                email_draft_plain = generate_plain_text_email_draft(b_info, xlsx_fname, pdf_fname)
+                if release_state != "READY" and (
+                    "£" in email_draft_plain
+                    or re.search(r"(?i)\bGBP\s*\d", email_draft_plain)
+                    or re.search(r"(?i)\b(?:commercial\s+summary|total\s+payable|net\s+total|vat\s+charged)\b", email_draft_plain)
+                ):
+                    raise RuntimeError("HOLD/NO_REMEDIALS email draft leaked currency or pricing summary wording.")
 
                 stage = "UPLOAD_STORAGE"
                 current_location = "Uploading X-Ray-passed XLSX and PDF to Supabase deliverables storage."
@@ -3246,11 +4036,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             if xray_result is not None:
                 xray_summary = (
-                    f"{xray_result['risk']} — Job {job.job_id}\\n"
-                    f"Surveyed: {total_surveyed} | Failed: {len(failed_doors)} | Safety holds: {len(excluded_doors)}\\n"
-                    f"Unmapped / QUOTE BLOCKED: {xray_result['unmapped_count']}\\n"
-                    f"Integrity: Excel {'PASS' if xray_result['excel_integrity'] else 'FAIL'} | PDF {'PASS' if xray_result['pdf_integrity'] else 'FAIL'}\\n"
-                    f"Pages: {audit_total_pages} ({scanned_pdf_pages} scanned) | WPU {xray_result['wpu']} | Hybrid {xray_result['hybrid_multiplier']:.2f}x | estimated slots {xray_result['planned_slots']}\\n"
+                    f"{xray_result['risk']} — Job {job.job_id}\n"
+                    f"Surveyed: {total_surveyed} | Failed: {len(failed_doors)} | Safety holds: {len(excluded_doors)}\n"
+                    f"Unmapped / QUOTE BLOCKED: {xray_result['unmapped_count']}\n"
+                    f"Integrity: Excel {'PASS' if xray_result['excel_integrity'] else 'FAIL'} | PDF {'PASS' if xray_result['pdf_integrity'] else 'FAIL'}\n"
+                    f"Pages: {audit_total_pages} ({scanned_pdf_pages} scanned) | WPU {xray_result['wpu']} | Hybrid {xray_result['hybrid_multiplier']:.2f}x | estimated slots {xray_result['planned_slots']}\n"
                     f"Providers: {', '.join(models_used)}"
                 )
                 await tracker.publish_xray(client, xray_summary, xray_result["details"], reply_markup=preview_keyboard)
@@ -3261,7 +4051,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 or unmapped_door_ids or missing_parts_total_ids
             )
             delivery_hold = bool(quote_blocked or needs_review)
-            release_state = "QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY")
+            release_state = (
+                "NO_REMEDIALS_REQUIRED"
+                if (no_remedials_required and not quote_blocked and not needs_review)
+                else ("QUOTE_BLOCKED" if quote_blocked else ("HOLD" if delivery_hold else "READY"))
+            )
             completion_contract = {
                 "release_state": release_state,
                 "quote_blocked": quote_blocked,
@@ -3296,12 +4090,31 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             # A missing customer or Supabase lookup failure never blocks the job.
             customer_credit_balance = await fetch_customer_credit_balance(client, job.customer_id)
             customer_credit_status = credit_status_for_balance(customer_credit_balance)
+            should_charge_credit = bool(
+                release_state == "READY"
+                and not job.is_trial
+                and not b_info.get("no_remedials_required")
+                and revision_decision.get("charge_credit", True)
+            )
+            credit_dedupe_reason = (
+                "ready_billable" if should_charge_credit else (
+                    "hold_no_charge" if delivery_hold else (
+                        "trial_no_charge" if job.is_trial else (
+                            "no_remedials_no_charge" if b_info.get("no_remedials_required") else revision_decision.get("reason", "no_charge")
+                        )
+                    )
+                )
+            )
             callback_payload = {
                 "webhook_secret": WEBHOOK_SECRET,
                 "job_id": job.job_id,
+                "parent_job_id": job.parent_job_id,
+                "revision_of": job.parent_job_id if job.parent_job_id else None,
+                "charge_credit": should_charge_credit,
+                "credit_dedupe_reason": credit_dedupe_reason,
                 "customer_id": job.customer_id,
                 "credit_balance": customer_credit_balance,
-                "credit_required": CREDIT_REQUIRED_PER_JOB,
+                "credit_required": CREDIT_REQUIRED_PER_JOB if should_charge_credit else 0,
                 "credit_status": customer_credit_status,
                 "event_type": "delivery_success",
                 "status": "completed",
@@ -3331,6 +4144,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "email_rate_mismatch": commercial.get("email_rate_mismatch", False),
                 "xlsx_path": xlsx_remote,
                 "pdf_path": pdf_remote,
+                "email_draft_plain": email_draft_plain,
             }
             if release_state == "READY" and not job.is_trial and priced_quote is not None:
                 callback_payload.update({
@@ -3361,7 +4175,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             # At-most-once callback POST for READY and HOLD alike. Apps Script receives
             # release_state/quote_blocked/needs_review/reasons and must keep HOLD jobs
             # out of the normal client-ready draft path.
-            callback_payload["auto_send_enabled"] = False
+            callback_payload["auto_send_enabled"] = False if DRAFT_ONLY_MODE else False
             callback_payload["delivery_mode"] = "DRAFT_ONLY"
             try:
                 cb_ok, cb_code, cb_preview = await deliver_success_callback(
@@ -3459,7 +4273,10 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             permanent_db_failure = is_permanent_db_write_error(exc, stage)
             await persist_job_failure(client, job, stage, err_msg, permanent_db_failure)
         finally:
+            if raw_survey_downloaded:
+                await purge_raw_survey_object(client, server_pdf_path, job_id=job.job_id)
             await stop_job_heartbeat(job.job_id)
+            gc.collect()
 
 
 async def _execute_pipeline_locked(job: ProcessJobRequest):
@@ -3547,6 +4364,37 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/healthz")
+def healthz():
+    font_ok = BUNDLED_DEJAVU_FONT_PATH.is_file() or SYSTEM_DEJAVU_FONT_PATH.is_file()
+    font_source = (
+        "bundled" if BUNDLED_DEJAVU_FONT_PATH.is_file()
+        else ("system" if SYSTEM_DEJAVU_FONT_PATH.is_file() else "missing")
+    )
+    temp_ok = False
+    try:
+        with tempfile.NamedTemporaryFile(delete=True) as probe:
+            probe.write(b"ok")
+            probe.flush()
+        temp_ok = True
+    except OSError:
+        temp_ok = False
+    config_ok = bool(SUPABASE_URL and SUPABASE_SECRET_KEY and len(WEBHOOK_SECRET) >= 32)
+    ready = bool(font_ok and temp_ok)
+    payload = {
+        "status": "ok" if ready else "degraded",
+        "ready": ready,
+        "font_ok": font_ok,
+        "font_source": font_source,
+        "temp_dir_writable": temp_ok,
+        "config_present": config_ok,
+        "draft_only_mode": DRAFT_ONLY_MODE,
+        "zero_retention_purge": ZERO_RETENTION_PURGE,
+        "deepseek_enabled": DEEPSEEK_ENABLED,
+    }
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+
 @app.post("/api/v1/process-job", status_code=202)
 async def start_job(
     job: ProcessJobRequest,
@@ -3625,9 +4473,7 @@ def _redact_ops_text(value: object) -> str:
     text_value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text_value)
     text_value = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED_SECRET]", text_value)
     text_value = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED_JWT]", text_value)
-    text_value = re.sub(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b", "[REDACTED_EMAIL]", text_value)
-    text_value = re.sub(r"(?i)\b(?:GIR\s?0AA|(?:[A-PR-UWYZ][0-9][0-9A-HJKSTUW]?|[A-PR-UWYZ]{2}[0-9][0-9A-HJKSTUW]?)[ ]?[0-9][ABDEFGHJLNPQRSTUWXYZ]{2})\b", "[REDACTED_POSTCODE]", text_value)
-    text_value = re.sub(r"(?<!\w)(?:\+44\s?(?:\(0\)\s?)?|0)(?:7\d{3}|1\d{2,4}|2\d{1,2})[\s().-]*\d{3,4}[\s.-]*\d{3,4}(?!\w)", "[REDACTED_PHONE]", text_value)
+    text_value = scrub_pii_text(text_value)
     return text_value[:12000]
 
 
@@ -3743,7 +4589,7 @@ async def _ops_gemini_triage(client: httpx.AsyncClient, redacted_text: str) -> d
         json={
             "contents": [{"parts": [{"text": (
                 "Return JSON only with cause, owner_action, client_holding_note. "
-                "Triage this redacted UK B2B operations alert; do not infer identities.\\n"
+                "Triage this redacted UK B2B operations alert; do not infer identities.\n"
                 + redacted_text
             )}]}],
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 450, "responseMimeType": "application/json"},
@@ -3851,8 +4697,8 @@ async def emit_proactive_ops_alert(
             triage = _ops_tier1(event["event_code"])
             if triage is None:
                 redacted_prompt = _redact_ops_text(
-                    f"Event: {event['event_code']}\\nStage: {event['stage']}\\n"
-                    f"Severity: {event['severity']}\\nJob: {event['job_id'] or 'unknown'}\\n"
+                    f"Event: {event['event_code']}\nStage: {event['stage']}\n"
+                    f"Severity: {event['severity']}\nJob: {event['job_id'] or 'unknown'}\n"
                     f"Operational summary: {safe_summary}"
                 )
                 triage = await _ops_triage_unknown(client, redacted_prompt)

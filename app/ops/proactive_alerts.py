@@ -55,19 +55,29 @@ def format_grouped_alerts(incidents: Iterable[dict[str, Any]], sample_limit: int
 
 def format_gmail_triage(job: dict[str, Any], doors: Iterable[dict[str, Any]]) -> str:
     rows = [d for d in doors if isinstance(d, dict)]
+    status_up = str(job.get("pricing_status") or "").strip().upper()
+    pricing_ready = (
+        not job.get("quote_blocked")
+        and not any(tok in status_up for tok in ("QUOTE BLOCKED", "ON HOLD", "HOLD_NO_RATE", "HOLD_", "UNPRICED", "PENDING"))
+        and not (status_up == "HOLD")
+    )
     priced = []
-    for door in rows:
-        try:
-            amount = Decimal(str(door.get("amount_gbp", door.get("total_parts_gbp", "0"))))
-        except (InvalidOperation, ValueError):
-            continue
-        if amount.is_finite() and amount > 0:
-            priced.append((amount, str(door.get("door_id") or "Unknown"), door))
-    if priced:
+    if pricing_ready:
+        for door in rows:
+            raw_amt = door.get("amount_gbp", door.get("total_parts_gbp"))
+            if raw_amt in (None, "") or isinstance(raw_amt, bool):
+                continue
+            try:
+                amount = Decimal(str(raw_amt))
+            except (InvalidOperation, ValueError, TypeError):
+                continue
+            if amount.is_finite() and amount > 0:
+                priced.append((amount, str(door.get("door_id") or "Unknown"), door))
+    if pricing_ready and priced:
         amount, _id, door = sorted(priced, key=lambda x: (-x[0], x[1]))[0]
         spot = f"MANDATORY SPOT-CHECK — Door {door.get('door_id','Unknown')} | {door.get('rating','Unknown')} | £{amount.quantize(Decimal('0.01'))} | Source PDF page: {door.get('source_pdf_page_ref') or door.get('source_page') or 'Not recorded'}"
     else:
-        spot = "MANDATORY SPOT-CHECK — No priced remedial line found; resolve scope/pricing before sending."
+        spot = "MANDATORY SPOT-CHECK — No priced remedial line released; resolve scope/pricing before sending."
     bullets = [
         f"• Job: {scrub_text(str(job.get('job_ref') or 'Not recorded'))} — {scrub_text(str(job.get('site_ref') or 'site not recorded'))}",
         f"• Scope: {len(rows)} door record(s) supplied for owner review.",
@@ -90,17 +100,32 @@ def build_day7_deletion_certificate(job_ref: str, deleted_at_utc: datetime | str
     return _bounded("DAY-7 ACTIVE-ARTIFACT DELETION CONFIRMATION\n"
         f"Job Ref: {scrub_text(str(job_ref))}\nDeletion timestamp (UTC): {timestamp}\n"
         "Deleted active artifacts: " + ", ".join(artifacts) + "\nBackup/log scope: " + backup)
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        d = Decimal(str(val))
+        return int(d) if d.is_finite() and d >= 0 and d == d.to_integral_value() else 0
+    except (InvalidOperation, ValueError, TypeError):
+        return 0
+
 def _metric(label: str, metric: dict[str, Any]) -> str:
-    sample = int(metric.get("sample_size", 0) or 0)
-    if sample <= 0:
-        value = UNAVAILABLE
-    elif "value" in metric:
-        value = f"{Decimal(str(metric['value'])):.1f}%"
-    elif "numerator" in metric and "denominator" in metric:
-        denominator = Decimal(str(metric["denominator"]))
-        value = UNAVAILABLE if denominator <= 0 else f"{Decimal(str(metric['numerator']))/denominator*100:.1f}%"
-    else:
-        value = UNAVAILABLE
+    sample = _safe_nonneg_int(metric.get("sample_size", 0))
+    value = UNAVAILABLE
+    if sample > 0:
+        try:
+            if "value" in metric and not isinstance(metric["value"], bool):
+                d_val = Decimal(str(metric["value"]))
+                if d_val.is_finite():
+                    value = f"{d_val:.1f}%"
+            elif "numerator" in metric and "denominator" in metric:
+                num = Decimal(str(metric["numerator"]))
+                den = Decimal(str(metric["denominator"]))
+                if num.is_finite() and den.is_finite() and den > 0:
+                    value = f"{num/den*100:.1f}%"
+        except (InvalidOperation, ValueError, TypeError):
+            value = UNAVAILABLE
     return f"{label}: {value} (n={sample})"
 
 def format_weekly_scoreboard(metrics: dict[str, dict[str, Any]]) -> str:
@@ -110,14 +135,16 @@ def format_weekly_scoreboard(metrics: dict[str, dict[str, Any]]) -> str:
     for key,label in labels:
         lines.append(_metric(label, metrics.get(key) or {}))
     repeat = metrics.get("repeat_incident_count") or {}
-    n = int(repeat.get("sample_size",0) or 0)
-    value = str(int(repeat.get("count",0))) if n > 0 else UNAVAILABLE
+    n = _safe_nonneg_int(repeat.get("sample_size", 0))
+    value = str(_safe_nonneg_int(repeat.get("count", 0))) if n > 0 else UNAVAILABLE
     lines.append(f"Repeat Incident Count: {value} (n={n})")
     return _bounded("\n".join(lines))
 
 def evaluate_door_pool_overrun(surveyed_doors: int, reserved_doors: int,
         overrun_approval_ref: str | None = None) -> dict[str, Any]:
     """Policy helper only; does not replace the authoritative credit/capture guard."""
+    if isinstance(surveyed_doors, bool) or isinstance(reserved_doors, bool):
+        raise ValueError("Door counts must be non-negative integers")
     if surveyed_doors < 0 or reserved_doors < 0:
         raise ValueError("Door counts cannot be negative")
     excess = max(0, surveyed_doors-reserved_doors)

@@ -135,7 +135,7 @@ def test_unmapped_proposed_action_survives_client_files(tmp_path):
     values = [str(c.value or "") for row in wb["Client_Tender_Schedule"].iter_rows() for c in row]
     assert any(action in value for value in values)
     wb.close()
-    assert action in " ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
+    assert action in " ".join(" ".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages).split())
 
 
 def test_scope_only_excluded_door_has_no_safety_quarantine_reason():
