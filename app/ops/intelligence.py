@@ -253,7 +253,8 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
         legacy_params.pop("status", None)
         legacy_params["or"] = (
             f"(and(status.eq.processing,updated_at.lt.{stale_before}),"
-            f"and(status.eq.completed,draft_created_at.is.null,updated_at.lt.{draft_before}))"
+            f"and(status.eq.completed,draft_created_at.is.null,updated_at.lt.{draft_before},"
+            f"or(delivery_status.is.null,delivery_status.neq.held)))"
         )
     if sub == "job" and argument:
         legacy_params["job_id"] = f"eq.{argument}"
@@ -273,8 +274,31 @@ async def _query_jobs(client, sub: str, argument: str = "") -> list[dict]:
             raise RuntimeError("Overrun jobs could not be read") from survey_error
         return survey_rows
     if sub == "stuck":
-        combined = {str(row.get("job_id")): row for row in survey_rows if row.get("job_id")}
-        combined.update({str(row.get("job_id")): row for row in legacy_rows if row.get("job_id")})
+        terminal_hold_states = {
+            "HOLD_TIER_B_MANUAL",
+            "HOLD_MISSING_ATTACHMENT",
+            "HOLD_MALFORMED_ATTACHMENT_META",
+            "HOLD_OCR_REVIEW",
+        }
+
+        def _is_terminal_hold(row: dict) -> bool:
+            status_val = str(row.get("status") or "").strip().lower()
+            deliv_val = str(row.get("delivery_status") or "").strip().lower()
+            rel_val = str(row.get("release_state") or "").strip().upper()
+            if status_val == "completed" and (deliv_val == "held" or rel_val in terminal_hold_states):
+                return True
+            return False
+
+        combined = {
+            str(row.get("job_id")): row
+            for row in survey_rows
+            if row.get("job_id") and not _is_terminal_hold(row)
+        }
+        combined.update({
+            str(row.get("job_id")): row
+            for row in legacy_rows
+            if row.get("job_id") and not _is_terminal_hold(row)
+        })
         return list(combined.values())
     if survey_error is not None and not legacy_rows:
         raise RuntimeError("survey_jobs read failed") from survey_error
