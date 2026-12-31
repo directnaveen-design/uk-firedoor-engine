@@ -215,6 +215,43 @@ _VAGUE_QTY_RE = re.compile(
 )
 _RANGE_QTY_RE = re.compile(r"\d+\s*(?:x\s*)?(?:[-–—/]|to)\s*\d+", re.I)
 _DECIMAL_QTY_RE = re.compile(r"\d+\.\d+")
+_EXPLICIT_METRIC_DIMENSION_RE = re.compile(r"(?:<=|>=|<|>)?\s*\d+\.\d+\s*(?:mm|cm|m)\b", re.I)
+_METRIC_LENGTH_COUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9.,/\-+])(?P<count>\d+)\s*x\s*(?P<length>\d+(?:\.\d+)?)\s*m\s+(?P<unit>lengths?)\b",
+    re.I,
+)
+_OUTER_SET_WRAPPER_RE = re.compile(r"\b1\s*x\s+(?:single|double)[-\s]*leaf\b.{0,100}?\bset\b", re.I)
+_CO_OCCURRING_ITEM_RE = re.compile(
+    r"(?i)\b(?:closers?|hinges?|packs?|units?|doors?|sets?|pairs?|items?|rolls?|sheets?)\b"
+)
+
+
+def _strip_explicit_metric_dimensions(value: str) -> str:
+    """Remove explicit metric gap/length measurements (e.g. 11.5mm, <=3.0mm, 5.2m) before decimal qty checks."""
+    return _EXPLICIT_METRIC_DIMENSION_RE.sub(" ", str(value or ""))
+
+
+def _explicit_metric_length_quantity(clause: str) -> int | None:
+    """Extract unambiguous integer count from a single '<N>x <L>m length(s)' trade-length clause."""
+    text = str(clause or "")
+    matches = list(_METRIC_LENGTH_COUNT_RE.finditer(text))
+    if len(matches) != 1:
+        return None
+    if re.search(r"(?i)\b(?:each|per\s+door)\b", text):
+        return None
+    qty = int(matches[0].group("count"))
+    if qty <= 0:
+        return None
+    residual = text[:matches[0].start()] + " " + text[matches[0].end():]
+    residual = _strip_explicit_metric_dimensions(re.sub(r"£\s*\d+\.\d+", "", residual))
+    residual = _OUTER_SET_WRAPPER_RE.sub(" ", residual)
+    if re.search(r"\b\d+\s*x\b", residual, re.I):
+        return None
+    if _CO_OCCURRING_ITEM_RE.search(residual):
+        return None
+    if _DECIMAL_QTY_RE.search(residual) or _VAGUE_QTY_RE.search(residual):
+        return None
+    return qty
 
 
 _STANDARD_POWER_RANGE_RE = re.compile(
@@ -230,7 +267,7 @@ def _clause_has_ambiguous_qty(clause: str) -> bool:
         return True
     if _VAGUE_QTY_RE.search(clause):
         return True
-    cleaned = _STANDARD_POWER_RANGE_RE.sub(" ", clause)
+    cleaned = _STANDARD_POWER_RANGE_RE.sub(" ", _strip_explicit_metric_dimensions(clause))
     if _RANGE_QTY_RE.search(cleaned):
         return True
     return False
@@ -263,7 +300,7 @@ def _explicit_action_quantity(action: str) -> int | None:
     candidates: list[int] = []
     for match in re.finditer(r"\(\s*(?<![\d.,/\-+])(\d+)\s+(?:sets?|units?|doorsets?|lengths?|pairs?|items?)\s*\)", text, re.I):
         candidates.append(int(match.group(1)))
-    for match in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z])", text, re.I):
+    for match in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z'\"\u2018\u201c])", text, re.I):
         candidates.append(int(match.group(1)))
     if not candidates or any(value <= 0 for value in candidates):
         return None
@@ -294,12 +331,19 @@ def _clause_qty_and_unit(clause: str) -> tuple[int | None, str]:
     if _clause_has_ambiguous_qty(clause):
         return None, "Item"
     # Reject clauses mentioning decimal quantities like "1.5 packs" or "0.5 unit"
-    if _DECIMAL_QTY_RE.search(re.sub(r"£\s*\d+\.\d+", "", clause)):
+    # while ignoring explicit metric gap/length dimensions like "11.5mm", "<=3.0mm", "5.2m".
+    dim_stripped = _strip_explicit_metric_dimensions(re.sub(r"£\s*\d+\.\d+", "", clause))
+    if _DECIMAL_QTY_RE.search(dim_stripped):
         return None, "Item"
+    if _METRIC_LENGTH_COUNT_RE.search(clause):
+        metric_qty = _explicit_metric_length_quantity(clause)
+        if metric_qty is None:
+            return None, "Item"
+        return metric_qty, "Length"
     qty_candidates: list[tuple[int, str]] = []
     for m in re.finditer(r"\(\s*(?<![\d.,/\-+])(\d+)\s+(sets?|units?|doorsets?|lengths?|pairs?|items?)\s*\)", clause, re.I):
         qty_candidates.append((int(m.group(1)), _UNIT_CANON.get(m.group(2).lower(), "Unit")))
-    for m in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z])", clause, re.I):
+    for m in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z'\"\u2018\u201c])", clause, re.I):
         qty_candidates.append((int(m.group(1)), "Unit"))
     for m in _UNIT_QTY_RE.finditer(clause):
         qty_candidates.append((int(m.group(1)), _UNIT_CANON.get(m.group(2).lower(), "Unit")))
@@ -326,20 +370,30 @@ def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
     if not clauses:
         return []
     if len(clauses) == 1:
-        qty = _explicit_action_quantity(clauses[0])
+        c0 = clauses[0]
+        qty, unit = _clause_qty_and_unit(c0)
         if qty is None:
-            qty, _unit = _clause_qty_and_unit(clauses[0])
-        return [{
+            dim_stripped = _strip_explicit_metric_dimensions(re.sub(r"£\s*\d+\.\d+", "", c0))
+            if (
+                not _clause_has_ambiguous_qty(c0)
+                and not _DECIMAL_QTY_RE.search(dim_stripped)
+                and not _METRIC_LENGTH_COUNT_RE.search(c0)
+            ):
+                qty = _explicit_action_quantity(c0)
+        entry: dict[str, Any] = {
             "part_code": "UNMAPPED",
-            "part_needed": clauses[0],
-            "custom_description": clauses[0],
+            "part_needed": c0,
+            "custom_description": c0,
             "qty": qty,
-        }]
+        }
+        if unit == "Length" and _METRIC_LENGTH_COUNT_RE.search(c0):
+            entry["unit"] = unit
+        return [entry]
 
     items: list[dict[str, Any]] = []
     for clause in clauses:
         qty, unit = _clause_qty_and_unit(clause)
-        entry: dict[str, Any] = {
+        entry = {
             "part_code": "UNMAPPED",
             "part_needed": clause,
             "custom_description": clause,

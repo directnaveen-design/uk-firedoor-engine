@@ -282,3 +282,62 @@ def test_survey_standard_recognises_bs_8214_slash_bs_9999():
     doc.build(story)
     result = parse_pdf_bytes(output.getvalue())
     assert result["survey_standard"] == "BS 8214/BS 9999"
+
+
+def test_metric_length_counts_and_quoted_signs_extract_exact_qty():
+    from app.engine.deterministic_parser import _split_action_items
+
+    single = _split_action_items(
+        "Supply and fit 1x 5.2m single-leaf perimeter set (3x 2.1m lengths) "
+        "of 15x4mm combined intumescent & brush smoke seal."
+    )
+    assert len(single) == 1
+    assert single[0]["qty"] == 3
+    assert single[0]["unit"] == "Length"
+
+    dbl = _split_action_items(
+        "Renew 1x double-leaf perimeter & meeting stile set (8.4m / 4x 2.1m lengths) "
+        "of 20x4mm combined intumescent & brush smoke seal."
+    )
+    assert len(dbl) == 1
+    assert dbl[0]["qty"] == 4
+    assert dbl[0]["unit"] == "Length"
+
+    sign1 = _split_action_items(
+        "Supply and fix 1x 'Fire Door Keep Locked' BS EN ISO 7010 mandatory circular sign (76mm dia, rigid PVC)."
+    )
+    assert sign1[0]["qty"] == 1
+
+    sign2 = _split_action_items(
+        "Supply and fix 2x \u2018Fire Door Keep Shut\u2019 BS EN ISO 7010 circular signs (76mm dia) to both faces."
+    )
+    assert sign2[0]["qty"] == 2
+
+    drop = _split_action_items(
+        "Supply and fit 1x Lorient LAS8001si automatic drop-down acoustic/smoke seal (915mm) to close 11.5mm threshold gap."
+    )
+    assert drop[0]["qty"] == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "Supply 1.5 packs of intumescent strips",
+        "Replace 0.5 unit closer",
+        "Install 2x 5.2m perimeter strips",
+        "Install 3x 2.1m lengths each",
+        "Install 3x 2.1m lengths per door",
+        "Replace 2 units and install 3x 2.1m lengths",
+        "Install approximately 3 lengths of strip",
+        "Install 2-3 lengths of strip",
+        "Install 1.5 lengths of strip",
+    ],
+)
+def test_ambiguous_fractional_and_mixed_qty_clauses_fail_closed(clause):
+    from app.engine.deterministic_parser import _clause_qty_and_unit, _split_action_items
+
+    qty, _unit = _clause_qty_and_unit(clause)
+    assert qty is None
+    items = _split_action_items(clause)
+    assert len(items) == 1
+    assert items[0]["qty"] is None
