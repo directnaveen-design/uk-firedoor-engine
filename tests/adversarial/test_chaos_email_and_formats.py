@@ -243,12 +243,13 @@ def test_bolster_photo_heavy_door_card_pdf_is_mixed_not_scanned_hold():
     c.save()
 
     parsed = parse_pdf_bytes(buf.getvalue())
-    assert parsed["page_classifications"] == ["MIXED", "MIXED"]
+    assert parsed["page_classifications"] == ["MIXED"] * 2
     assert parsed["scanned_pages"] == 0
     assert len(parsed["doors"]) == 2
     assert [d["door_id"] for d in parsed["doors"]] == ["FD-01", "FD-02"]
-    assert parsed["release_state"] == "HOLD_TIER_B_MANUAL"
-    assert any("MIXED_PAGE_LARGE_IMAGE_REVIEW" in r for r in parsed["_review_reasons"])
+    assert parsed["release_state"] == "READY"
+    assert not any("MIXED_PAGE_LARGE_IMAGE_REVIEW" in r for r in parsed["_review_reasons"])
+    assert any("EVIDENCE_PHOTOS_PRESENT" in w for w in parsed["advisory_warnings"])
 
 
 def test_stacked_pdf_rows_across_page_break_stitch_cleanly():
