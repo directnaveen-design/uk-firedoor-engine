@@ -2210,9 +2210,82 @@ def distribute_qty(total_qty: int, count: int) -> tuple[list[int], bool]:
     return [total_qty] + [0] * (count - 1), True
 
 
+def _catalogue_code_from_description(
+    description: str,
+    qty: int,
+    door_rating: str | None = None,
+) -> str | None:
+    """Resolve strictly unambiguous catalogue SKUs from verified remedial descriptions; never guess."""
+    if not description or not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
+        return None
+    text = str(description).strip().lower()
+    if not text:
+        return None
+    if re.search(r"\b(?:each|per\s+door)\b", text):
+        return None
+
+    profiles = {
+        (float(a), float(b))
+        for a, b in re.findall(r"(?<!\d)(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)\s*mm\b", text)
+    }
+    if len(profiles) > 1:
+        return None
+
+    lengths = {float(x) for x in re.findall(r"(?<!\d)(\d+(?:\.\d+)?)\s*m\b", text)}
+    if len(lengths) > 1 and lengths not in ({2.1, 5.2}, {2.1, 8.4}):
+        return None
+
+    rating_text = f"{text} {str(door_rating or '').strip().lower()}"
+    has_fd30 = bool(re.search(r"\b(?:fd|ei)\s*30s?\b", rating_text))
+    has_fd60 = bool(re.search(r"\b(?:fd|ei)\s*60s?\b", rating_text))
+    has_fd20 = bool(re.search(r"\b(?:fd|ei)\s*20s?\b", rating_text))
+    has_fd90_120 = bool(re.search(r"\b(?:fd|ei)\s*(?:90|120)s?\b", rating_text))
+
+    if (
+        "keep locked" in text
+        and "rigid pvc" in text
+        and "photoluminescent" not in text
+        and "SIGN_KEEP_LOCKED_PVC" in PARTS_CATALOG
+    ):
+        return "SIGN_KEEP_LOCKED_PVC"
+
+    if (
+        profiles == {(15.0, 4.0)}
+        and "intumescent" in text
+        and "smoke" in text
+        and "brush" in text
+        and "combined" in text
+        and 2.1 in lengths
+        and "length" in text
+        and has_fd30
+        and not has_fd60
+        and not has_fd90_120
+        and "INTUM_STRIP_15X4_SMOKE_2100" in PARTS_CATALOG
+    ):
+        return "INTUM_STRIP_15X4_SMOKE_2100"
+
+    if (
+        profiles == {(20.0, 4.0)}
+        and "intumescent" in text
+        and "smoke" in text
+        and "brush" in text
+        and "combined" in text
+        and 2.1 in lengths
+        and "length" in text
+        and has_fd60
+        and not has_fd30
+        and not has_fd20
+        and "INTUM_STRIP_20X4_2100" in PARTS_CATALOG
+    ):
+        return "INTUM_STRIP_20X4_2100"
+
+    return None
+
+
 def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict], bool, bool]:
     """Never discard malformed candidate materials or co-occurring non-doorset lines; return blocking UNMAPPED rows."""
     raw_mats = d.get("materials")
+    door_rating = d.get("fire_rating") or d.get("rating")
     has_raw = (
         (isinstance(raw_mats, list) and bool(raw_mats))
         or (raw_mats is not None and not isinstance(raw_mats, list))
@@ -2256,6 +2329,10 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                     entry["unit"] = item_unit
                 items.append(entry)
             else:
+                if code == "UNMAPPED":
+                    resolved = _catalogue_code_from_description(desc, qty, door_rating)
+                    if resolved:
+                        code = resolved
                 entry = {"part_code": code, "qty": qty, "part_needed": desc, "custom_description": desc}
                 if item_unit:
                     entry["unit"] = item_unit
@@ -2275,6 +2352,10 @@ def normalize_raw_materials(d: dict, client_supplied: bool) -> tuple[list[dict],
                 items.append({"part_code":"UNMAPPED","qty":None,
                               "part_needed":desc, "custom_description":desc})
             else:
+                if code == "UNMAPPED":
+                    resolved = _catalogue_code_from_description(desc, qty, door_rating)
+                    if resolved:
+                        code = resolved
                 items.append({"part_code":code,"qty":qty,
                               "part_needed":desc, "custom_description":desc})
     # Full doorset replacement supersedes loose leaf-repair hinge pads only; never drop dampers/glazing/UNMAPPED.
