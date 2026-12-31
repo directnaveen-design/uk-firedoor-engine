@@ -243,7 +243,9 @@ def catalog_prompt_summary() -> str:
         "NOTE: Prefer 2.1m trade length strips (INTUM_STRIP_*_2100) over per-metre SKUs, and use HINGE_GRADE13_EACH for odd hinge counts (e.g., 3 hinges)."
     ]
     for code, item in PARTS_CATALOG.items():
+        price = item.get("unit_price_gbp")
+        price_label = f"£{price:.2f}" if isinstance(price, (int, float)) and not isinstance(price, bool) else "customer rate card required"
         lines.append(
-            f"- {code}: {item['description']} (Unit: {item['unit']}, £{item['unit_price_gbp']:.2f})"
+            f"- {code}: {item['description']} (Unit: {item['unit']}, {price_label})"
         )
     return "\n".join(lines)

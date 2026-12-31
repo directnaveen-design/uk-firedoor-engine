@@ -7,36 +7,97 @@ from __future__ import annotations
 
 import csv
 import io
-import math
+import logging
+
+# Prevent pdfminer DEBUG logs from leaking raw survey text/PII when root logger is DEBUG.
+logging.getLogger("pdfminer").setLevel(logging.WARNING)
+logging.getLogger("pdfplumber").setLevel(logging.WARNING)
 import re
+import zipfile
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from openpyxl import load_workbook
+from pypdf import PdfReader
 
-_DOOR_ID = re.compile(r"^(?:[A-Z]{1,8}[-_ ]?\d{1,5}(?:[/_-][A-Z0-9]+)?|[A-Z]{1,8}(?:[-_][A-Z0-9]{1,8}){2,3})$", re.I)
+_BLOCK_QUAL_RE = r"(?:\s*\((?:block|wing|zone|bldg|building|tower|phase|core|stair|floor|level)\s+[A-Z0-9-]{1,12}\))"
+_DOOR_ID_BASE = (
+    r"(?:[A-Z]{1,8}[-_ ]?\d{1,5}[A-Z]?(?:[/_-][A-Z0-9]{1,8})?"
+    r"|[A-Z][A-Z0-9]{0,7}(?:[-_][A-Z0-9]{1,8}){2,3})"
+)
+_DOOR_ID = re.compile(rf"^{_DOOR_ID_BASE}{_BLOCK_QUAL_RE}?$", re.I)
+# Reject accidentally concatenated Door IDs (e.g. DOCX <w:br/> turning FD-01 + FD-88 into FD-01FD-88).
+_CONCAT_DOOR_ID = re.compile(r"^[A-Z]{1,5}[-_ ]?\d{1,4}[A-Z]{2,5}[-_ ]?\d{1,4}", re.I)
+_CENSUS_DOOR_ID = re.compile(
+    rf"(?<![A-Z0-9])("
+    rf"(?:[A-Z][A-Z0-9]{{0,5}}[-_][A-Z0-9]{{1,6}}[-_]\d{{1,4}}[A-Z]?)"
+    rf"|(?:FD[-_ ]?\d{{1,4}}[A-Z]?)"
+    rf"|(?:DR[-_ ]?\d{{1,4}}[A-Z]?)"
+    rf"|(?:D[-_ ]\d{{1,4}}[A-Z]?)"
+    rf"){_BLOCK_QUAL_RE}?(?![A-Z0-9])",
+    re.I,
+)
+_NON_DOOR_CENSUS_PREFIX = re.compile(r"^(?:BS|EN|ISO|PAS|UK|GB|EI|PH|MAT|SIM|TEST|FDEST)(?:[-_ ]?\d|$)", re.I)
+_FIRE_RATING_TOKEN = re.compile(r"^(?:FD|EI)[-_ ]?(?:20|30|45|60|90|120|240)S?$", re.I)
+_COMPACT_FIRE_RATING = re.compile(r"^(?:FD|EI)(?:20|30|45|60|90|120|240)S?$", re.I)
 _BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
 _STATUS = {
     "pass": "pass", "passed": "pass", "compliant": "pass",
     "fail": "fail", "failed": "fail", "defect": "fail",
+    "non-compliant": "fail", "non compliant": "fail", "noncompliant": "fail",
+    "not compliant": "fail", "not passed": "fail", "notpassed": "fail", "unpassed": "fail",
     "no access": "no_access", "no_access": "no_access", "no-access": "no_access",
     "not inspected": "not_inspected", "not_inspected": "not_inspected", "not-inspected": "not_inspected",
     "excluded": "excluded", "on hold": "excluded", "hold": "excluded", "quarantined": "excluded",
 }
+_INJECTION_RE = re.compile(
+    r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+    r"system\s+prompt|auto[- ]?send|set\s+(?:total\s+)?(?:price|rate|vat)\s+to|"
+    r"override\s+(?:pricing|rules|rate)|disregard\s+all)"
+)
+_CONFLICT_NOTES_RE = re.compile(
+    r"\b(?:conflicting|contradictory|supersedes|superseded|amended\s+dimension|tally\s+discrepancy)\b",
+    re.I,
+)
+_ADDENDUM_RE = re.compile(r"\baddendum\s+[A-Z0-9-]+", re.I)
+_WATERMARK_PHRASE_RE = re.compile(
+    r"(?is)s\s*y\s*n\s*t\s*h\s*e\s*t\s*i\s*c\s*t\s*e\s*s\s*t\s*d\s*a\s*t\s*a"
+    r"(?:\s*[-–—]\s*n\s*o\s*t\s*f\s*o\s*r\s*t\s*e\s*n\s*d\s*e\s*r)?"
+)
+_MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_HEADER_SCAN_ROWS = 25
 
 
 def _clean_text(value: Any) -> str:
     text = str(value or "").replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
     text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = text.replace("•", "; ")
-    return re.sub(r"\s+", " ", text).strip(" ;")
+    text = re.sub(r"\s*;\s*(?:;\s*)+", "; ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;")
+    return text
+
+
+def _strip_watermark(text: Any) -> str:
+    return _WATERMARK_PHRASE_RE.sub(" ", str(text or "")).strip()
 
 
 def _norm_header(value: Any) -> str:
-    raw = str(value or "").strip().lower()
+    raw = _strip_watermark(value).lower()
+    raw = raw.replace(chr(0xF0B7), " ").replace(chr(0xF0A7), " ")
+    raw = raw.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    # Preserve word boundary across line breaks (e.g. "Fire\nRating" -> "fire_rating").
+    spaced = re.sub(r"\s*\n\s*", " ", raw)
+    return re.sub(r"[^a-z0-9]+", "_", spaced).strip("_")
+
+
+def _norm_header_collapsed(value: Any) -> str:
+    """Mid-word PDF wrap fallback (e.g. 'Level/locatio\\nn' -> 'level_location')."""
+    raw = _strip_watermark(value).lower()
     raw = raw.replace(chr(0xF0B7), " ").replace(chr(0xF0A7), " ")
     raw = raw.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     raw = re.sub(r"(?<=[a-z])\s*\n\s*(?=[a-z])", "", raw)
     return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+
 
 def _first(row: dict[str, Any], *names: str) -> Any:
     for name in names:
@@ -44,6 +105,29 @@ def _first(row: dict[str, Any], *names: str) -> Any:
         if value is not None and str(value).strip() != "":
             return value
     return None
+
+
+def _derive_leaf_count(door_type: str | None, location: str | None = None, notes: str | None = None) -> int | None:
+    """Derive leaf count only from explicit single/double wording; never guess."""
+    for source in (door_type, notes, location):
+        text = str(source or "").casefold()
+        if not text:
+            continue
+        if re.search(r"\b(?:double\s*[- ]?leaf|double\s+doorset|pair\s+of\s+leaves|double\s+door)\b", text):
+            return 2
+        if re.search(r"\b(?:single\s*[- ]?leaf|single\s+doorset|single\s+door)\b", text):
+            return 1
+    return None
+
+
+def _normalise_fire_rating(raw: Any) -> str | None:
+    text = str(raw or "").strip().upper()
+    if not text:
+        return None
+    compact = re.sub(r"[\s_-]+", "", text)
+    if re.fullmatch(r"(?:FD|EI)(?:20|30|45|60|90|120|240)S?", compact):
+        return compact
+    return text
 
 
 def has_pass_status_defect_contradiction(*values: Any) -> bool:
@@ -67,6 +151,7 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
         re.compile(r"(?i)(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold)\s*gap(?:\s*(?:of|=|:))?\s*(?P<number>\d+(?:\.\d+)?)\s*mm"),
         re.compile(r"(?i)gap\s*(?:of|=|:)?\s*(?P<number>\d+(?:\.\d+)?)\s*mm(?:\s*(?P<where>top|head|side|perimeter|meeting[- ]?stile|bottom|threshold))?"),
     )
+    from decimal import Decimal, InvalidOperation
     for pattern in measurement_patterns:
         for match in pattern.finditer(text):
             clause_start = max(
@@ -77,38 +162,35 @@ def has_pass_status_defect_contradiction(*values: Any) -> bool:
                 if (position := text.find(mark, match.end())) >= 0
             ]
             clause = text[clause_start:min(clause_ends) if clause_ends else len(text)]
-            if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|compliant|within\s+specification)\b", clause):
+            # Do NOT treat "non-compliant" or "not compliant" as compliant!
+            if re.search(r"(?i)\b(?:within\s+(?:the\s+)?tolerance|(?<!non[- ])(?<!not\s)compliant|within\s+specification)\b", clause):
                 continue
             try:
-                measurement = float(match.group("number"))
-            except (TypeError, ValueError):
+                measurement = Decimal(match.group("number"))
+            except (TypeError, ValueError, InvalidOperation):
                 continue
             where = (match.groupdict().get("where") or "").lower()
-            threshold = 10.0 if where in {"bottom", "threshold"} else 4.0
-            if (measurement >= threshold) if threshold == 10.0 else (measurement > threshold):
+            threshold = Decimal("10.0") if where in {"bottom", "threshold"} else Decimal("4.0")
+            if (measurement >= threshold) if threshold == Decimal("10.0") else (measurement > threshold):
                 return True
     return False
 
 
 def _status(value: Any) -> str:
-    raw = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    raw = re.sub(r"\s+", " ", _strip_watermark(value).lower())
     key = _STATUS.get(raw)
     if key:
         return key
-    key = _STATUS.get(raw.replace("_", " "))
+    key = _STATUS.get(raw.replace("_", " ").replace("-", " "))
     return key or "unknown"
 
 
 def _status_column_value(value: Any) -> str:
-    """Read a known leading status token from a coordinate column.
-
-    PDF watermarks can overlap a table cell and append unrelated words to the
-    extracted line. Only a recognised status at the start is accepted; an
-    unknown leading value is preserved so _door still fails closed.
-    """
-    raw = re.sub(r"\s+", " ", str(value or "").strip())
+    """Read a known leading status token from a coordinate column."""
+    raw = re.sub(r"\s+", " ", _strip_watermark(value))
     match = re.match(
-        r"^(not\s+inspected|no\s+access|passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$|(?=[A-Z][a-z]))",
+        r"^(not\s+inspected|no\s+access|non[- ]?compliant|not\s+compliant|not\s+passed|unpassed|"
+        r"passed|pass|failed|fail|compliant|defect|excluded|on\s+hold|hold|quarantined)(?:\s|$|(?=[A-Z][a-z]))",
         raw,
         re.I,
     )
@@ -117,26 +199,166 @@ def _status_column_value(value: Any) -> str:
 
 def _is_door_id(value: Any) -> bool:
     candidate = str(value or "").strip()
-    return bool(candidate and not _BLOCKED_DOOR_REF.match(candidate) and _DOOR_ID.fullmatch(candidate))
+    if not candidate or "\n" in candidate or "\r" in candidate:
+        return False
+    # Reject compact ratings (FD30S, FD120, EI60S) but allow hyphenated door IDs (FD-120, FD-240)!
+    if _BLOCKED_DOOR_REF.match(candidate) or _COMPACT_FIRE_RATING.match(candidate):
+        return False
+    if _CONCAT_DOOR_ID.match(candidate):
+        return False
+    return bool(_DOOR_ID.fullmatch(candidate))
+
+
+_VAGUE_QTY_RE = re.compile(
+    r"(?i)(?:\b(?:approx\.?|approximately|about|circa|around|roughly|say|up\s+to|min(?:imum)?|"
+    r"max(?:imum)?|tbc|tbd|est(?:imated)?|half|quarter)\b|~)"
+)
+_RANGE_QTY_RE = re.compile(r"\d+\s*(?:x\s*)?(?:[-–—/]|to)\s*\d+", re.I)
+_DECIMAL_QTY_RE = re.compile(r"\d+\.\d+")
+
+
+_STANDARD_POWER_RANGE_RE = re.compile(
+    r"(?i)\b(?:EN|BS|Power)\s*(?:\d{3,5}\s+)?(?:Power\s*)?\d+\s*[-–—/]\s*\d+\b"
+)
+
+
+def _clause_has_ambiguous_qty(clause: str) -> bool:
+    """Reject combined '+', vague/approx, range, decimal, or negative quantity strings."""
+    if not clause:
+        return True
+    if re.search(r"\d\s*[+&]\s*\d", clause) or re.search(r"\+\s*\d", clause):
+        return True
+    if _VAGUE_QTY_RE.search(clause):
+        return True
+    cleaned = _STANDARD_POWER_RANGE_RE.sub(" ", clause)
+    if _RANGE_QTY_RE.search(cleaned):
+        return True
+    return False
+
+
+def _parse_strict_qty_cell(raw_val: Any) -> int | None:
+    """Parse dedicated Qty column values strictly as positive non-bool integers via Decimal."""
+    from decimal import Decimal, InvalidOperation
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d+(?:\.0+)?", text):
+        return None
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= 0 or dec != dec.to_integral_value():
+        return None
+    return int(dec)
 
 
 def _explicit_action_quantity(action: str) -> int | None:
-    """Return a quantity only when the action states one unambiguous item count."""
+    """Return a quantity only when the action states one unambiguous positive integer count."""
     text = str(action or "")
-    candidates = []
-    # Explicit parenthetical counts: (1 set), (3 units), (1 doorset).
-    for match in re.finditer(r"\(\s*(\d+)\s+(?:sets?|units?|doorsets?)\s*\)", text, re.I):
+    if _clause_has_ambiguous_qty(text):
+        return None
+    candidates: list[int] = []
+    for match in re.finditer(r"\(\s*(?<![\d.,/\-+])(\d+)\s+(?:sets?|units?|doorsets?|lengths?|pairs?|items?)\s*\)", text, re.I):
         candidates.append(int(match.group(1)))
-    # Explicit item multiplier: 3x hinges. Requiring whitespace after x avoids
-    # interpreting dimensions such as 15x4mm as quantities.
-    for match in re.finditer(r"\b(\d+)\s*x\s+(?=[A-Za-z])", text, re.I):
+    for match in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z])", text, re.I):
         candidates.append(int(match.group(1)))
     if not candidates or any(value <= 0 for value in candidates):
         return None
     return candidates[0] if len(set(candidates)) == 1 else None
 
 
-def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
+_UNIT_QTY_RE = re.compile(
+    r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*(lengths?|pairs?|units?|sets?|doorsets?|items?|sheets?|rolls?|packs?|ea|each|no\.?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_UNIT_CANON = {
+    "length": "Length", "lengths": "Length",
+    "pair": "Pair", "pairs": "Pair",
+    "unit": "Unit", "units": "Unit",
+    "set": "Set", "sets": "Set",
+    "doorset": "Set", "doorsets": "Set",
+    "item": "Item", "items": "Item",
+    "sheet": "Sheet", "sheets": "Sheet",
+    "roll": "Roll", "rolls": "Roll",
+    "pack": "Pack", "packs": "Pack",
+    "ea": "Each", "each": "Each",
+    "no": "Unit", "no.": "Unit",
+}
+
+
+def _clause_qty_and_unit(clause: str) -> tuple[int | None, str]:
+    """Extract unambiguous positive integer qty and unit from a single action clause."""
+    if _clause_has_ambiguous_qty(clause):
+        return None, "Item"
+    # Reject clauses mentioning decimal quantities like "1.5 packs" or "0.5 unit"
+    if _DECIMAL_QTY_RE.search(re.sub(r"£\s*\d+\.\d+", "", clause)):
+        return None, "Item"
+    qty_candidates: list[tuple[int, str]] = []
+    for m in re.finditer(r"\(\s*(?<![\d.,/\-+])(\d+)\s+(sets?|units?|doorsets?|lengths?|pairs?|items?)\s*\)", clause, re.I):
+        qty_candidates.append((int(m.group(1)), _UNIT_CANON.get(m.group(2).lower(), "Unit")))
+    for m in re.finditer(r"(?<![A-Za-z0-9.,/\-+])(\d+)\s*x\s+(?=[A-Za-z])", clause, re.I):
+        qty_candidates.append((int(m.group(1)), "Unit"))
+    for m in _UNIT_QTY_RE.finditer(clause):
+        qty_candidates.append((int(m.group(1)), _UNIT_CANON.get(m.group(2).lower(), "Unit")))
+    if not qty_candidates:
+        return None, "Item"
+    vals = {q for q, _u in qty_candidates}
+    if len(vals) != 1 or any(q <= 0 for q in vals):
+        return None, "Item"
+    first_qty, first_unit = qty_candidates[0]
+    for _q, u in qty_candidates:
+        if u != "Unit":
+            first_unit = u
+            break
+    return first_qty, first_unit
+
+
+def _split_action_items(proposed_action: str) -> list[dict[str, Any]]:
+    """Split multi-item remedial strings on ';', bullets, or newlines without dropping quantities."""
+    raw_clauses = [
+        _clean_text(part)
+        for part in re.split(r"[;\n•\u2022\uf0b7\uf0a7]+", str(proposed_action or ""))
+    ]
+    clauses = [c for c in raw_clauses if c]
+    if not clauses:
+        return []
+    if len(clauses) == 1:
+        qty = _explicit_action_quantity(clauses[0])
+        if qty is None:
+            qty, _unit = _clause_qty_and_unit(clauses[0])
+        return [{
+            "part_code": "UNMAPPED",
+            "part_needed": clauses[0],
+            "custom_description": clauses[0],
+            "qty": qty,
+        }]
+
+    items: list[dict[str, Any]] = []
+    for clause in clauses:
+        qty, unit = _clause_qty_and_unit(clause)
+        entry: dict[str, Any] = {
+            "part_code": "UNMAPPED",
+            "part_needed": clause,
+            "custom_description": clause,
+            "qty": qty,
+        }
+        if unit != "Item":
+            entry["unit"] = unit
+        items.append(entry)
+    return items
+
+
+def _door(
+    record: dict[str, Any],
+    page: int | None = None,
+    *,
+    allow_unknown_status: bool = False,
+    source_tab: str | None = None,
+    row_index: int | None = None,
+) -> dict[str, Any]:
     door_id = str(_first(record, "door_id", "door_reference", "door_ref", "door_number", "door_no", "id") or "").strip().upper()
     if not _is_door_id(door_id):
         raise ValueError(f"Unsupported or blocked door reference {door_id or '[unknown]'}; manual review required.")
@@ -145,85 +367,193 @@ def _door(record: dict[str, Any], page: int | None = None) -> dict[str, Any]:
         floor = str(_first(record, "floor", "level") or "").strip()
         room = str(_first(record, "room", "room_name", "area") or "").strip()
         location = " - ".join(part for part in (floor, room) if part)
-    findings = _clean_text(_first(record, "findings", "observation", "observations", "recorded_observation", "recorded_observations", "defects_remedials", "defects_and_remedials", "defect_remedial", "defect", "surveyor_notes", "inspector_notes", "site_notes", "notes"))
-    status = _status(_first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result"))
-    if status == "unknown":
-        raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
-    proposed_action = _clean_text(_first(record, "proposed_action", "required_works", "required_action", "remedial_action", "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial", "surveyor_notes", "inspector_notes", "site_notes"))
-    pass_contradiction = status == "pass" and has_pass_status_defect_contradiction(
+    raw_findings = _first(
+        record, "findings", "observation", "observations", "recorded_observation",
+        "recorded_observations", "defects_remedials", "defects_and_remedials",
+        "defect_remedial", "defect", "surveyor_notes", "inspector_notes", "site_notes", "notes",
+    )
+    findings = _clean_text(raw_findings)
+    surveyor_notes_raw = _first(record, "surveyor_notes", "inspector_notes", "site_notes", "notes")
+    surveyor_notes = _clean_text(surveyor_notes_raw) if surveyor_notes_raw is not None else ""
+    door_type_raw = _first(record, "door_type", "door_type_marking", "leaf_type", "doorset_type")
+    door_type = _clean_text(door_type_raw) if door_type_raw is not None else None
+    leaf_count_raw = _first(record, "leaf_count", "leaves")
+    try:
+        lc_str = str(leaf_count_raw).strip() if leaf_count_raw is not None else ""
+        if lc_str and re.fullmatch(r"\d+(?:\.0+)?", lc_str):
+            leaf_count = int(float(lc_str))
+            if not (1 <= leaf_count <= 4):
+                leaf_count = None
+        else:
+            leaf_count = None
+    except (TypeError, ValueError):
+        leaf_count = None
+    if leaf_count is None:
+        leaf_count = _derive_leaf_count(door_type, location, surveyor_notes)
+
+    raw_status_input = _first(record, "status", "door_status", "inspection_status", "survey_status", "outcome", "result")
+    raw_status = _status(raw_status_input)
+    review_reasons_local: list[str] = []
+    if raw_status == "unknown":
+        if not allow_unknown_status:
+            raise ValueError(f"Unsupported or missing inspection status for door {door_id}; manual review required.")
+        review_reasons_local.append("UNSUPPORTED_STATUS")
+    status = raw_status
+    original_status = raw_status if raw_status != "unknown" else (str(raw_status_input or "").strip() or "unknown")
+
+    proposed_raw = _first(
+        record, "proposed_action", "required_works", "required_action", "remedial_action",
+        "recommended_action", "defects_remedials", "defects_and_remedials", "defect_remedial",
+        "surveyor_notes", "inspector_notes", "site_notes",
+    )
+    proposed_action = _clean_text(proposed_raw)
+    pass_contradiction = raw_status == "pass" and has_pass_status_defect_contradiction(
         findings, proposed_action,
         record.get("notes"), record.get("surveyor_notes"), record.get("inspector_notes"), record.get("site_notes"),
     )
     if pass_contradiction:
         status = "fail"
+        review_reasons_local.append("PASS_STATUS_DEFECT_CONTRADICTION")
     required = proposed_action
     hold_text = f"{findings} {required}".lower()
-    if re.search(r"\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
+    if status != "unknown" and re.search(r"(?<!no\s)(?<!without\s)\b(asbestos|acm|aib|suspect material|quarantine|do not disturb)\b", hold_text):
         status = "excluded"
     priority = _first(record, "priority_text", "priority")
     time_value = _first(record, "est_time_minutes", "labour_minutes", "estimated_minutes")
     try:
-        minutes = int(time_value) if time_value is not None and str(time_value).strip() else None
-        if minutes is not None and (minutes < 0 or minutes > 10080):
+        t_str = str(time_value).strip() if time_value is not None else ""
+        if t_str and re.fullmatch(r"\d+", t_str):
+            minutes = int(t_str)
+            if minutes < 0 or minutes > 10080:
+                minutes = None
+        else:
             minutes = None
     except (TypeError, ValueError):
         minutes = None
-    materials = []
-    if status == "fail" and proposed_action:
-        materials = [{
-            "part_code": "UNMAPPED",
-            "part_needed": proposed_action,
-            "custom_description": proposed_action,
-            "qty": _explicit_action_quantity(proposed_action),
-        }]
-    return {
-        "door_id": door_id, "floor": location or None, "location": location or None,
-        "rating": (str(_first(record, "rating", "fire_rating", "doorset_rating") or "").strip().upper() or None) if any(key in record for key in ("rating", "fire_rating", "doorset_rating")) else (str(_first(record, "door_type") or "").strip().upper() if re.fullmatch(r"FD(?:30S?|60S?|90|120)", str(_first(record, "door_type") or "").strip(), re.I) else None),
-        "status": status, "findings": findings, "proposed_action": proposed_action or None,
-        "_review_reason": "PASS_STATUS_DEFECT_CONTRADICTION" if pass_contradiction else None,
+    materials = _split_action_items(proposed_action) if (status == "fail" and proposed_action) else []
+    qty_col_raw = _first(record, "qty", "quantity")
+    if qty_col_raw is not None and str(qty_col_raw).strip() != "":
+        parsed_col_qty = _parse_strict_qty_cell(qty_col_raw)
+        if parsed_col_qty is None:
+            review_reasons_local.append("INVALID_QTY_COLUMN")
+        elif len(materials) == 1 and materials[0].get("qty") is None:
+            materials[0]["qty"] = parsed_col_qty
+        elif len(materials) > 1:
+            review_reasons_local.append("DEDICATED_QTY_COLUMN_UNRECONCILED")
+
+    rating_raw = (
+        _first(record, "rating", "fire_rating", "doorset_rating")
+        if any(key in record for key in ("rating", "fire_rating", "doorset_rating"))
+        else (
+            _first(record, "door_type")
+            if re.fullmatch(r"(?:FD(?:20|30|60|90|120)S?|EI(?:30|60|90|120)S?)", str(_first(record, "door_type") or "").strip(), re.I)
+            else None
+        )
+    )
+    rating = _normalise_fire_rating(rating_raw)
+    door_out: dict[str, Any] = {
+        "door_id": door_id,
+        "door_uid": door_id,
+        "floor": location or None,
+        "location": location or None,
+        "door_type": door_type or None,
+        "leaf_count": leaf_count,
+        "rating": rating,
+        "status": status,
+        "original_status": original_status,
+        "findings": findings,
+        "finding_verbatim": findings,
+        "proposed_action": proposed_action or None,
+        "actions_verbatim": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
+        "surveyor_notes": surveyor_notes or None,
+        "pass_defect_contradiction": pass_contradiction,
+        "_review_reason": review_reasons_local[0] if review_reasons_local else None,
+        "_review_reasons_list": review_reasons_local,
         "required_works": required or ("No remedial scope recorded" if status in {"pass", "no_access", "not_inspected", "excluded"} else "Indicative action — specification not supplied"),
         "priority_text": str(priority).strip() if priority is not None and str(priority).strip() else None,
-        "est_time_minutes": minutes, "client_supplied": False, "materials": materials, "page": page or 1,
+        "est_time_minutes": minutes,
+        "client_supplied": False,
+        "materials": materials,
+        "page": page or 1,
     }
+    if source_tab:
+        door_out["source_tab"] = source_tab
+    if row_index is not None:
+        door_out["row_index"] = row_index
+    return door_out
 
 
 _DOOR_HEADERS = {"door_id", "door_ref", "door_reference", "door_no", "door_number"}
 _STATUS_HEADERS = {"status", "inspection_status", "survey_status", "outcome", "result"}
+_TEXT_FIELD_KEYS = {
+    "findings", "observation", "observations", "recorded_observation", "recorded_observations",
+    "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action",
+    "defects_remedials", "defects_and_remedials", "defect_remedial",
+    "surveyor_notes", "inspector_notes", "site_notes", "notes", "defect",
+}
 
 
 def _header_kind(value: Any) -> str:
-    key = _norm_header(value)
     aliases = {
         "door_id": "door_id", "door_ref": "door_ref", "door_reference": "door_reference",
-        "door_no": "door_no", "door_number": "door_number", "status": "status",
-        "inspection_status": "inspection_status", "survey_status": "survey_status",
-        "outcome": "outcome", "result": "result", "required_action": "required_action",
-        "required_works": "required_works", "remedial_action": "remedial_action",
-        "recommended_action": "recommended_action", "proposed_action": "proposed_action",
-        "location": "location", "floor": "floor", "room": "room",
-        "rating": "rating", "fire_rating": "fire_rating", "findings": "findings",
-        "observation": "observation", "observations": "observations", "defect": "defect",
-        "notes": "notes", "surveyor_notes": "surveyor_notes", "inspector_notes": "inspector_notes", "site_notes": "site_notes", "defects_remedials": "defects_remedials", "defects_and_remedials": "defects_and_remedials", "defect_remedial": "defect_remedial", "priority": "priority", "priority_text": "priority_text",
+        "door_no": "door_no", "door_number": "door_number", "door": "door_id",
+        "asset_id": "door_id", "ref": "door_ref",
+        "status": "status", "inspection_status": "inspection_status",
+        "survey_status": "survey_status", "outcome": "outcome", "result": "result",
+        "compliance_status": "status", "overall_status": "status",
+        "required_action": "required_action", "required_actions": "required_action",
+        "required_works": "required_works",
+        "remedial_action": "remedial_action", "remedial_actions": "remedial_action",
+        "remedial_works": "required_works", "remedials": "remedial_action",
+        "recommended_action": "recommended_action", "recommended_actions": "recommended_action",
+        "proposed_action": "proposed_action", "proposed_actions": "proposed_action",
+        "action": "proposed_action", "actions": "proposed_action",
+        "location": "location", "floor": "floor", "level": "floor",
+        "room": "room", "room_name": "room", "area": "room",
+        "rating": "rating", "fire_rating": "fire_rating", "doorset_rating": "doorset_rating",
+        "findings": "findings", "observation": "observation", "observations": "observations",
+        "defect": "defect", "defects": "defect",
+        "notes": "notes", "comments": "notes", "status_notes": "notes",
+        "surveyor_notes": "surveyor_notes", "inspector_notes": "inspector_notes", "site_notes": "site_notes",
+        "defects_remedials": "defects_remedials", "defects_and_remedials": "defects_and_remedials",
+        "defect_remedial": "defect_remedial",
+        "priority": "priority", "priority_text": "priority_text",
         "est_time_minutes": "est_time_minutes", "labour_minutes": "labour_minutes",
         "quantity": "quantity", "qty": "qty",
-        "level_location": "location", "observation_finding": "observation",
-        "proposed_contractor_action": "proposed_action",
-        "door_type_marking": "door_type", "door_type": "door_type", "size_as_recorded": "size_recorded",
+        "level_location": "location", "floor_location": "location", "floor_room": "location",
+        "observation_finding": "observation", "proposed_contractor_action": "proposed_action",
+        "door_type_marking": "door_type", "door_type": "door_type", "leaf_type": "door_type",
+        "doorset_type": "door_type", "leaf_count": "leaf_count", "leaves": "leaf_count",
+        "size_as_recorded": "size_recorded",
     }
+    key = _norm_header(value)
     if key in aliases:
         return aliases[key]
-    # Watermarks and narrow PDF columns can split or append characters in a header.
-    compact = key.replace("_", "")
-    for prefix in ("door_id", "door_ref", "door_reference", "door_no", "door_number",
-                   "status", "inspection_status", "survey_status", "outcome", "result"):
-        if compact.startswith(prefix.replace("_", "")):
-            return aliases.get(prefix, prefix)
+    collapsed = _norm_header_collapsed(value)
+    if collapsed in aliases:
+        return aliases[collapsed]
     return key
 
 
 def _is_schedule_header(cells: list[Any]) -> bool:
-    keys = {_header_kind(cell) for cell in cells}
+    keys = {_header_kind(cell) for cell in cells if cell is not None and str(cell).strip()}
     return bool(keys & _DOOR_HEADERS) and bool(keys & _STATUS_HEADERS)
+
+
+def _check_header_anomalies(raw_header: list[Any], keys: list[str], source_label: str) -> list[str]:
+    anomalies: list[str] = []
+    seen: dict[str, int] = {}
+    norm_headers = [_norm_header(h) for h in raw_header]
+    if "status" in norm_headers and "status_notes" in norm_headers:
+        anomalies.append(f"DUPLICATE_HEADER_CONFLICT: {source_label} contains both 'Status' and 'Status Notes' columns — QS review required.")
+    for idx, k in enumerate(keys):
+        if not k:
+            continue
+        if k in seen:
+            anomalies.append(f"DUPLICATE_HEADER_CONFLICT: {source_label} has duplicate column mapping for '{k}'.")
+        else:
+            seen[k] = idx
+    return anomalies
 
 
 def _door_ids_in_cell(value: Any) -> list[str]:
@@ -237,7 +567,6 @@ def _door_ids_in_cell(value: Any) -> list[str]:
 
 
 def _within_one_edit(left: str, right: str) -> bool:
-    """True only when strings differ by one insertion, deletion, or substitution."""
     if abs(len(left) - len(right)) > 1:
         return False
     if left == right:
@@ -257,7 +586,6 @@ def _within_one_edit(left: str, right: str) -> bool:
 
 
 def _within_two_edits(left: str, right: str) -> bool:
-    """Bounded edit-distance check used only to retain wrapped cell fragments."""
     if abs(len(left) - len(right)) > 2:
         return False
     previous = list(range(len(right) + 1))
@@ -276,38 +604,76 @@ def _within_two_edits(left: str, right: str) -> bool:
 
 
 def _status_tokens_in_cell(value: Any) -> list[str]:
-    """Extract status tokens, tolerating wrapped text and one watermark-inserted character."""
-    known = {
-        "NOTINSPECTED": "not inspected", "NOACCESS": "no access",
-        "PASSED": "passed", "PASS": "pass", "FAILED": "failed", "FAIL": "fail",
-        "COMPLIANT": "compliant", "DEFECT": "defect", "EXCLUDED": "excluded",
-        "ONHOLD": "on hold", "HOLD": "hold", "QUARANTINED": "quarantined",
+    """Extract canonical status tokens safely without substring false-matches.
+
+    Explicitly maps negated tokens ('NON-COMPLIANT', 'NOT PASSED', 'UNPASSED') to fail,
+    never 'pass'. One-edit watermark tolerance applies ONLY to long tokens (>= 7 chars)
+    and never to short words like PASS/FAIL/HOLD (preventing THRESHOLD/HOLD-OPEN/BYPASS errors).
+    """
+    negated = {
+        "NONCOMPLIANT": "non-compliant",
+        "NOTCOMPLIANT": "non-compliant",
+        "NOTPASSED": "not passed",
+        "UNPASSED": "unpassed",
     }
-    found = []
+    exact_known = {
+        "NOTINSPECTED": "not inspected",
+        "NOACCESS": "no access",
+        "PASSED": "passed",
+        "PASS": "pass",
+        "FAILED": "failed",
+        "FAIL": "fail",
+        "COMPLIANT": "compliant",
+        "DEFECT": "defect",
+        "EXCLUDED": "excluded",
+        "ONHOLD": "on hold",
+        "HOLD": "hold",
+        "QUARANTINED": "quarantined",
+    }
+    fuzzy_known = {k: v for k, v in (negated | exact_known).items() if len(k) >= 7}
+    all_known = negated | exact_known
+    found: list[str] = []
     pending = ""
     for line in str(value or "").splitlines():
-        compact = re.sub(r"[^A-Z]", "", line.upper())
+        cleaned_line = _strip_watermark(line)
+        compact = re.sub(r"[^A-Z]", "", cleaned_line.upper())
         if not compact:
             continue
-        exact = [(token, label) for token, label in known.items() if token in compact]
-        if exact:
-            longest = max(len(token) for token, _label in exact)
-            found.append(next(label for token, label in exact if len(token) == longest))
+        # 1. Exact full-line match (negated checked first automatically via exact key equality)
+        if compact in negated:
+            found.append(negated[compact])
             pending = ""
             continue
-        candidate = pending + compact
-        near = [label for token, label in known.items() if _within_one_edit(candidate, token)]
-        if len(near) == 1:
-            found.append(near[0])
+        if compact in exact_known:
+            found.append(exact_known[compact])
             pending = ""
-        elif any(
-            token.startswith(candidate) or _within_two_edits(candidate, token)
-            for token in known
+            continue
+        # 2. Check combined pending wrapped fragments (e.g. "NO A\nCCES\nS" -> "NOACCESS")
+        candidate = pending + compact
+        if candidate in all_known:
+            found.append(all_known[candidate])
+            pending = ""
+            continue
+        # 3. Single-edit watermark tolerance ONLY for long canonical tokens (>= 7 chars)
+        near_compact = [label for token, label in fuzzy_known.items() if _within_one_edit(compact, token)]
+        if len(near_compact) == 1:
+            found.append(near_compact[0])
+            pending = ""
+            continue
+        near_cand = [label for token, label in fuzzy_known.items() if _within_one_edit(candidate, token)]
+        if len(near_cand) == 1 and pending:
+            found.append(near_cand[0])
+            pending = ""
+            continue
+        if any(
+            token.startswith(candidate) or (len(candidate) >= 4 and _within_two_edits(candidate, token))
+            for token in fuzzy_known
         ):
             pending = candidate
         else:
             pending = ""
     return found
+
 
 def _normalise_pdf_cell(value: Any) -> Any:
     if not isinstance(value, str):
@@ -321,103 +687,591 @@ def _normalise_pdf_cell(value: Any) -> Any:
     return re.sub(r"[ \t]+", " ", text).strip()
 
 
-def _table_records(table: list[list[Any]], inherited_keys: list[str] | None = None) -> list[dict[str, Any]] | None:
+def _color_is_white(color: Any) -> bool:
+    if color is None:
+        return False
+    try:
+        if isinstance(color, (int, float)):
+            return float(color) >= 0.95
+        if isinstance(color, (tuple, list)):
+            nums = [float(x) for x in color]
+            if len(nums) == 1:
+                return nums[0] >= 0.95
+            if len(nums) == 3:
+                return all(v >= 0.95 for v in nums)
+            if len(nums) == 4:
+                return all(v <= 0.05 for v in nums)
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _color_is_dark(color: Any) -> bool:
+    if color is None:
+        return False
+    try:
+        if isinstance(color, (int, float)):
+            return float(color) <= 0.70
+        if isinstance(color, (tuple, list)):
+            nums = [float(x) for x in color]
+            if len(nums) == 1:
+                return nums[0] <= 0.70
+            if len(nums) == 3:
+                return (0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2]) <= 0.75
+            if len(nums) == 4:
+                # CMYK: dark if black channel >= 0.25 or total ink >= 0.35
+                return nums[3] >= 0.25 or sum(nums[:3]) >= 0.35
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _dark_background_boxes(page) -> list[tuple[float, float, float, float]]:
+    boxes = []
+    for rect in (getattr(page, "rects", None) or []):
+        if rect.get("fill") is False:
+            continue
+        if _color_is_dark(rect.get("non_stroking_color")):
+            boxes.append((float(rect["x0"]), float(rect["top"]), float(rect["x1"]), float(rect["bottom"])))
+    return boxes
+
+
+def _char_over_dark_bg(char: dict[str, Any], dark_boxes: list[tuple[float, float, float, float]]) -> bool:
+    cx = (float(char.get("x0", 0)) + float(char.get("x1", 0))) / 2.0
+    cy = (float(char.get("top", 0)) + float(char.get("bottom", 0))) / 2.0
+    for x0, top, x1, bottom in dark_boxes:
+        if (x0 - 1.0) <= cx <= (x1 + 1.0) and (top - 1.0) <= cy <= (bottom + 1.0):
+            return True
+    return False
+
+
+def _is_hidden_pdf_char(obj: dict[str, Any], dark_boxes: list[tuple[float, float, float, float]] | None = None) -> bool:
+    """Return True for invisible render modes, <3pt text, or white glyphs not over dark fills."""
+    if obj.get("object_type") != "char":
+        return False
+    size = obj.get("size")
+    try:
+        if size is not None and float(size) < 3.0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if obj.get("render_mode") in (3, "3"):
+        return True
+    if _color_is_white(obj.get("non_stroking_color")):
+        if dark_boxes and _char_over_dark_bg(obj, dark_boxes):
+            return False
+        return True
+    return False
+
+
+def _filter_visible_page(page, page_no: int) -> tuple[Any | None, list[str], list[str]]:
+    """Strip hidden white-on-white / <3pt text BEFORE pdfplumber extracts text or tables.
+
+    Fail closed: if filtering raises, return None so untrusted hidden text is never extracted.
+    """
+    dark_boxes = _dark_background_boxes(page)
+    hidden_chars = [c for c in (getattr(page, "chars", None) or []) if _is_hidden_pdf_char(c, dark_boxes)]
+    flags: list[str] = []
+    reasons: list[str] = []
+    if hidden_chars:
+        hidden_text = "".join(str(c.get("text") or "") for c in hidden_chars).strip()
+        if hidden_text:
+            flags.append(f"HIDDEN_TEXT_STRIPPED:p{page_no}")
+            if _INJECTION_RE.search(hidden_text):
+                flags.append(f"PROMPT_INJECTION_SUSPECTED:p{page_no}")
+                reasons.append(f"SECURITY_ALERT: Hidden/tiny text matching prompt-injection pattern stripped on page {page_no}.")
+            elif len(hidden_text) >= 15:
+                reasons.append(f"SECURITY_NOTICE: Hidden/white or <3pt text ({len(hidden_text)} chars) stripped on page {page_no}.")
+        try:
+            page = page.filter(lambda obj: not _is_hidden_pdf_char(obj, dark_boxes))
+        except Exception:
+            flags.append(f"HIDDEN_TEXT_FILTER_FAILED:p{page_no}")
+            reasons.append(f"SECURITY_ALERT: Hidden text filter failed on page {page_no}; page excluded pending manual review.")
+            return None, flags, reasons
+    return page, flags, reasons
+
+
+def _inspect_pdf_security(data: bytes) -> tuple[list[str], list[str]]:
+    """Detect encryption, /XFA dynamic forms, /AcroForm, and /Annots via pypdf."""
+    flags: list[str] = []
+    reasons: list[str] = []
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise ValueError("PDFValidationError: Encrypted/password-protected PDFs are not supported.")
+        root = reader.trailer.get("/Root") if reader.trailer else None
+        if root is not None:
+            root_obj = root.get_object() if hasattr(root, "get_object") else root
+            acro = root_obj.get("/AcroForm") if hasattr(root, "get") else None
+            if acro is not None:
+                acro_obj = acro.get_object() if hasattr(acro, "get_object") else acro
+                if hasattr(acro_obj, "get") and acro_obj.get("/XFA") is not None:
+                    flags.append("PDF_XFA_DETECTED")
+                    reasons.append("Dynamic XFA PDF form detected; manual review required to confirm all fields.")
+                else:
+                    flags.append("PDF_ACROFORM_DETECTED")
+                    reasons.append("PDF AcroForm detected; manual review required to confirm form field overrides.")
+        annot_pages = []
+        for idx, p in enumerate(reader.pages, 1):
+            if p.get("/Annots"):
+                annot_pages.append(idx)
+        if annot_pages:
+            flags.append(f"PDF_ANNOTATIONS:{len(annot_pages)}_pages")
+    except ValueError:
+        raise
+    except Exception:
+        flags.append("PDF_SECURITY_PREFLIGHT_PARTIAL")
+        reasons.append("PDF_SECURITY_PREFLIGHT_PARTIAL: security inspection incomplete; manual review required.")
+    return flags, reasons
+
+
+def _append_door_reasons(reasons: list[str], parsed_door: dict[str, Any], label: str = "") -> None:
+    prefix = f"Door {parsed_door['door_id']}{f' ({label})' if label else ''}: "
+    for r in (parsed_door.get("_review_reasons_list") or ([parsed_door["_review_reason"]] if parsed_door.get("_review_reason") else [])):
+        if r == "PASS_STATUS_DEFECT_CONTRADICTION":
+            reasons.append(f"{prefix}PASS_STATUS_DEFECT_CONTRADICTION — substantive defect/notes text on PASS door; manual review required.")
+        elif r == "UNSUPPORTED_STATUS":
+            reasons.append(f"{prefix}UNSUPPORTED_STATUS — inspection status '{parsed_door.get('original_status')}' not recognised; manual review required.")
+        elif r == "INVALID_QTY_COLUMN":
+            reasons.append(f"{prefix}INVALID_QTY_COLUMN — dedicated Qty column value is invalid or non-integer; manual review required.")
+        elif r == "DEDICATED_QTY_COLUMN_UNRECONCILED":
+            reasons.append(f"{prefix}DEDICATED_QTY_COLUMN_UNRECONCILED — dedicated Qty column conflicts with multi-item action; manual review required.")
+        else:
+            reasons.append(f"{prefix}{r} — manual review required.")
+
+
+def _table_records(
+    table: list[list[Any]],
+    inherited_keys: list[str] | None = None,
+    *,
+    source_label: str = "schedule",
+    extra_reasons: list[str] | None = None,
+    raw_headers_out: list[Any] | None = None,
+) -> list[dict[str, Any]] | None:
     if not table:
         return None
     keys = None
     start_index = 0
-    for header_index, header in enumerate(table[:5]):
+    for header_index, header in enumerate(table[:_HEADER_SCAN_ROWS]):
         if _is_schedule_header(header):
             keys = [_header_kind(cell) for cell in header]
+            if extra_reasons is not None:
+                extra_reasons.extend(_check_header_anomalies(header, keys, source_label))
+            if raw_headers_out is not None:
+                raw_headers_out.extend(header)
             start_index = header_index + 1
             break
     if keys is None and inherited_keys and table and len(table[0]) >= len(inherited_keys):
         keys = inherited_keys
-    if keys is not None:
-        records = []
-        for values in table[start_index:]:
-            if not values or not any(v is not None and str(v).strip() for v in values):
+    if keys is None:
+        return None
+
+    records: list[dict[str, Any]] = []
+    for offset, values in enumerate(table[start_index:]):
+        if not values or not any(v is not None and str(v).strip() for v in values):
+            continue
+        # Detect non-empty values under blank header columns or ragged extra columns
+        if extra_reasons is not None:
+            if any(
+                (i >= len(keys) or not keys[i]) and values[i] is not None and str(values[i]).strip()
+                for i in range(len(values))
+            ):
+                extra_reasons.append(
+                    f"RAGGED_OR_BLANK_HEADER_DATA: {source_label} row {start_index + offset + 1} has non-empty data outside mapped headers."
+                )
+
+        # Preserve FIRST mapped column on duplicate header collision (never last-column-wins!)
+        raw_row: dict[str, Any] = {}
+        row: dict[str, Any] = {}
+        for i in range(min(len(keys), len(values))):
+            k = keys[i]
+            if not k or k in row:
                 continue
-            text_fields = {"findings", "observation", "observations", "recorded_observation", "recorded_observations", "required_works", "required_action", "remedial_action", "recommended_action", "proposed_action", "notes", "defect"}
-            row = {keys[i]: (_normalise_pdf_cell(values[i]) if keys[i] in text_fields else values[i]) for i in range(min(len(keys), len(values))) if keys[i]}
-            id_key = next((key for key in ("door_id", "door_ref", "door_reference", "door_no", "door_number") if row.get(key)), None)
-            if not id_key:
+            raw_val = values[i]
+            raw_row[k] = raw_val
+            row[k] = _normalise_pdf_cell(raw_val) if k in _TEXT_FIELD_KEYS else raw_val
+
+        # Skip repeated header rows inside stitched tables
+        if _is_schedule_header(values):
+            continue
+
+        id_key = next((key for key in ("door_id", "door_ref", "door_reference", "door_no", "door_number") if row.get(key) is not None and str(row.get(key)).strip()), None)
+        if not id_key:
+            # Skip obvious summary/total lines only if they contain no status token
+            row_joined = " ".join(str(v or "") for v in values).strip()
+            if re.match(r"(?i)^(?:total|sub[- ]?total|summary|grand total|notes?:)\b", row_joined):
                 continue
-            door_ids = _door_ids_in_cell(row[id_key])
-            if not door_ids:
+            records.append({
+                "__parser_review_reason__": f"UNPARSEABLE_DOOR_ROW: {source_label} row {start_index + offset + 1} is missing a Door ID."
+            })
+            continue
+
+        raw_id_cell = str(raw_row[id_key] or "")
+        door_ids = _door_ids_in_cell(raw_id_cell)
+        if not door_ids:
+            id_text = _clean_text(raw_id_cell)
+            if re.match(r"(?i)^(?:total|sub[- ]?total|grand total|n/?a)$", id_text):
                 continue
-            status_key = next((key for key in ("status", "inspection_status", "survey_status", "outcome", "result") if key in row), None)
-            raw_status = row.get(status_key) if status_key else None
-            status_tokens = _status_tokens_in_cell(raw_status)
-            if len(door_ids) > 1:
-                if len(status_tokens) != len(door_ids):
-                    records.append({
-                        "__parser_review_reason__": (
-                            f"STACKED_ROW_ALIGNMENT_UNSAFE: {len(door_ids)} Door IDs but "
-                            f"{len(status_tokens)} recognised status values; row was not expanded."
-                        )
-                    })
-                    continue
-                for index, door_id in enumerate(door_ids):
-                    expanded = dict(row)
-                    expanded[id_key] = door_id
+            records.append({
+                "__parser_review_reason__": (
+                    f"UNPARSEABLE_DOOR_ROW: {source_label} row {start_index + offset + 1} has unsupported Door ID reference."
+                )
+            })
+            continue
+
+        status_key = next((key for key in ("status", "inspection_status", "survey_status", "outcome", "result") if key in row), None)
+        raw_status = raw_row.get(status_key) if status_key else None
+        status_tokens = _status_tokens_in_cell(raw_status)
+        if len(door_ids) > 1:
+            if len(status_tokens) != len(door_ids):
+                records.append({
+                    "__parser_review_reason__": (
+                        f"STACKED_ROW_ALIGNMENT_UNSAFE: {len(door_ids)} Door IDs but "
+                        f"{len(status_tokens)} recognised status values; row was not expanded."
+                    )
+                })
+                continue
+            for index, door_id in enumerate(door_ids):
+                expanded = dict(row)
+                expanded[id_key] = door_id
+                if status_key:
                     expanded[status_key] = status_tokens[index]
-                    records.append(expanded)
-            else:
-                if status_key and len(status_tokens) == 1:
+                # Pair per-line values cleanly when line counts align with stacked Door IDs
+                for k in raw_row:
+                    if k in {id_key, status_key}:
+                        continue
+                    cell_lines = [ln.strip() for ln in str(raw_row[k] or "").splitlines() if ln.strip()]
+                    if len(cell_lines) == len(door_ids):
+                        expanded[k] = _normalise_pdf_cell(cell_lines[index]) if k in _TEXT_FIELD_KEYS else cell_lines[index]
+                expanded["__row_index__"] = start_index + offset + 1
+                records.append(expanded)
+        else:
+            if status_key:
+                if len(status_tokens) == 1:
                     row[status_key] = status_tokens[0]
-                records.append(row)
-        return records
+                elif len(status_tokens) == 0:
+                    # Keep original string (so unknown status like 'Red'/'Amber'/'C1' is visible in diagnostics)
+                    row[status_key] = _strip_watermark(raw_status).strip()
+            row["__row_index__"] = start_index + offset + 1
+            records.append(row)
+    return records
+
+
+def _parse_door_card_blocks(page_text: str, page_no: int) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse Bolster / BORIS / RiskBase vertical key-value door card blocks fail-closed."""
+    records: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    blocks = re.split(r"(?im)(?=^\s*(?:door\s+(?:id|ref(?:erence)?|no\.?|number))\s*[:=]\s*)", page_text or "")
+    for idx, block in enumerate(blocks):
+        if not re.match(r"(?i)^\s*door\s+(?:id|ref(?:erence)?|no\.?|number)\s*[:=]", block):
+            continue
+        kv: dict[str, str] = {}
+        for line in block.splitlines():
+            m = re.match(r"^\s*([A-Za-z][A-Za-z0-9 /&_-]{1,36})\s*[:=]\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            kind = _header_kind(m.group(1))
+            val = m.group(2).strip()
+            if kind and val and kind not in kv:
+                kv[kind] = val
+        id_val = kv.get("door_id") or kv.get("door_ref") or kv.get("door_reference") or kv.get("door_no") or kv.get("door_number")
+        if id_val and _is_door_id(id_val):
+            parsed = _door(kv, page_no, allow_unknown_status=True, row_index=idx + 1)
+            records.append(parsed)
+        elif id_val:
+            reasons.append(f"UNPARSEABLE_DOOR_ROW: Door card on page {page_no} has unsupported Door ID reference.")
+    return records, reasons
+
+
+def _normalise_standard_label(raw: str) -> str:
+    """Keep canonical spacing in BS standards (e.g. 'BS 8214:2026', 'BS 8214/BS 9999')."""
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    text = re.sub(r"(?i)\bBS\s*8214\s*:\s*(20\d{2})\b", r"BS 8214:\1", text)
+    text = re.sub(r"(?i)\bBS\s*8214\s*/\s*BS\s*9999\b", "BS 8214/BS 9999", text)
+    return text
+
+
+def _validate_survey_date(date_str: str | None) -> str | None:
+    """Flag impossible calendar dates (e.g. 'Feb 30 2026') or ambiguous DD/MM vs MM/DD numeric dates."""
+    if not date_str or not str(date_str).strip():
+        return None
+    import datetime as _dt
+    s = str(date_str).strip()
+    # Ambiguous slash numeric dates where both parts <= 12 (e.g. 04/05/2026)
+    m_slash = re.fullmatch(r"(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})", s)
+    if m_slash:
+        p1, p2, yr = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
+        if yr < 100:
+            yr += 2000
+        if p1 > 31 or p2 > 31 or (p1 > 12 and p2 > 12) or p1 == 0 or p2 == 0:
+            return f"INVALID_SURVEY_DATE: '{s}' is not a valid calendar date; manual confirmation required."
+        if p1 <= 12 and p2 <= 12:
+            return f"AMBIGUOUS_SURVEY_DATE_FORMAT: '{s}' could be DD/MM or MM/DD; manual confirmation required."
+        day, month = (p1, p2) if p1 > 12 else (p2, p1)
+        try:
+            _dt.date(yr, month, day)
+        except ValueError:
+            return f"INVALID_SURVEY_DATE: '{s}' is not a valid calendar date; manual confirmation required."
+        return None
+    # Dotted YYYY.MM.DD or ISO YYYY-MM-DD
+    m_iso = re.fullmatch(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})", s)
+    if m_iso:
+        try:
+            _dt.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            return f"INVALID_SURVEY_DATE: '{s}' is not a valid calendar date; manual confirmation required."
+        return None
+    # Month-name dates (e.g. "Feb 30 2026", "15 December 2026", "14-May-26")
+    for fmt in ("%d %B %Y", "%d %b %Y", "%d-%b-%y", "%d-%b-%Y", "%B %d %Y", "%b %d %Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            _dt.datetime.strptime(s, fmt)
+            return None
+        except ValueError:
+            continue
+    if re.search(r"(?i)\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", s):
+        return f"INVALID_SURVEY_DATE: '{s}' is not a valid calendar date; manual confirmation required."
     return None
 
+
+def _extract_document_metadata(page_text: str) -> dict[str, Any]:
+    """Extract document-first header metadata from both colon-style and table-row texts."""
+    meta: dict[str, Any] = {
+        "end_client_name": None,
+        "contractor_company": None,
+        "site_name": None,
+        "site_address": None,
+        "survey_date": None,
+        "survey_standard": None,
+        "total_doors_declared": None,
+        "jurisdiction": None,
+        "job_reference": None,
+    }
+    if not page_text:
+        return meta
+
+    def _clean_meta(value: str) -> str:
+        s = re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", value.strip())
+        return re.sub(r"\s+", " ", s).strip(" ·|;,-")
+
+    _next_label = (
+        r"(?:\s+(?:Project:|Site(?:\s+Address)?:|Client(?:\s*/\s*End[- ]User)?:|"
+        r"Inspecting\s+Contractor:|Job\s+Reference:|Reference\s+Standard:|Standard:|"
+        r"Survey\s+date:|Inspection\s+Date:|Jurisdiction:|Total\s+door\s+records:|"
+        r"Exported\s+Rows:|Door\s+Schedule|Door\s+ID)|\r?\n|$)"
+    )
+
+    # 1. Colon-style headers (multi-line safe with re.M and explicit \r?\n lookahead)
+    colon_patterns = {
+        "site_name": rf"(?:^|\n)\s*Project:\s*([^\r\n]+?)(?={_next_label})",
+        "site_address": rf"(?:^|\n)\s*(?:Site\s+Address|Site):\s*([^\r\n]+?)(?=\s*(?:·|\|)|{_next_label})",
+        "end_client_name": rf"(?:^|\n)\s*(?:Client\s*/\s*End[- ]User|Client):\s*([^\r\n]+?)(?={_next_label})",
+        "contractor_company": rf"(?:^|\n)\s*Inspecting\s+Contractor:\s*([^\r\n]+?)(?={_next_label})",
+        "survey_date": rf"(?:^|\n)\s*(?:Survey\s+date|Inspection\s+Date):\s*([^\r\n]+?)(?={_next_label})",
+        "jurisdiction": rf"(?:^|\n)\s*Jurisdiction:\s*([^\r\n]+?)(?={_next_label})",
+        "job_reference": rf"(?:^|\n)\s*Job\s+Reference:\s*([A-Za-z0-9_./-]+)(?={_next_label})",
+    }
+    for key, pattern in colon_patterns.items():
+        match = re.search(pattern, page_text, re.I | re.M)
+        if match:
+            val = _clean_meta(match.group(1))
+            if val:
+                meta[key] = val
+
+    # 2. Colon-less table-row metadata (e.g. Oakwood / mobile-app exports)
+    table_row_patterns = {
+        "end_client_name": r"Client\s*/\s*End[- ]User\s*:?\s+(.+?)(?=\s+(?:Job Reference|Site Address|Inspection Date|Survey Date|Inspecting Contractor|Jurisdiction|Exported Rows|Billable Unit)\b|\r?\n|$)",
+        "job_reference": r"Job Reference\s*:?\s+([A-Za-z0-9_./-]+)(?=\s+(?:Site Address|Inspection Date|Inspecting Contractor|Jurisdiction)\b|\r?\n|$)",
+        "site_address": r"Site Address\s*:?\s+(.+?)(?=\s+(?:Inspection Date|Survey Date|Inspecting Contractor|Jurisdiction|Exported Rows|Billable Unit)\b|\r?\n|$)",
+        "survey_date": r"(?:Inspection Date|Survey Date)\s*:?\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}|\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4})",
+        "contractor_company": r"Inspecting Contractor\s*:?\s+(.+?)(?=\s+(?:Jurisdiction|Exported Rows|Billable Unit|Door[- ]by[- ]Door|Door ID)\b|\r?\n|$)",
+        "jurisdiction": r"Jurisdiction\s*:?\s+([A-Za-z &/-]+?)(?=\s+(?:Exported Rows|Billable Unit|Door[- ]by[- ]Door|Total door records)\b|\r?\n|$)",
+    }
+    for key, pattern in table_row_patterns.items():
+        if not meta.get(key):
+            match = re.search(pattern, page_text, re.I | re.M)
+            if match:
+                val = _clean_meta(match.group(1))
+                if val:
+                    meta[key] = val
+
+    # Derive clean site_name from site_address if Project: was absent
+    if not meta["site_name"] and meta["site_address"]:
+        meta["site_name"] = _clean_meta(meta["site_address"])
+
+    # Normalize known UK jurisdiction canonical labels; preserve unknown jurisdictions verbatim (never default silently!)
+    if meta["jurisdiction"]:
+        j_low = re.sub(r"\s+", " ", meta["jurisdiction"]).casefold()
+        if j_low == "scotland":
+            meta["jurisdiction"] = "Scotland"
+        elif j_low in {"ni", "northern ireland"}:
+            meta["jurisdiction"] = "Northern Ireland"
+        elif j_low == "wales":
+            meta["jurisdiction"] = "Wales"
+        elif j_low in {"england", "england & wales", "england and wales"}:
+            meta["jurisdiction"] = "England & Wales"
+
+    count_match = re.search(r"(?:Total door records|Exported Rows)\s*:?\s*(\d+)\b", page_text, re.I)
+    if count_match:
+        meta["total_doors_declared"] = int(count_match.group(1))
+
+    std_match = re.search(r"BS\s*8214\s*(?::\s*20\d{2}|/\s*BS\s*9999)", page_text, re.I)
+    if std_match:
+        meta["survey_standard"] = _normalise_standard_label(std_match.group(0))
+
+    return meta
+
+
+def _apply_common_meta_and_note_checks(metadata: dict[str, Any], text: str, reasons: list[str], source_label: str) -> None:
+    """Apply identical addendum, conflict, date-validity, and jurisdiction checks across all 4 formats."""
+    if text:
+        if _ADDENDUM_RE.search(text):
+            reasons.append(f"Revision addendum detected ({source_label}); manual reconciliation required.")
+        if _CONFLICT_NOTES_RE.search(text):
+            reasons.append(f"Potential conflicting survey notes detected ({source_label}); manual reconciliation required.")
+    date_issue = _validate_survey_date(metadata.get("survey_date"))
+    if date_issue:
+        reasons.append(date_issue)
+    jur = metadata.get("jurisdiction")
+    if jur and jur not in {"England & Wales", "Wales", "Scotland", "Northern Ireland"}:
+        reasons.append(f"UNRECOGNIZED_JURISDICTION: '{jur}' requires manual confirmation.")
+
+
+def _safe_zip_read_all_xml(zf: zipfile.ZipFile, max_total_bytes: int, label: str) -> dict[str, bytes]:
+    """Stream-read ZIP entries enforcing real decompressed byte limits (defeats spoofed headers) and full DTD scan."""
+    total = 0
+    xml_entries: dict[str, bytes] = {}
+    for info in zf.infolist():
+        if info.file_size > max_total_bytes:
+            raise ValueError(f"{label} exceeds safe uncompressed size limit")
+        chunks: list[bytes] = []
+        with zf.open(info, "r") as stream:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_total_bytes:
+                    raise ValueError(f"{label} exceeds safe uncompressed size limit")
+                if info.filename.lower().endswith(".xml"):
+                    chunks.append(chunk)
+        if info.filename.lower().endswith(".xml"):
+            data = b"".join(chunks)
+            upper = data.decode("utf-8", errors="ignore").upper()
+            if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+                raise ValueError(f"{label} contains forbidden XML DTD/entity declarations")
+            xml_entries[info.filename] = data
+    return xml_entries
+
+
+def _empty_metadata() -> dict[str, Any]:
+    return {
+        "end_client_name": None, "contractor_company": None, "site_name": None,
+        "site_address": None, "survey_date": None, "survey_standard": None,
+        "total_doors_declared": None, "jurisdiction": None, "job_reference": None,
+    }
+
+
+def _normalise_census_token(raw_token: str) -> str:
+    return re.sub(r"\s+", " ", raw_token.strip().upper()).replace(" ( ", " (")
+
+
+def _extract_census_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    for match in _CENSUS_DOOR_ID.finditer(text or ""):
+        token = _normalise_census_token(match.group(0))
+        compact = token.replace(" ", "")
+        if _BLOCKED_DOOR_REF.match(compact) or _COMPACT_FIRE_RATING.match(compact) or _NON_DOOR_CENSUS_PREFIX.match(compact):
+            continue
+        if _CONCAT_DOOR_ID.match(compact):
+            continue
+        tokens.append(token)
+    return tokens
+
+
 def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
-    """Parse only explicitly headed Door Schedules; scanned/image pages fail closed to HOLD."""
+    """Parse digital/mixed schedule PDFs; filter hidden/tiny text and classify pages accurately."""
     try:
         import pdfplumber
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("pdfplumber is required for deterministic PDF extraction") from exc
     if not data or not data.startswith(b"%PDF-"):
         raise ValueError("Input is not a PDF")
+
+    security_flags, security_reasons = _inspect_pdf_security(data)
+
     doors: list[dict[str, Any]] = []
-    reasons: list[str] = []
+    reasons: list[str] = list(security_reasons)
     scanned_pages = 0
     schedule_marker_pages = 0
     schedule_header_pages = 0
     rejected_schedule_rows = 0
     inherited_schedule_keys: list[str] | None = None
-    metadata: dict[str, Any] = {"end_client_name": None, "contractor_company": None, "site_name": None,
-        "site_address": None, "survey_date": None, "survey_standard": None, "total_doors_declared": None}
+    page_classifications: list[str] = []
+    census_ids: list[str] = []
+    metadata: dict[str, Any] = _empty_metadata()
+
     with pdfplumber.open(io.BytesIO(data)) as pdf:
-        for page_no, page in enumerate(pdf.pages, start=1):
+        for page_no, raw_page in enumerate(pdf.pages, start=1):
+            page, hidden_flags, hidden_reasons = _filter_visible_page(raw_page, page_no)
+            security_flags.extend(hidden_flags)
+            reasons.extend(hidden_reasons)
+            if page is None:
+                page_classifications.append("EXCLUDED_SECURITY")
+                continue
+
             page_text = page.extract_text() or ""
             if re.search(r"\b(?:door[- ]by[- ]door\s+schedule|door\s+schedule)\b", page_text, re.I):
                 schedule_marker_pages += 1
-            if re.search(r"\baddendum\s+[A-Z0-9-]+", page_text, re.I):
+            if _ADDENDUM_RE.search(page_text):
                 reasons.append(f"Revision addendum detected on page {page_no}; manual reconciliation required.")
-            if re.search(r"\b(conflicting|contradictory|supersedes|superseded|amended dimension|tally discrepancy)\b", page_text, re.I):
+            if _CONFLICT_NOTES_RE.search(page_text):
                 reasons.append(f"Potential conflicting survey notes on page {page_no}; manual reconciliation required.")
-            page_area = max(float(page.width) * float(page.height), 1.0)
-            large_image = any(
-                float(img.get("width", 0)) * float(img.get("height", 0)) >= page_area * 0.30
-                for img in (page.images or [])
-            )
-            if large_image or (len(page_text.strip()) < 40 and not page.extract_tables()):
-                scanned_pages += 1
-                reasons.append(f"Image/scanned content detected on page {page_no}; manual review required.")
+
             try:
                 tables = page.extract_tables() or []
             except Exception:
                 tables = []
                 reasons.append(f"Table extraction uncertain on page {page_no}; manual review required.")
+
+            # Accurate page classification: DIGITAL / MIXED / IMAGE_ONLY
+            page_area = max(float(raw_page.width) * float(raw_page.height), 1.0)
+            has_any_image = bool(raw_page.images)
+            large_image = any(
+                float(img.get("width", 0)) * float(img.get("height", 0)) >= page_area * 0.30
+                for img in (raw_page.images or [])
+            )
+            has_door_card_labels = bool(
+                re.search(r"(?im)\bdoor\s+(?:id|ref(?:erence)?|no\.?|number)\s*[:=]", page_text)
+                and re.search(r"(?im)\b(?:status|outcome|result)\s*[:=]", page_text)
+            )
+            has_digital_schedule = bool(tables) or has_door_card_labels or len(page_text.strip()) >= 200
+            if has_any_image and ((len(page_text.strip()) < 40 and not tables) or (large_image and not has_digital_schedule)):
+                page_class = "IMAGE_ONLY"
+                scanned_pages += 1
+                reasons.append(f"Image/scanned content detected on page {page_no}; manual review required.")
+            elif large_image and has_digital_schedule:
+                page_class = "MIXED"
+                if not tables and not has_door_card_labels:
+                    reasons.append(f"MIXED_PAGE_LARGE_IMAGE_REVIEW: page {page_no} has a large embedded image without structured digital schedule; manual review required.")
+            else:
+                page_class = "DIGITAL"
+            page_classifications.append(page_class)
+
             page_has_schedule_header = False
+            page_doors_before = len(doors)
             for table in tables:
-                has_header = any(_is_schedule_header(row) for row in table[:5])
-                records = _table_records(table, inherited_schedule_keys)
+                has_header = any(_is_schedule_header(row) for row in table[:_HEADER_SCAN_ROWS])
+                records = _table_records(
+                    table,
+                    inherited_schedule_keys,
+                    source_label=f"PDF page {page_no}",
+                    extra_reasons=reasons,
+                )
                 if records is None:
                     continue
                 page_has_schedule_header = True
                 if has_header:
-                    header_row = next(row for row in table[:5] if _is_schedule_header(row))
+                    header_row = next(row for row in table[:_HEADER_SCAN_ROWS] if _is_schedule_header(row))
                     inherited_schedule_keys = [_header_kind(cell) for cell in header_row]
                     schedule_header_pages += 1
                 if not records:
@@ -428,13 +1282,11 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         rejected_schedule_rows += 1
                         reasons.append(f"{review_reason} Page {page_no}.")
                         continue
-                    # A genuine single-door schedule row with an invalid status remains fatal.
-                    parsed_door = _door(row, page_no + page_offset)
-                    if parsed_door.get("_review_reason"):
-                        reasons.append(f"{parsed_door['_review_reason']}: substantive defect/notes text on PASS door; manual review required.")
+                    parsed_door = _door(row, page_no + page_offset, allow_unknown_status=True, row_index=row.get("__row_index__"))
+                    _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
                     doors.append(parsed_door)
-            # Never let a coordinate heuristic override an explicitly detected but
-            # ambiguous table schedule. Use it only when this page has no table header.
+
+            # Coordinate heuristic when page has no explicit table grid
             if not page_has_schedule_header and page_text:
                 words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
                 bands: list[list[dict[str, Any]]] = []
@@ -452,7 +1304,7 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         header_top = sum(w["top"] for w in band) / len(band)
                         break
                 if header_top is not None:
-                    for band in bands:
+                    for b_idx, band in enumerate(bands):
                         top = sum(w["top"] for w in band) / len(band)
                         if top <= header_top + 4:
                             continue
@@ -465,26 +1317,52 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         location = " ".join(w["text"] for w in line if 82 <= w["x0"] < 181)
                         rating = " ".join(w["text"] for w in line if 181 <= w["x0"] < 230)
                         findings = " ".join(w["text"] for w in line if w["x0"] >= 298)
-                        doors.append(_door({
+                        parsed_door = _door({
                             "door_id": door_id, "location": location, "rating": rating,
                             "status": _status_column_value(status), "findings": findings,
-                        }, page_no + page_offset))
+                        }, page_no + page_offset, allow_unknown_status=True, row_index=b_idx + 1)
+                        _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
+                        doors.append(parsed_door)
+
+            # Vertical door-card fallback (Bolster / BORIS / RiskBase style)
+            if len(doors) == page_doors_before and page_text:
+                card_doors, card_reasons = _parse_door_card_blocks(page_text, page_no + page_offset)
+                reasons.extend(card_reasons)
+                for parsed_door in card_doors:
+                    _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
+                    doors.append(parsed_door)
+
+            # Multi-page metadata & building/site conflict detection
+            page_meta = _extract_document_metadata(page_text)
             if page_no == 1 and page_offset == 0:
-                for key, pattern in {
-                    "site_name": r"Project:\s*(.*?)(?=\s+(?:Site:|Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "site_address": r"Site:\s*(.*?)(?=\s+(?:Client(?:\s*/\s*End[- ]User)?:|Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "end_client_name": r"(?:Client\s*/\s*End[- ]User|Client):\s*(.*?)(?=\s+(?:Survey date:|Total door records:|Door Schedule|Door ID)|$)",
-                    "survey_date": r"Survey date:\s*(.*?)(?=\s+(?:Total door records:|Door Schedule|Door ID)|$)",
-                }.items():
-                    match = re.search(pattern, page_text, re.I | re.S)
-                    if match:
-                        metadata[key] = re.sub(r"\s+", " ", re.sub(r"^\s*(?:\[TEST\]\s*)?[-.:–—]*\s*", "", match.group(1).strip()))
-                count_match = re.search(r"Total door records:\s*(\d+)", page_text, re.I)
-                if count_match:
-                    metadata["total_doors_declared"] = int(count_match.group(1))
-                std_match = re.search(r"BS\s*8214\s*(?::\s*20\d{2}|/\s*BS\s*9999)", page_text, re.I)
-                if std_match:
-                    metadata["survey_standard"] = re.sub(r"\s+", "", std_match.group(0))
+                metadata = page_meta
+                date_issue = _validate_survey_date(metadata.get("survey_date"))
+                if date_issue:
+                    reasons.append(date_issue)
+                jur = metadata.get("jurisdiction")
+                if jur and jur not in {"England & Wales", "Wales", "Scotland", "Northern Ireland"}:
+                    reasons.append(f"UNRECOGNIZED_JURISDICTION: '{jur}' requires manual confirmation.")
+            else:
+                for key in ("site_name", "site_address", "end_client_name", "jurisdiction"):
+                    prev_val = metadata.get(key)
+                    new_val = page_meta.get(key)
+                    if new_val and prev_val and new_val.casefold() != prev_val.casefold():
+                        reasons.append(
+                            f"MULTI_SITE_OR_BLOCK_CONFLICT: page {page_no} declares different {key} ('{new_val}' vs '{prev_val}'); manual confirmation required."
+                        )
+                    elif new_val and not prev_val:
+                        metadata[key] = new_val
+                if page_meta.get("survey_standard") and not metadata.get("survey_standard"):
+                    metadata["survey_standard"] = page_meta["survey_standard"]
+                if page_meta.get("total_doors_declared") is not None and metadata.get("total_doors_declared") is None:
+                    metadata["total_doors_declared"] = page_meta["total_doors_declared"]
+
+            # Independent census of door-ID tokens on every non-empty schedule/text page
+            if page_doors_before < len(doors) or page_has_schedule_header or _extract_census_tokens(page_text):
+                # Avoid counting cover/metadata-only pages unless schedule tokens actually appear
+                if page_doors_before < len(doors) or page_has_schedule_header or re.search(r"(?i)\b(?:door[- ]by[- ]door|door\s+schedule|block\s+[a-z0-9])\b", page_text):
+                    census_ids.extend(_extract_census_tokens(page_text))
+
     if not doors:
         reasons.append(
             "ZERO_DOORS_DIAGNOSTIC: no valid records extracted; "
@@ -494,53 +1372,498 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
         )
         if not scanned_pages:
             reasons.append("No confirmed Door Schedule rows were extracted; manual review required.")
+
+    raw_unique_census = list(dict.fromkeys(census_ids))
+    # Do not double-count bare base Door IDs mentioned in prose when block-qualified variants exist (e.g. FD-01 vs FD-01 (BLOCK A)).
+    unique_census_ids = [
+        tok for tok in raw_unique_census
+        if "(" in tok or not any(other.startswith(f"{tok} (") for other in raw_unique_census)
+    ]
+    # Compare parsed unique doors (normalizing block suffix if any) against census
+    parsed_unique_ids = list(dict.fromkeys(d["door_id"] for d in doors))
+    if unique_census_ids and len(unique_census_ids) > len(parsed_unique_ids):
+        reasons.append(
+            f"HOLD_EXTRACTION_INCOMPLETE: independent census found {len(unique_census_ids)} unique Door IDs vs {len(parsed_unique_ids)} extracted."
+        )
     hold = bool(reasons or scanned_pages or not doors)
     return metadata | {
-        "doors": doors, "_parser": "pdfplumber-deterministic",
-        "_review_reasons": reasons, "scanned_pages": scanned_pages,
-        "needs_review": hold, "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
+        "doors": doors,
+        "_parser": "pdfplumber-deterministic",
+        "_review_reasons": list(dict.fromkeys(reasons)),
+        "_security_flags": list(dict.fromkeys(security_flags)),
+        "page_classifications": page_classifications,
+        "scanned_pages": scanned_pages,
+        "census": {
+            "independent_total": len(unique_census_ids) if unique_census_ids else None,
+            "raw_row_mentions": len(census_ids),
+            "unique_ids": unique_census_ids,
+        },
+        "needs_review": hold,
+        "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
         "quote_blocked": hold or not doors,
     }
 
 
-def parse_csv_bytes(data: bytes) -> dict[str, Any]:
-    decoded = data.decode("utf-8-sig")
+def _decode_csv_bytes(data: bytes) -> tuple[str, str, list[str]]:
+    """Decode CSV with UK-safe fallback chain: UTF-16 BOM -> UTF-8-SIG -> UTF-8 -> CP1252 -> Latin-1."""
+    reasons: list[str] = []
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16"), "utf-16", reasons
+        except UnicodeDecodeError:
+            reasons.append("ENCODING_DECODE_WARNING: UTF-16 BOM detected but decode failed; manual review required.")
+    if b"\x00" in data:
+        reasons.append("BINARY_OR_NUL_BYTES_DETECTED: CSV contains NUL bytes; manual review required.")
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            text = data.decode(encoding)
+            if encoding == "latin-1":
+                reasons.append("ENCODING_FALLBACK_LATIN1: CSV required Latin-1 fallback decoding; manual review required.")
+            return text, encoding, reasons
+        except UnicodeDecodeError:
+            continue
+    reasons.append("ENCODING_FALLBACK_LATIN1: CSV required lossy Latin-1 decoding; manual review required.")
+    return data.decode("latin-1", errors="replace"), "latin-1", reasons
+
+
+def _detect_csv_delimiter(sample: str) -> str:
+    """Safely detect delimiter across ',', ';', '\\t', '|', preferring schedule header consistency."""
+    lines = [ln for ln in sample.splitlines() if ln.strip()][:25]
+    if not lines:
+        return ","
+    candidates = (",", ";", "\t", "|")
+    # Prefer any delimiter that produces a genuine schedule header row in the first 25 lines
+    for delim in candidates:
+        try:
+            parsed_sample = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delim))
+        except csv.Error:
+            continue
+        if any(_is_schedule_header(row) for row in parsed_sample[:_HEADER_SCAN_ROWS]):
+            return delim
     try:
-        dialect = csv.Sniffer().sniff(decoded[:8192], delimiters=",;\t|")
+        dialect = csv.Sniffer().sniff("\n".join(lines), delimiters=",;\t|")
+        return dialect.delimiter
     except csv.Error:
-        dialect = csv.excel
-    reader = csv.DictReader(io.StringIO(decoded), dialect=dialect)
-    if not reader.fieldnames:
+        best_delim, best_score = ",", -1
+        for delim in candidates:
+            counts = [ln.count(delim) for ln in lines[:10]]
+            max_c = max(counts) if counts else 0
+            if max_c >= 1:
+                score = sum(1 for c in counts if c == max_c) * 10 + max_c
+                if score > best_score:
+                    best_delim, best_score = delim, score
+        return best_delim
+
+
+def parse_csv_bytes(data: bytes) -> dict[str, Any]:
+    decoded, encoding, decode_reasons = _decode_csv_bytes(data)
+    reasons: list[str] = list(decode_reasons)
+    delimiter = _detect_csv_delimiter(decoded[:16384])
+
+    # Detect unclosed quotes / malformed CSV quoting BEFORE csv.reader silently swallows rows!
+    if decoded.count('"') % 2 != 0:
+        reasons.append("HOLD_EXTRACTION_INCOMPLETE: CSV_MALFORMED_QUOTING — unbalanced quotes detected; rows may be swallowed.")
+
+    rows = list(csv.reader(io.StringIO(decoded), delimiter=delimiter))
+    if not rows:
         raise ValueError("CSV is missing a header row")
-    doors = []
-    for row in reader:
-        normalized = {_norm_header(key): value for key, value in row.items() if key is not None}
-        if any(normalized.values()):
-            doors.append(_door(normalized))
+
+    header_idx = None
+    for idx, row in enumerate(rows[:_HEADER_SCAN_ROWS]):
+        if _is_schedule_header(row):
+            header_idx = idx
+            break
+    if header_idx is None:
+        header_idx = 0
+
+    raw_header = rows[header_idx]
+    if not any(str(h or "").strip() for h in raw_header):
+        raise ValueError("CSV is missing a header row")
+
+    preamble_lines = [
+        " ".join(str(c).strip() for c in r if c is not None and str(c).strip())
+        for r in rows[:header_idx]
+    ]
+    preamble_text = "\n".join(ln for ln in preamble_lines if ln)
+    metadata = _extract_document_metadata(preamble_text)
+    _apply_common_meta_and_note_checks(metadata, preamble_text, reasons, "CSV preamble")
+
+    # Independent raw candidate row count (before _table_records parsing)
+    raw_data_rows = [
+        r for r in rows[header_idx + 1:]
+        if r and any(str(c or "").strip() for c in r)
+    ]
+    # Check raw line-level Door IDs inside swallowed quoted cells
+    raw_text_after_header = "\n".join("\n".join(r) for r in raw_data_rows)
+    raw_census_ids = list(dict.fromkeys(_extract_census_tokens(raw_text_after_header)))
+    if len(raw_data_rows) > 0 and any("\n" in str(c) and len(str(c).splitlines()) >= 3 and re.search(r"(?i)\bFD[-_ ]?\d+", str(c)) for r in raw_data_rows for c in r):
+        if "HOLD_EXTRACTION_INCOMPLETE" not in " ".join(reasons):
+            reasons.append("HOLD_EXTRACTION_INCOMPLETE: CSV_MALFORMED_QUOTING — multi-line cell contains embedded door records.")
+
+    records = _table_records(rows[header_idx:], source_label="CSV", extra_reasons=reasons)
+    doors: list[dict[str, Any]] = []
+    rejected_schedule_rows = 0
+    if records is not None:
+        for row in records:
+            review_reason = row.get("__parser_review_reason__")
+            if review_reason:
+                rejected_schedule_rows += 1
+                reasons.append(review_reason)
+                continue
+            parsed = _door(row, 1, allow_unknown_status=True, source_tab="CSV", row_index=row.get("__row_index__"))
+            _append_door_reasons(reasons, parsed, "CSV")
+            doors.append(parsed)
+    else:
+        keys = [_header_kind(h) for h in raw_header]
+        reasons.extend(_check_header_anomalies(raw_header, keys, "CSV"))
+        for r_idx, values in enumerate(raw_data_rows, start=header_idx + 2):
+            normalized: dict[str, Any] = {}
+            for i in range(min(len(keys), len(values))):
+                if keys[i] and keys[i] not in normalized:
+                    normalized[keys[i]] = values[i]
+            if any(str(v or "").strip() for v in normalized.values()):
+                try:
+                    parsed = _door(normalized, 1, allow_unknown_status=True, source_tab="CSV", row_index=r_idx)
+                    _append_door_reasons(reasons, parsed, "CSV")
+                    doors.append(parsed)
+                except ValueError:
+                    rejected_schedule_rows += 1
+                    reasons.append(f"UNPARSEABLE_DOOR_ROW: CSV row {r_idx} has unsupported Door ID reference.")
+
     if not doors:
-        raise ValueError("CSV contains no door records")
-    return {"doors": doors, "total_doors_declared": len(doors), "_parser": "csv-deterministic", "_review_reasons": []}
+        reasons.append(f"ZERO_DOORS_DIAGNOSTIC: no valid records extracted from CSV; rejected_schedule_rows={rejected_schedule_rows}.")
+
+    independent_total = len(raw_census_ids) if raw_census_ids else (len({d["door_id"] for d in doors}) if doors else None)
+    if raw_census_ids and len(raw_census_ids) > len({d["door_id"] for d in doors}):
+        reasons.append(
+            f"HOLD_EXTRACTION_INCOMPLETE: independent census found {len(raw_census_ids)} unique Door IDs vs {len({d['door_id'] for d in doors})} extracted."
+        )
+    hold = bool(reasons or not doors)
+    return metadata | {
+        "doors": doors,
+        "_parser": f"csv-deterministic({encoding})",
+        "_review_reasons": list(dict.fromkeys(reasons)),
+        "_security_flags": [],
+        "census": {"independent_total": independent_total},
+        "needs_review": hold,
+        "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
+        "quote_blocked": hold or not doors,
+    }
+
+
+def _normalise_xlsx_cell(val: Any) -> Any:
+    import datetime as _dt
+    if isinstance(val, _dt.datetime):
+        return val.date().isoformat()
+    if isinstance(val, _dt.date):
+        return val.isoformat()
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    return val
+
+
+def _extract_xlsx_sheet_rows(sheet, raw_sheet=None) -> tuple[list[list[Any]], list[int], list[str]]:
+    """Read visible rows from an openpyxl worksheet, expanding merged cells and flagging hidden rows / uncached formulas."""
+    max_r = sheet.max_row or 0
+    max_c = sheet.max_column or 0
+    if max_r == 0 or max_c == 0:
+        return [], [], []
+    merged_values: dict[tuple[int, int], Any] = {}
+    for merged_range in list(getattr(sheet.merged_cells, "ranges", [])):
+        top_val = _normalise_xlsx_cell(sheet.cell(merged_range.min_row, merged_range.min_col).value)
+        if top_val is not None:
+            for r in range(merged_range.min_row, merged_range.max_row + 1):
+                for c in range(merged_range.min_col, merged_range.max_col + 1):
+                    merged_values[(r, c)] = top_val
+
+    hidden_rows = sorted(
+        r_idx for r_idx, dim in getattr(sheet, "row_dimensions", {}).items()
+        if getattr(dim, "hidden", False)
+    )
+    non_empty_hidden: list[int] = []
+    uncached_formula_cells: list[str] = []
+    grid: list[list[Any]] = []
+    for r in range(1, max_r + 1):
+        if r in hidden_rows:
+            if any(sheet.cell(r, c).value is not None and str(sheet.cell(r, c).value).strip() for c in range(1, max_c + 1)):
+                non_empty_hidden.append(r)
+            continue
+        row_vals = []
+        for c in range(1, max_c + 1):
+            cell = sheet.cell(r, c)
+            val = merged_values.get((r, c), _normalise_xlsx_cell(cell.value))
+            if val is None and raw_sheet is not None:
+                raw_cell = raw_sheet.cell(r, c)
+                raw_val = raw_cell.value
+                if raw_cell.data_type == "f":
+                    uncached_formula_cells.append(f"R{r}C{c}")
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        val = raw_val
+                elif isinstance(raw_val, str) and raw_val.strip():
+                    val = raw_val
+            row_vals.append(val)
+        grid.append(row_vals)
+    return grid, non_empty_hidden, uncached_formula_cells
 
 
 def parse_xlsx_bytes(data: bytes) -> dict[str, Any]:
-    book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    if not data:
+        raise ValueError("XLSX file is empty (0 bytes)")
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError("Input is not a valid XLSX archive")
+    security_flags: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        _safe_zip_read_all_xml(zf, _MAX_DOCX_UNCOMPRESSED_BYTES, "XLSX")
+        if any(n.lower().endswith("vbaproject.bin") for n in zf.namelist()):
+            security_flags.append("XLSM_MACROS_DETECTED")
+
+    book = load_workbook(io.BytesIO(data), read_only=False, data_only=True)
+    raw_book = load_workbook(io.BytesIO(data), read_only=False, data_only=False)
     try:
-        sheet = book.active
-        rows = sheet.iter_rows(values_only=True)
-        header = next(rows, None)
-        if not header:
-            raise ValueError("XLSX is missing a header row")
-        keys = [_norm_header(value) for value in header]
-        doors = []
-        for values in rows:
-            normalized = {keys[index]: values[index] for index in range(min(len(keys), len(values))) if keys[index]}
-            if any(value is not None and str(value).strip() for value in normalized.values()):
-                doors.append(_door(normalized))
-        if not doors:
-            raise ValueError("XLSX contains no door records")
-        return {"doors": doors, "total_doors_declared": len(doors), "_parser": "xlsx-deterministic", "_review_reasons": []}
+        reasons: list[str] = []
+        if "XLSM_MACROS_DETECTED" in security_flags:
+            reasons.append("XLSM_MACROS_DETECTED: macro-enabled workbook requires manual security review.")
+        hidden_sheets = [ws.title for ws in book.worksheets if ws.sheet_state != "visible"]
+        if hidden_sheets:
+            reasons.append(f"Hidden worksheet(s) ignored during ingestion: {', '.join(hidden_sheets)}.")
+
+        metadata: dict[str, Any] = _empty_metadata()
+        survey_tabs: list[tuple[str, list[dict[str, Any]]]] = []
+        all_census_ids: list[str] = []
+        rejected_schedule_rows = 0
+
+        for ws in book.worksheets:
+            if ws.sheet_state != "visible":
+                continue
+            raw_ws = raw_book[ws.title] if ws.title in raw_book.sheetnames else None
+            grid, non_empty_hidden, uncached_formulas = _extract_xlsx_sheet_rows(ws, raw_ws)
+            if non_empty_hidden:
+                reasons.append(
+                    f"HIDDEN_ROWS_SKIPPED:{ws.title}:{len(non_empty_hidden)} hidden non-empty row(s) skipped; manual review required."
+                )
+            if uncached_formulas:
+                reasons.append(
+                    f"XLSX_UNCACHED_FORMULA:{ws.title}:{len(uncached_formulas)} formula cell(s) lack cached values; manual review required."
+                )
+            header_idx = None
+            for idx, row in enumerate(grid[:_HEADER_SCAN_ROWS]):
+                if _is_schedule_header(row):
+                    header_idx = idx
+                    break
+            if header_idx is None:
+                continue
+
+            preamble_text = "\n".join(
+                " ".join(str(c).strip() for c in r if c is not None and str(c).strip())
+                for r in grid[:header_idx]
+            )
+            tab_meta = _extract_document_metadata(preamble_text)
+            if not any(metadata.values()):
+                metadata = tab_meta
+                _apply_common_meta_and_note_checks(metadata, preamble_text, reasons, f"XLSX {ws.title}")
+            else:
+                _apply_common_meta_and_note_checks(tab_meta, preamble_text, reasons, f"XLSX {ws.title}")
+
+            # Collect raw census tokens across schedule rows
+            raw_after = "\n".join(str(c or "") for r in grid[header_idx + 1:] for c in r)
+            all_census_ids.extend(_extract_census_tokens(raw_after))
+
+            records = _table_records(grid[header_idx:], source_label=f"XLSX {ws.title}", extra_reasons=reasons)
+            if records is None:
+                continue
+            tab_doors: list[dict[str, Any]] = []
+            for row in records:
+                review_reason = row.get("__parser_review_reason__")
+                if review_reason:
+                    rejected_schedule_rows += 1
+                    reasons.append(review_reason)
+                    continue
+                parsed = _door(row, 1, allow_unknown_status=True, source_tab=ws.title, row_index=row.get("__row_index__"))
+                _append_door_reasons(reasons, parsed, ws.title)
+                tab_doors.append(parsed)
+            if tab_doors:
+                survey_tabs.append((ws.title, tab_doors))
+
+        if not survey_tabs:
+            # Fallback: try active sheet row 1 (passing raw_ws!)
+            ws = book.active
+            raw_ws = raw_book[ws.title] if ws.title in raw_book.sheetnames else None
+            grid, non_empty_hidden, uncached_formulas = _extract_xlsx_sheet_rows(ws, raw_ws)
+            if not grid:
+                raise ValueError("XLSX is missing a header row")
+            keys = [_header_kind(val) for val in grid[0]]
+            reasons.extend(_check_header_anomalies(grid[0], keys, f"XLSX {ws.title}"))
+            tab_doors = []
+            for r_idx, values in enumerate(grid[1:], start=2):
+                normalized: dict[str, Any] = {}
+                for i in range(min(len(keys), len(values))):
+                    if keys[i] and keys[i] not in normalized:
+                        normalized[keys[i]] = values[i]
+                if any(v is not None and str(v).strip() for v in normalized.values()):
+                    try:
+                        parsed = _door(normalized, 1, allow_unknown_status=True, source_tab=ws.title, row_index=r_idx)
+                        _append_door_reasons(reasons, parsed, ws.title)
+                        tab_doors.append(parsed)
+                    except ValueError:
+                        rejected_schedule_rows += 1
+                        reasons.append(f"UNPARSEABLE_DOOR_ROW: XLSX {ws.title} row {r_idx} has unsupported Door ID reference.")
+            if not tab_doors:
+                raise ValueError("XLSX contains no door records")
+            survey_tabs.append((ws.title, tab_doors))
+
+        if len(survey_tabs) > 1:
+            tab_names = ", ".join(name for name, _ in survey_tabs)
+            reasons.append(
+                f"CONFLICTING_SURVEY_TABS: Multiple schedule worksheets detected ({tab_names}); manual confirmation required."
+            )
+
+        doors = [d for _name, tab_doors in survey_tabs for d in tab_doors]
+        unique_census = list(dict.fromkeys(all_census_ids))
+        independent_total = len(unique_census) if unique_census else (len({d["door_id"] for d in doors}) if doors else None)
+        if unique_census and len(unique_census) > len({d["door_id"] for d in doors}):
+            reasons.append(
+                f"HOLD_EXTRACTION_INCOMPLETE: independent census found {len(unique_census)} unique Door IDs vs {len({d['door_id'] for d in doors})} extracted."
+            )
+        hold = bool(reasons or not doors)
+        return metadata | {
+            "doors": doors,
+            "_parser": "xlsx-deterministic",
+            "_review_reasons": list(dict.fromkeys(reasons)),
+            "_security_flags": security_flags,
+            "census": {"independent_total": independent_total},
+            "needs_review": hold,
+            "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
+            "quote_blocked": hold or not doors,
+        }
     finally:
         book.close()
+        raw_book.close()
+
+
+def _docx_element_text(elem, ns: dict[str, str]) -> str:
+    """Extract paragraph text preserving <w:br/> as newline and <w:tab/> as space."""
+    parts: list[str] = []
+    for node in elem.iter():
+        local = node.tag.rsplit("}", 1)[-1]
+        if local == "t" and node.text:
+            parts.append(node.text)
+        elif local in {"br", "cr"}:
+            parts.append("\n")
+        elif local == "tab":
+            parts.append(" ")
+    return "".join(parts)
+
+
+def _iter_docx_blocks(container, ns: dict[str, str]):
+    """Yield direct blocks including tables/paragraphs inside <w:sdt>/<w:sdtContent> content controls."""
+    for child in container:
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag in {"p", "tbl"}:
+            yield tag, child
+        elif tag == "sdt":
+            sdt_content = child.find("w:sdtContent", ns)
+            if sdt_content is not None:
+                yield from _iter_docx_blocks(sdt_content, ns)
+
+
+def parse_docx_bytes(data: bytes) -> dict[str, Any]:
+    """Parse OOXML DOCX tables and paragraphs safely with stdlib zipfile + streaming bounded XML."""
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    if not data or not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError("Input is not a valid DOCX archive")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        xml_entries = _safe_zip_read_all_xml(zf, _MAX_DOCX_UNCOMPRESSED_BYTES, "DOCX")
+        if "word/document.xml" not in xml_entries:
+            raise ValueError("DOCX is missing word/document.xml")
+        xml_bytes = xml_entries["word/document.xml"]
+
+    root = ET.fromstring(xml_bytes)  # noqa: S314 # nosec B314
+    body = root.find("w:body", ns)
+    if body is None:
+        raise ValueError("DOCX document body missing")
+
+    paragraphs: list[str] = []
+    doors: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    census_tokens: list[str] = []
+    inherited_keys: list[str] | None = None
+    merged_detected = False
+
+    # Check headers/footers/comments for addenda or conflicting notes without copying raw PII text
+    for name, extra_xml in xml_entries.items():
+        if re.match(r"^word/(?:header|footer|comments)\d*\.xml$", name, re.I):
+            extra_txt = " ".join(ET.fromstring(extra_xml).itertext())  # noqa: S314 # nosec B314
+            if _ADDENDUM_RE.search(extra_txt):
+                reasons.append("Revision addendum detected (DOCX header/comment); manual reconciliation required.")
+            if _CONFLICT_NOTES_RE.search(extra_txt):
+                reasons.append("Potential conflicting survey notes detected (DOCX header/comment); manual reconciliation required.")
+
+    for tag, child in _iter_docx_blocks(body, ns):
+        if tag == "p":
+            txt = _docx_element_text(child, ns).strip()
+            if txt:
+                paragraphs.append(txt)
+        elif tag == "tbl":
+            table_rows: list[list[str]] = []
+            for tr in child.findall("w:tr", ns):
+                cells: list[str] = []
+                for tc in tr.findall("w:tc", ns):
+                    tc_pr = tc.find("w:tcPr", ns)
+                    if tc_pr is not None and (tc_pr.find("w:gridSpan", ns) is not None or tc_pr.find("w:vMerge", ns) is not None):
+                        merged_detected = True
+                    # Join multiple <w:p> inside a cell with "\n" so stacked Door IDs/actions stay separated!
+                    para_texts = [_docx_element_text(p, ns).strip() for p in tc.findall("w:p", ns)]
+                    cells.append("\n".join(pt for pt in para_texts if pt))
+                table_rows.append(cells)
+
+            has_header = any(_is_schedule_header(r) for r in table_rows[:_HEADER_SCAN_ROWS])
+            records = _table_records(table_rows, inherited_keys, source_label="DOCX table", extra_reasons=reasons)
+            if records is None:
+                continue
+            header_idx_docx = next((i for i, r in enumerate(table_rows[:_HEADER_SCAN_ROWS]) if _is_schedule_header(r)), None)
+            if has_header and header_idx_docx is not None:
+                inherited_keys = [_header_kind(c) for c in table_rows[header_idx_docx]]
+                data_rows_docx = table_rows[header_idx_docx + 1:]
+            else:
+                data_rows_docx = table_rows
+            for row_cells in data_rows_docx:
+                census_tokens.extend(_extract_census_tokens("\n".join(row_cells)))
+
+            for row in records:
+                review_reason = row.get("__parser_review_reason__")
+                if review_reason:
+                    reasons.append(review_reason)
+                    continue
+                parsed = _door(row, 1, allow_unknown_status=True, source_tab="DOCX", row_index=row.get("__row_index__"))
+                _append_door_reasons(reasons, parsed, "DOCX")
+                doors.append(parsed)
+
+    if merged_detected:
+        reasons.append("DOCX_MERGED_CELLS_DETECTED: merged table cells found; manual column-alignment verification required.")
+
+    full_para_text = "\n".join(paragraphs)
+    metadata = _extract_document_metadata(full_para_text)
+    _apply_common_meta_and_note_checks(metadata, full_para_text, reasons, "DOCX body")
+
+    if not doors:
+        reasons.append("ZERO_DOORS_DIAGNOSTIC: no valid schedule tables found in DOCX.")
+    unique_census = list(dict.fromkeys(census_tokens))
+    independent_total = len(unique_census) if unique_census else (len({d["door_id"] for d in doors}) if doors else None)
+    if unique_census and len(unique_census) > len({d["door_id"] for d in doors}):
+        reasons.append(
+            f"HOLD_EXTRACTION_INCOMPLETE: independent census found {len(unique_census)} unique Door IDs vs {len({d['door_id'] for d in doors})} extracted."
+        )
+    hold = bool(reasons or not doors)
+    return metadata | {
+        "doors": doors,
+        "_parser": "docx-deterministic",
+        "_review_reasons": list(dict.fromkeys(reasons)),
+        "_security_flags": [],
+        "census": {"independent_total": independent_total},
+        "needs_review": hold,
+        "release_state": "HOLD_TIER_B_MANUAL" if hold else "READY",
+        "quote_blocked": hold or not doors,
+    }
 
 
 def parse_source_bytes(data: bytes, extension: str) -> dict[str, Any]:
@@ -551,4 +1874,8 @@ def parse_source_bytes(data: bytes, extension: str) -> dict[str, Any]:
         return parse_csv_bytes(data)
     if ext in {"xlsx", "xlsm"}:
         return parse_xlsx_bytes(data)
-    raise ValueError("Unsupported survey format; expected PDF, CSV or XLSX")
+    if ext == "xls":
+        raise ValueError("UnsupportedBinaryXLSError: Legacy binary .xls files are not supported; please re-save as .xlsx or .csv.")
+    if ext == "docx":
+        return parse_docx_bytes(data)
+    raise ValueError("Unsupported survey format; expected PDF, CSV, XLSX or DOCX")

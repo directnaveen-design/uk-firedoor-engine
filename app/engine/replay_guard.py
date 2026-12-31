@@ -45,7 +45,18 @@ def verify_request(*, raw_body: bytes, timestamp: str | None, signature: str | N
                    secret: str, legacy_secret: str | None = None,
                    strict: bool | None = None, now: float | None = None) -> ReplayAuthResult:
     """Verify HMAC-SHA256(timestamp + '.' + raw body); legacy only when opted out."""
-    strict_mode = (os.getenv("HMAC_REPLAY_STRICT", "false").strip().lower() in {"1", "true", "yes"}) if strict is None else strict
+    env_strict = os.getenv("HMAC_REPLAY_STRICT")
+    if strict is not None:
+        strict_mode = strict
+    elif env_strict is not None:
+        strict_mode = env_strict.strip().lower() in {"1", "true", "yes"}
+    else:
+        strict_mode = (
+            os.getenv("RAILWAY_ENVIRONMENT", "").strip().lower() == "production"
+            or os.getenv("ENVIRONMENT", "").strip().lower() in {"prod", "production"}
+            or os.getenv("ENV", "").strip().lower() in {"prod", "production"}
+            or os.getenv("RENDER", "").strip().lower() == "true"
+        )
     if not timestamp:
         if strict_mode or not legacy_secret:
             return ReplayAuthResult(False, reason="timestamp_required")

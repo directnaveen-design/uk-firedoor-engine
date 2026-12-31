@@ -64,8 +64,13 @@ def test_genuine_schedule_invalid_status_fails_closed():
         [["Door No", "Location", "Survey Status", "Findings"],
          ["D-01", "Block D", "Maybe", "Unknown condition"]],
     ]])
-    with pytest.raises(ValueError, match="Unsupported or missing inspection status"):
-        parse_pdf_bytes(data)
+    result = parse_pdf_bytes(data)
+    assert len(result["doors"]) == 1
+    assert result["doors"][0]["status"] == "unknown"
+    assert result["needs_review"] is True
+    assert result["quote_blocked"] is True
+    assert result["release_state"] == "HOLD_TIER_B_MANUAL"
+    assert any("UNSUPPORTED_STATUS" in r for r in result["_review_reasons"])
 
 
 
@@ -276,4 +281,4 @@ def test_survey_standard_recognises_bs_8214_slash_bs_9999():
              Table([["Door ID", "Location", "Status", "Findings"], ["D-42", "Level 1", "PASS", "No defect"]])]
     doc.build(story)
     result = parse_pdf_bytes(output.getvalue())
-    assert result["survey_standard"] == "BS8214/BS9999"
+    assert result["survey_standard"] == "BS 8214/BS 9999"

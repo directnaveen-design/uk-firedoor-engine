@@ -315,10 +315,18 @@ def test_009_formula_injection_prefixes_are_neutralized_as_excel_text():
         "-1+1",
         "@SUM(1,1)",
     )
-    for attack in attack_values:
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for idx, attack in enumerate(attack_values, start=1):
         safe = generators.safe_excel_text(attack)
-        assert safe.startswith("'")
-        assert safe[1:] == attack
+        assert safe == attack
+        cell = ws.cell(idx, 1)
+        generators.set_safe_text_cell(cell, attack)
+        assert cell.value == attack
+        assert cell.data_type == "s"
+        assert cell.number_format == "@"
+        assert cell.quotePrefix is True
 
 
 def test_010_requote_route_rejects_cross_contractor_customer_id(monkeypatch):

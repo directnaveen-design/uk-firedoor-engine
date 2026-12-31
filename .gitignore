@@ -1,2 +1,20 @@
-# Hypothesis example database and local test cache
+# Python bytecode & local caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
 .hypothesis/
+.mypy_cache/
+
+# Local virtual environments & secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Local temp/scratch outputs
+firedoor_*
+fdest_qagate_*
+*.log
