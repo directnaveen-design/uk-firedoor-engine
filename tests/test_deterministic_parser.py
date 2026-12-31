@@ -341,3 +341,47 @@ def test_ambiguous_fractional_and_mixed_qty_clauses_fail_closed(clause):
     items = _split_action_items(clause)
     assert len(items) == 1
     assert items[0]["qty"] is None
+
+
+def test_pure_ease_and_adjust_emits_labour_marker_without_collapsing_material_clauses():
+    from app.engine.deterministic_parser import _is_pure_ease_adjust_action, _split_action_items
+
+    pure_cases = [
+        # #14
+        "Ease and adjust door leaf on new hinges to bring 5.0mm hinge-side perimeter gap within <=3.0mm tolerance.",
+        # #21 (re-pinned jamb allowed)
+        "Ease and adjust leaf on re-pinned jamb to close 4.5mm hinge gap to <=3.0mm.",
+        # #48
+        "Ease and adjust leaf on re-hung hinges to bring 5.0mm hinge gap within <=3.0mm tolerance.",
+    ]
+    for clause in pure_cases:
+        assert _is_pure_ease_adjust_action(clause) is True
+        items = _split_action_items(clause)
+        assert items == [{
+            "part_code": "LABOUR_EASE_ADJUST",
+            "part_needed": clause,
+            "custom_description": clause,
+            "qty": 1,
+            "unit": "Adjustment",
+        }]
+
+    # #41: pack behind hinges + fit 3mm hardwood lipping + seals
+    mixed_41 = (
+        "Ease and adjust pair on hinge jambs (pack behind hinges) and fit 3mm hardwood lipping "
+        "to leaf heads to reduce 6.5mm meeting gap and 5.5mm head gap to <=3.0mm "
+        "(existing intact 15x4mm seals retained)."
+    )
+    assert _is_pure_ease_adjust_action(mixed_41) is False
+    assert _split_action_items(mixed_41)[0]["part_code"] == "UNMAPPED"
+
+    # Multi-clause: pure adjust + replace closer must preserve both separately
+    multi = _split_action_items(
+        "Ease and adjust leaf on re-pinned jamb to close 4.5mm hinge gap to <=3.0mm; "
+        "replace closer with 1x EN3-5 closer"
+    )
+    assert len(multi) == 2
+    assert multi[0]["part_code"] == "LABOUR_EASE_ADJUST"
+    assert multi[0]["qty"] == 1
+    assert multi[0]["unit"] == "Adjustment"
+    assert multi[1]["part_code"] == "UNMAPPED"
+    assert multi[1]["qty"] == 1
