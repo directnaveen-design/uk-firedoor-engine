@@ -133,6 +133,22 @@ def _page_has_image_content(page) -> bool:
     return _resources_contain_image(page.get("/Resources"))
 
 
+def _page_image_area_ratio(page) -> tuple[bool, float]:
+    """Return (has_image, pixel_to_page_area_ratio) using XObject metadata only."""
+    try:
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        page_area = max(width * height, 1.0)
+        found, image_pixels = _inspect_resources_for_images(page.get("/Resources"))
+        if not found:
+            return False, 0.0
+        return True, float(image_pixels) / page_area
+    except ValueError:
+        raise
+    except Exception:
+        return False, 0.0
+
+
 def _page_has_large_image(page, min_area_ratio: float = 0.30) -> bool:
     """Return True if a page embeds an image XObject covering >= min_area_ratio of page area."""
     try:
@@ -151,8 +167,42 @@ def _page_has_large_image(page, min_area_ratio: float = 0.30) -> bool:
         return False
 
 
+def _has_structured_digital_door_card(text: str) -> bool:
+    """Return True when extracted text clearly contains a structured digital door card (ID + rating + status)."""
+    if not text or len(text.strip()) < 80:
+        return False
+    has_id = bool(re.search(r"(?im)\bdoor\s*(?:id|ref(?:erence)?|no\.?|number)\s*[:=]\s*[A-Z0-9]", text))
+    has_rating = bool(re.search(r"(?im)\b(?:fire\s*)?rating\s*[:=]\s*(?:FD|EI)\s*(?:20|30|45|60|90|120|240)", text))
+    has_status = bool(re.search(r"(?im)\b(?:status|outcome|result)\s*[:=]\s*(?:pass|fail|no\s+access|not\s+inspected|excluded)", text))
+    has_pipe = bool(re.search(r"(?im)^\s*(?:DOOR|REF|ASSET)\s+[A-Z0-9/-]+\s*\|", text))
+    return (has_id and has_rating and has_status) or (has_pipe and has_rating and has_status)
+
+
+def _rendered_max_image_area_ratio(chunk_bytes: bytes, page_idx: int) -> float | None:
+    """Return max rendered image area / page area ratio using pdfplumber layout geometry."""
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(chunk_bytes)) as pdf:
+            p = pdf.pages[page_idx]
+            page_area = max(float(p.width) * float(p.height), 1.0)
+            return max(
+                (
+                    (float(img.get("width", 0)) * float(img.get("height", 0))) / page_area
+                    for img in (p.images or [])
+                ),
+                default=0.0,
+            )
+    except Exception:
+        return None
+
+
 def smart_extract_text_and_density(chunk_bytes: bytes, start_page: int) -> tuple[str, bool]:
-    """Blank divider pages are neutral; image-backed sparse and mixed pages use Vision/OCR routing."""
+    """Blank divider pages are neutral; full-page scans and sparse mixed pages use Vision/OCR routing.
+
+    P2-04 refinement: standard digital Bolster/RiskBase/FireDNA door-card pages that embed
+    physical evidence photos (< 60% rendered page area) alongside structured digital door records
+    (ID + rating + status) are treated as rich digital text rather than forcing OCR HOLD.
+    """
     reader = PdfReader(io.BytesIO(chunk_bytes))
     if not reader.pages:
         return "", False
@@ -164,7 +214,13 @@ def smart_extract_text_and_density(chunk_bytes: bytes, start_page: int) -> tuple
         txt = (page.extract_text() or "").strip()
         if len(txt) >= 30:
             if _page_has_large_image(page):
-                mixed_pages += 1
+                rendered_ratio = _rendered_max_image_area_ratio(chunk_bytes, idx)
+                if rendered_ratio is None:
+                    _has_img, rendered_ratio = _page_image_area_ratio(page)
+                if rendered_ratio < 0.60 and _has_structured_digital_door_card(txt):
+                    rich_pages += 1
+                else:
+                    mixed_pages += 1
             else:
                 rich_pages += 1
         elif _page_has_image_content(page):

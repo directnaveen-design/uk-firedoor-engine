@@ -37,7 +37,11 @@ from catalog import PARTS_CATALOG, DOORSET_CODES, catalog_prompt_summary
 from generators import (stage1_boundary_text, generate_excel_pack, generate_prework_pdf,
                          generate_client_tender_schedule, generate_client_tender_pack_pdf,
                          make_site_slug, make_short_ref, generate_plain_text_email_draft)
-from app.engine.deterministic_parser import parse_source_bytes, has_pass_status_defect_contradiction
+from app.engine.deterministic_parser import (
+    SUPPORTED_SURVEY_FORMATS,
+    has_pass_status_defect_contradiction,
+    parse_source_bytes,
+)
 from app.engine.email_preprocessor import (
     classify_attachments,
     is_generic_client_handle,
@@ -275,7 +279,7 @@ class ProcessJobRequest(BaseModel):
     profile_version: str | None = Field(default=None, max_length=100)
     pricing_basis: Literal["ELEMENTAL_BUILDUP", "COMPOSITE_SOR"] | None = None
     standard_version: str | None = Field(default=None, max_length=100)
-    source_format: Literal["pdf", "csv", "xlsx", "xls", "docx"] = "pdf"
+    source_format: Literal["pdf", "xlsx", "xlsm", "csv", "docx"] = "pdf"
     vat_treatment: str | None = Field(default=None, max_length=40)
     cis_mentioned: bool = False
     client_show_markup: bool = False
@@ -4197,7 +4201,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 chunks = [(1, pdf_bytes)]
             chunk_count = len(chunks)
 
-            deterministic_track1 = (not PRODUCTION_AI_ENABLED) or job.source_format in {"csv", "xlsx", "xls", "docx"}
+            deterministic_track1 = (not PRODUCTION_AI_ENABLED) or job.source_format in {
+                fmt for fmt in SUPPORTED_SURVEY_FORMATS if fmt != "pdf"
+            }
             if deterministic_track1:
                 stage = "DETERMINISTIC_EXTRACTION"
                 current_location = f"Parsing {job.source_format.upper()} locally; no external AI calls."
@@ -4239,6 +4245,7 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
 
             chunk_results = []
             chunk_review_reasons = []
+            chunk_advisory_warnings = []
             models_used_set = set()
             chunk_errors = []
             for idx, item in enumerate(raw_chunk_outputs):
@@ -4248,7 +4255,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                     res, mdl = item
                     chunk_results.append(res)
                     chunk_review_reasons.extend(res.get("_review_reasons") or [])
+                    chunk_advisory_warnings.extend(res.get("advisory_warnings") or [])
                     models_used_set.add(mdl)
+            chunk_advisory_warnings = list(dict.fromkeys(scrub_pii_text(str(w)) for w in chunk_advisory_warnings if w))
 
             if chunk_errors or not chunk_results:
                 current_location = "; ".join(chunk_errors) or "No successful extraction chunk was returned."
@@ -4865,6 +4874,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "unmapped_door_ids": unmapped_door_ids,
                 "needs_review": needs_review,
                 "reasons": reasons,
+                "advisory_warnings": list(chunk_advisory_warnings),
+                "operator_review_checklist": list(chunk_advisory_warnings),
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
                 "email_rate_mismatch": commercial.get("email_rate_mismatch", False),
                 "xlsx_path": xlsx_remote,
@@ -4944,6 +4955,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 )
 
             await tracker.append_status(client, gmail_draft_status)
+            if chunk_advisory_warnings:
+                preview_adv = "; ".join(chunk_advisory_warnings[:5])
+                if len(chunk_advisory_warnings) > 5:
+                    preview_adv += f" (+{len(chunk_advisory_warnings) - 5} more)"
+                await tracker.append_status(
+                    client,
+                    f"Operator Advisory Checklist ({len(chunk_advisory_warnings)} non-blocking): {preview_adv}"[:900],
+                )
             if not cb_ok:
                 await tracker.append_status(
                     client,

@@ -53,8 +53,10 @@ _SIGNATURE_IMAGE_NAME_RE = re.compile(
 )
 _SIGNATURE_MAX_BYTES = 80 * 1024  # <= 80 KB inline images are almost always email signature chrome
 
-_SURVEY_EXTS = {".pdf", ".csv", ".xlsx", ".xlsm", ".xls", ".docx"}
-_SPREADSHEET_EXTS = {".csv", ".xlsx", ".xlsm", ".xls"}
+from app.engine.deterministic_parser import SPREADSHEET_SURVEY_EXTS, SUPPORTED_SURVEY_EXTS
+
+_SURVEY_EXTS = SUPPORTED_SURVEY_EXTS
+_SPREADSHEET_EXTS = SPREADSHEET_SURVEY_EXTS
 _RATE_CARD_NAME_RE = re.compile(r"(?i)(?<![a-z0-9])(?:rate[\s_-]*card|pricing|tariff|schedule[\s_-]*of[\s_-]*rates|price[\s_-]*list)(?![a-z0-9])")
 _SOR_TOKEN_RE = re.compile(r"(?i)(?<![a-z0-9])sor(?![a-z0-9])")
 _ADDENDUM_NAME_RE = re.compile(r"(?i)(?<![a-z0-9])(?:addendum|revision|rev[\s_-]*\d+|amendment|clarification|superseded)(?![a-z0-9])")
