@@ -37,7 +37,7 @@ _CENSUS_DOOR_ID = re.compile(
     rf"){_BLOCK_QUAL_RE}?(?![A-Z0-9])",
     re.I,
 )
-_NON_DOOR_CENSUS_PREFIX = re.compile(r"^(?:BS|EN|ISO|PAS|UK|GB|EI|PH|MAT|SIM|TEST|FDEST)(?:[-_ ]?\d|$)", re.I)
+_NON_DOOR_CENSUS_PREFIX = re.compile(r"^(?:BS|EN|ISO|PAS|UK|GB|EI|PH|MAT|SIM|TEST|FDEST|QR)(?:[-_ ]?\d|[-_]|$)", re.I)
 _FIRE_RATING_TOKEN = re.compile(r"^(?:FD|EI)[-_ ]?(?:20|30|45|60|90|120|240)S?$", re.I)
 _COMPACT_FIRE_RATING = re.compile(r"^(?:FD|EI)(?:20|30|45|60|90|120|240)S?$", re.I)
 _BLOCKED_DOOR_REF = re.compile(r"^(?:PH-|MAT-|SIM-|TEST-|FDEST-|R(?:0[1-9]|[1-9]\d)(?:[-_/]|$)|C-0[12](?:[-_/]|$))", re.I)
@@ -69,7 +69,7 @@ _HEADER_SCAN_ROWS = 25
 
 
 def _clean_text(value: Any) -> str:
-    text = str(value or "").replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
+    text = re.sub(r"\(cid:127\)", "•", str(value or "")).replace(chr(0xF0B7), "•").replace(chr(0xF0A7), "•")
     text = text.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     text = text.replace("•", "; ")
     text = re.sub(r"\s*;\s*(?:;\s*)+", "; ", text)
@@ -483,7 +483,7 @@ def _door(
     return door_out
 
 
-_DOOR_HEADERS = {"door_id", "door_ref", "door_reference", "door_no", "door_number"}
+_DOOR_HEADERS = {"door_id", "door_ref", "door_reference", "door_no", "door_number", "id"}
 _STATUS_HEADERS = {"status", "inspection_status", "survey_status", "outcome", "result"}
 _TEXT_FIELD_KEYS = {
     "findings", "observation", "observations", "recorded_observation", "recorded_observations",
@@ -497,7 +497,7 @@ def _header_kind(value: Any) -> str:
     aliases = {
         "door_id": "door_id", "door_ref": "door_ref", "door_reference": "door_reference",
         "door_no": "door_no", "door_number": "door_number", "door": "door_id",
-        "asset_id": "door_id", "ref": "door_ref",
+        "asset_id": "door_id", "ref": "door_ref", "id": "door_id",
         "status": "status", "inspection_status": "inspection_status",
         "survey_status": "survey_status", "outcome": "outcome", "result": "result",
         "compliance_status": "status", "overall_status": "status",
@@ -508,7 +508,7 @@ def _header_kind(value: Any) -> str:
         "recommended_action": "recommended_action", "recommended_actions": "recommended_action",
         "proposed_action": "proposed_action", "proposed_actions": "proposed_action",
         "action": "proposed_action", "actions": "proposed_action",
-        "location": "location", "floor": "floor", "level": "floor",
+        "location": "location", "floor": "floor", "level": "floor", "block_floor": "floor",
         "room": "room", "room_name": "room", "area": "room",
         "rating": "rating", "fire_rating": "fire_rating", "doorset_rating": "doorset_rating",
         "findings": "findings", "observation": "observation", "observations": "observations",
@@ -957,6 +957,163 @@ def _table_records(
     return records
 
 
+_PIPE_CARD_HEADER_RE = re.compile(
+    r"^\s*(?:DOOR|REF|ASSET)\s+([A-Za-z][A-Za-z0-9]*(?:[-_/][A-Za-z0-9]+){1,4})\s*\|\s*(.+?)\s*$",
+    re.I,
+)
+_PIPE_CARD_TAIL_STATUS_RE = re.compile(
+    r"\s+(NOT\s+INSPECTED|NO\s+ACCESS|NON[- ]?COMPLIANT|NOT\s+COMPLIANT|NOT\s+PASSED|UNPASSED|"
+    r"QUARANTINED|EXCLUDED|ON\s+HOLD|PASSED|PASS|FAILED|FAIL|COMPLIANT|DEFECT)\s*$",
+    re.I,
+)
+_PIPE_CARD_TAIL_RATING_RE = re.compile(
+    r"\s+((?:FD|EI)\s*(?:20|30|45|60|90|120|240)S?)(?:\s+(Double\s+Leaf(?:\s*/\s*Pair)?|Single\s+Leaf|Pair))?\s*$",
+    re.I,
+)
+_PIPE_CARD_FOOTER_RE = re.compile(
+    r"(?i)(?:confidential\s+qa\s+test\s+survey|page\s+\d+\s*$|^IMG_\d+\.(?:jpg|jpeg|png)\b)"
+)
+
+
+def _parse_single_pipe_card(header_id: str, header_rest: str, body_lines: list[str], page_no: int, row_index: int) -> dict[str, Any] | None:
+    if not _is_door_id(header_id):
+        return None
+    rest = header_rest.strip()
+    m_status = _PIPE_CARD_TAIL_STATUS_RE.search(rest)
+    if not m_status:
+        return None
+    status_raw = m_status.group(1).strip()
+    rest = rest[:m_status.start()].strip()
+
+    rating_raw = ""
+    door_type_hdr = ""
+    m_rating = _PIPE_CARD_TAIL_RATING_RE.search(rest)
+    if m_rating:
+        rating_raw = m_rating.group(1).strip()
+        door_type_hdr = (m_rating.group(2) or "").strip()
+        location_hdr = rest[:m_rating.start()].strip(" |-")
+    else:
+        location_hdr = rest.strip(" |-")
+
+    block_floor = ""
+    config_text = door_type_hdr
+    findings_lines: list[str] = []
+    remedial_lines: list[str] = []
+    notes_lines: list[str] = []
+    section = "meta"
+
+    for raw_line in body_lines:
+        line = re.sub(r"\(cid:127\)", "•", raw_line).strip()
+        if not line:
+            continue
+        if _PIPE_CARD_FOOTER_RE.search(line):
+            continue
+        if re.match(r"(?i)^IMG_\d+\.(?:jpg|jpeg|png)\b", line):
+            continue
+        if re.match(r"(?i)^inspection\s+criterion\b", line):
+            section = "findings"
+            continue
+        if re.match(r"(?i)^specified\s+remedial\s+works\b", line):
+            section = "remedial"
+            continue
+        if re.match(r"(?i)^inspector\s+notes\s*:", line):
+            section = "notes"
+            note_val = re.sub(r"(?i)^inspector\s+notes\s*:\s*", "", line).strip()
+            if note_val:
+                notes_lines.append(note_val)
+            continue
+        if re.match(r"(?i)^access\s*&\s*logistics\s*:", line):
+            section = "notes"
+            acc_val = re.sub(r"(?i)^access\s*&\s*logistics\s*:\s*", "", line).strip()
+            if acc_val:
+                notes_lines.append(f"Access: {acc_val}")
+            continue
+        if section == "meta":
+            m_bf = re.search(r"(?i)block\s*/\s*floor\s*:\s*(.+?)(?=\s+asset\s+qr\s*:|\s+configuration\s*:|$)", line)
+            if m_bf and not block_floor:
+                block_floor = m_bf.group(1).strip()
+            m_cfg = re.search(r"(?i)configuration\s*:\s*(.+?)\s*$", line)
+            if m_cfg:
+                config_text = m_cfg.group(1).strip()
+            continue
+        if section == "findings":
+            findings_lines.append(line)
+        elif section == "remedial":
+            if line.startswith("•"):
+                remedial_lines.append(line.lstrip("•").strip())
+            elif remedial_lines:
+                remedial_lines[-1] = f"{remedial_lines[-1]} {line}".strip()
+            else:
+                remedial_lines.append(line)
+        elif section == "notes":
+            if notes_lines and re.match(r"(?i)^(?:full\s+leaf\s+elevation|head\s*&\s*lock\s+gap|\d+(?:\.\d+)?mm\s+)", line):
+                section = "after"
+                continue
+            notes_lines.append(line)
+
+    full_location = f"{block_floor} — {location_hdr}".strip(" —") if block_floor and location_hdr and block_floor.lower() not in location_hdr.lower() else (location_hdr or block_floor)
+    status_norm = _status(status_raw)
+    if status_norm == "pass":
+        findings_text = "Door assembly compliant with inspection criteria." if not any("gap" in x.lower() for x in findings_lines) else "; ".join(findings_lines)
+        action_text = "; ".join(remedial_lines) if remedial_lines else "No remedial works required"
+    else:
+        findings_text = "; ".join(findings_lines) if findings_lines else "See door inspection card"
+        action_text = "; ".join(remedial_lines) if remedial_lines else ""
+
+    leaf_count = 2 if re.search(r"(?i)\b(?:double|pair)\b", config_text) else (1 if re.search(r"(?i)\bsingle\b", config_text) else None)
+    kv: dict[str, Any] = {
+        "door_id": header_id.strip().upper(),
+        "location": full_location or None,
+        "floor": block_floor or None,
+        "rating": rating_raw or None,
+        "status": status_raw,
+        "door_type": config_text or None,
+        "leaf_count": leaf_count,
+        "findings": findings_text,
+        "proposed_action": action_text,
+        "surveyor_notes": "; ".join(notes_lines) if notes_lines else None,
+    }
+    parsed = _door(kv, page_no, allow_unknown_status=True, row_index=row_index)
+    parsed["_source_kind"] = "card"
+    return parsed
+
+
+def _parse_pipe_card_stream(
+    page_texts: list[tuple[int, str]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse Bolster / RiskBase pipe-delimited door cards across page breaks cleanly."""
+    cards: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    current: dict[str, Any] | None = None
+
+    def flush():
+        nonlocal current
+        if current is None:
+            return
+        parsed = _parse_single_pipe_card(
+            current["id"], current["rest"], current["lines"], current["page"], len(cards) + 1
+        )
+        if parsed is not None:
+            cards.append(parsed)
+        current = None
+
+    for page_no, raw_text in page_texts:
+        for line in (raw_text or "").splitlines():
+            m = _PIPE_CARD_HEADER_RE.match(line)
+            if m and _PIPE_CARD_TAIL_STATUS_RE.search(m.group(2)):
+                flush()
+                current = {"id": m.group(1), "rest": m.group(2), "lines": [], "page": page_no}
+                continue
+            if current is not None:
+                if re.search(r"(?i)bolster\s*/\s*riskbase\s+compliance\s+export\s*\|", line):
+                    continue
+                if re.search(r"(?i)\|\s*ref:\s*[A-Z0-9-]+\s*$", line):
+                    continue
+                current["lines"].append(line)
+    flush()
+    return cards, reasons
+
+
 def _parse_door_card_blocks(page_text: str, page_no: int) -> tuple[list[dict[str, Any]], list[str]]:
     """Parse Bolster / BORIS / RiskBase vertical key-value door card blocks fail-closed."""
     records: list[dict[str, Any]] = []
@@ -1062,9 +1219,9 @@ def _extract_document_metadata(page_text: str) -> dict[str, Any]:
 
     # 1. Colon-style headers (multi-line safe with re.M and explicit \r?\n lookahead)
     colon_patterns = {
-        "site_name": rf"(?:^|\n)\s*Project:\s*([^\r\n]+?)(?={_next_label})",
+        "site_name": rf"(?:^|\n)\s*(?:Project|Site\s+Name\s*&\s*Address):\s*([^\r\n]+?)(?={_next_label})",
         "site_address": rf"(?:^|\n)\s*(?:Site\s+Address|Site):\s*([^\r\n]+?)(?=\s*(?:·|\|)|{_next_label})",
-        "end_client_name": rf"(?:^|\n)\s*(?:Client\s*/\s*End[- ]User|Client):\s*([^\r\n]+?)(?={_next_label})",
+        "end_client_name": rf"(?:^|\n)\s*(?:Client\s*/\s*(?:End[- ]User|Managing\s+Agent)|Client):\s*([^\r\n]+?)(?={_next_label})",
         "contractor_company": rf"(?:^|\n)\s*Inspecting\s+Contractor:\s*([^\r\n]+?)(?={_next_label})",
         "survey_date": rf"(?:^|\n)\s*(?:Survey\s+date|Inspection\s+Date):\s*([^\r\n]+?)(?={_next_label})",
         "jurisdiction": rf"(?:^|\n)\s*Jurisdiction:\s*([^\r\n]+?)(?={_next_label})",
@@ -1110,7 +1267,7 @@ def _extract_document_metadata(page_text: str) -> dict[str, Any]:
         elif j_low in {"england", "england & wales", "england and wales"}:
             meta["jurisdiction"] = "England & Wales"
 
-    count_match = re.search(r"(?:Total door records|Exported Rows)\s*:?\s*(\d+)\b", page_text, re.I)
+    count_match = re.search(r"(?:Total door records|Exported Rows|TOTAL\s+ESTATE\s+SURVEYED)\s*:?\s*(\d+)\b", page_text, re.I)
     if count_match:
         meta["total_doors_declared"] = int(count_match.group(1))
 
@@ -1175,14 +1332,29 @@ def _normalise_census_token(raw_token: str) -> str:
     return re.sub(r"\s+", " ", raw_token.strip().upper()).replace(" ( ", " (")
 
 
+_NON_DOOR_LABEL_BEFORE_RE = re.compile(
+    r"(?i)(?:report\s+ref(?:erence)?|asset\s+qr|qr\s*code|scheme\s+ref|cert(?:ification)?\.?|certifire|job\s+ref(?:erence)?|project\s+ref|ref)\s*[:#]?\s*$"
+)
+
+
 def _extract_census_tokens(text: str) -> list[str]:
     tokens: list[str] = []
-    for match in _CENSUS_DOOR_ID.finditer(text or ""):
+    source = text or ""
+    for match in _CENSUS_DOOR_ID.finditer(source):
         token = _normalise_census_token(match.group(0))
         compact = token.replace(" ", "")
         if _BLOCKED_DOOR_REF.match(compact) or _COMPACT_FIRE_RATING.match(compact) or _NON_DOOR_CENSUS_PREFIX.match(compact):
             continue
         if _CONCAT_DOOR_ID.match(compact):
+            continue
+        # Skip non-door references preceded on the same line by Report Reference / Asset QR / Scheme Ref / Certifire
+        line_start = source.rfind("\n", 0, match.start()) + 1
+        prefix_ctx = source[line_start:match.start()]
+        if _NON_DOOR_LABEL_BEFORE_RE.search(prefix_ctx):
+            continue
+        # Skip 3-segment year-bearing prefixes truncated from 4-segment report references (e.g. BLST-TW-2026-1148)
+        after_ctx = source[match.end():match.end() + 10]
+        if re.search(r"[-_](?:19|20)\d{2}$", token) and re.match(r"^[-_]\d{2,6}\b", after_ctx):
             continue
         tokens.append(token)
     return tokens
@@ -1209,6 +1381,8 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
     page_classifications: list[str] = []
     census_ids: list[str] = []
     metadata: dict[str, Any] = _empty_metadata()
+    pipe_card_pages: list[tuple[int, str]] = []
+    in_pipe_card_section = False
 
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page_no, raw_page in enumerate(pdf.pages, start=1):
@@ -1220,6 +1394,13 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 continue
 
             page_text = page.extract_text() or ""
+            page_has_pipe_card_header = any(
+                (m := _PIPE_CARD_HEADER_RE.match(ln)) and _PIPE_CARD_TAIL_STATUS_RE.search(m.group(2))
+                for ln in page_text.splitlines()
+            )
+            if page_has_pipe_card_header:
+                in_pipe_card_section = True
+                inherited_schedule_keys = None
             if re.search(r"\b(?:door[- ]by[- ]door\s+schedule|door\s+schedule)\b", page_text, re.I):
                 schedule_marker_pages += 1
             if _ADDENDUM_RE.search(page_text):
@@ -1244,14 +1425,14 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                 re.search(r"(?im)\bdoor\s+(?:id|ref(?:erence)?|no\.?|number)\s*[:=]", page_text)
                 and re.search(r"(?im)\b(?:status|outcome|result)\s*[:=]", page_text)
             )
-            has_digital_schedule = bool(tables) or has_door_card_labels or len(page_text.strip()) >= 200
+            has_digital_schedule = bool(tables) or has_door_card_labels or page_has_pipe_card_header or len(page_text.strip()) >= 200
             if has_any_image and ((len(page_text.strip()) < 40 and not tables) or (large_image and not has_digital_schedule)):
                 page_class = "IMAGE_ONLY"
                 scanned_pages += 1
                 reasons.append(f"Image/scanned content detected on page {page_no}; manual review required.")
             elif large_image and has_digital_schedule:
                 page_class = "MIXED"
-                if not tables and not has_door_card_labels:
+                if not tables and not has_door_card_labels and not page_has_pipe_card_header:
                     reasons.append(f"MIXED_PAGE_LARGE_IMAGE_REVIEW: page {page_no} has a large embedded image without structured digital schedule; manual review required.")
             else:
                 page_class = "DIGITAL"
@@ -1259,32 +1440,33 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
 
             page_has_schedule_header = False
             page_doors_before = len(doors)
-            for table in tables:
-                has_header = any(_is_schedule_header(row) for row in table[:_HEADER_SCAN_ROWS])
-                records = _table_records(
-                    table,
-                    inherited_schedule_keys,
-                    source_label=f"PDF page {page_no}",
-                    extra_reasons=reasons,
-                )
-                if records is None:
-                    continue
-                page_has_schedule_header = True
-                if has_header:
-                    header_row = next(row for row in table[:_HEADER_SCAN_ROWS] if _is_schedule_header(row))
-                    inherited_schedule_keys = [_header_kind(cell) for cell in header_row]
-                    schedule_header_pages += 1
-                if not records:
-                    reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
-                for row in records:
-                    review_reason = row.get("__parser_review_reason__")
-                    if review_reason:
-                        rejected_schedule_rows += 1
-                        reasons.append(f"{review_reason} Page {page_no}.")
+            if not in_pipe_card_section:
+                for table in tables:
+                    has_header = any(_is_schedule_header(row) for row in table[:_HEADER_SCAN_ROWS])
+                    records = _table_records(
+                        table,
+                        inherited_schedule_keys,
+                        source_label=f"PDF page {page_no}",
+                        extra_reasons=reasons,
+                    )
+                    if records is None:
                         continue
-                    parsed_door = _door(row, page_no + page_offset, allow_unknown_status=True, row_index=row.get("__row_index__"))
-                    _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
-                    doors.append(parsed_door)
+                    page_has_schedule_header = True
+                    if has_header:
+                        header_row = next(row for row in table[:_HEADER_SCAN_ROWS] if _is_schedule_header(row))
+                        inherited_schedule_keys = [_header_kind(cell) for cell in header_row]
+                        schedule_header_pages += 1
+                    if not records:
+                        reasons.append(f"SCHEDULE_HEADER_NO_VALID_DOOR_ROWS: page {page_no}.")
+                    for row in records:
+                        review_reason = row.get("__parser_review_reason__")
+                        if review_reason:
+                            rejected_schedule_rows += 1
+                            reasons.append(f"{review_reason} Page {page_no}.")
+                            continue
+                        parsed_door = _door(row, page_no + page_offset, allow_unknown_status=True, row_index=row.get("__row_index__"))
+                        _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
+                        doors.append(parsed_door)
 
             # Coordinate heuristic when page has no explicit table grid
             if not page_has_schedule_header and page_text:
@@ -1324,7 +1506,11 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                         _append_door_reasons(reasons, parsed_door, f"p.{page_no + page_offset}")
                         doors.append(parsed_door)
 
-            # Vertical door-card fallback (Bolster / BORIS / RiskBase style)
+            # Collect pages containing Bolster/RiskBase pipe-delimited card headers (supports cross-page cards)
+            if page_text:
+                pipe_card_pages.append((page_no + page_offset, page_text))
+
+            # Vertical key-value door-card fallback (Bolster / BORIS / RiskBase style)
             if len(doors) == page_doors_before and page_text:
                 card_doors, card_reasons = _parse_door_card_blocks(page_text, page_no + page_offset)
                 reasons.extend(card_reasons)
@@ -1358,10 +1544,38 @@ def parse_pdf_bytes(data: bytes, page_offset: int = 0) -> dict[str, Any]:
                     metadata["total_doors_declared"] = page_meta["total_doors_declared"]
 
             # Independent census of door-ID tokens on every non-empty schedule/text page
-            if page_doors_before < len(doors) or page_has_schedule_header or _extract_census_tokens(page_text):
+            if page_doors_before < len(doors) or page_has_schedule_header or page_has_pipe_card_header or _extract_census_tokens(page_text):
                 # Avoid counting cover/metadata-only pages unless schedule tokens actually appear
-                if page_doors_before < len(doors) or page_has_schedule_header or re.search(r"(?i)\b(?:door[- ]by[- ]door|door\s+schedule|block\s+[a-z0-9])\b", page_text):
+                if page_doors_before < len(doors) or page_has_schedule_header or page_has_pipe_card_header or re.search(r"(?i)\b(?:door[- ]by[- ]door|door\s+schedule|block\s+[a-z0-9])\b", page_text):
                     census_ids.extend(_extract_census_tokens(page_text))
+
+    # Parse pipe-delimited card-per-door stream across all pages and prefer rich cards over summary table stubs.
+    if pipe_card_pages:
+        stream_cards, stream_reasons = _parse_pipe_card_stream(pipe_card_pages)
+        reasons.extend(stream_reasons)
+        if stream_cards:
+            schedule_marker_pages = len({c["page"] for c in stream_cards})
+            by_id: dict[str, dict[str, Any]] = {}
+            for d in doors:
+                by_id[str(d["door_id"]).upper()] = d
+            merged: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for card in stream_cards:
+                cid = str(card["door_id"]).upper()
+                summary_row = by_id.get(cid)
+                if summary_row:
+                    if not card.get("floor") and summary_row.get("floor"):
+                        card["floor"] = summary_row["floor"]
+                    if not card.get("rating") and summary_row.get("rating"):
+                        card["rating"] = summary_row["rating"]
+                card.pop("_source_kind", None)
+                _append_door_reasons(reasons, card, f"p.{card['page']}")
+                merged.append(card)
+                seen_ids.add(cid)
+            for d in doors:
+                if str(d["door_id"]).upper() not in seen_ids:
+                    merged.append(d)
+            doors = merged
 
     if not doors:
         reasons.append(
