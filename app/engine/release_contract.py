@@ -26,12 +26,16 @@ RELEASE_DRAFT_MATRIX: dict[str, str] = {
 }
 
 # Any of these markers in a storage path means the artefact is internal-only.
+# Markers are deliberately narrow: a client pack for a site called
+# "Internal Fire Doors" must stay releasable, so only real internal-only
+# segments (``/internal/``), the internal QS artefact suffix and the
+# ``_QS_REVIEW_`` / BOM / admin names are matched.
 INTERNAL_PATH_MARKERS = (
     "_qs_review_",
     "qs_review",
     "_bom_",
-    "/internal",
-    "internal_",
+    "/internal/",
+    "_internal_qs_",
     "_admin_",
 )
 

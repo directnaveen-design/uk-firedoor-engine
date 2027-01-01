@@ -356,6 +356,34 @@ def test_p1_01_qs_review_path_never_reaches_a_client_reply():
     assert applied["draft_type"] == "admin_triage"
 
 
+def test_p1_01_client_site_named_internal_is_not_a_false_hold():
+    """A real client pack for a site called "Internal Fire Doors" must stay releasable."""
+    payload = {
+        "release_state": "READY", "quote_blocked": False, "needs_review": False,
+        "delivery_status": "pending_callback",
+        "pdf_path": "fd_x/Internal_Fire_Doors_Quote.pdf",
+        "xlsx_path": "fd_x/Internal_Fire_Doors_Schedule.xlsx",
+    }
+    assert release_contract.path_is_internal(payload["pdf_path"]) is False
+    decision = release_contract.classify_release_payload(payload)
+    assert decision.is_hold is False
+    assert decision.draft_type == "client_reply"
+    assert decision.release_state == "READY"
+    applied, _ = release_contract.apply_release_contract(payload)
+    assert applied["draft_type"] == "client_reply"
+    assert "client_reply_blocked" not in applied
+    assert applied["include_internal_qs"] is False
+
+    for internal_path in (
+        "fd_x/Site_ref_QS_REVIEW_PACK_v1.pdf",
+        "fd_x/Site_ref_internal_qs_v1.xlsx",
+        "fd_x/internal/leak.pdf",
+        "fd_x/Site_ref_bom_v1.xlsx",
+        "fd_x/Site_admin_notes.pdf",
+    ):
+        assert release_contract.path_is_internal(internal_path) is True, internal_path
+
+
 def test_p1_01_include_internal_qs_requires_ready(monkeypatch):
     ready = release_contract.classify_release_payload(
         {"release_state": "READY", "include_internal_qs": True}
@@ -1198,4 +1226,3 @@ def test_p1_14_claim_with_a_live_foreign_lease_fails_closed():
         asyncio.run(run())
     assert lease_fencing.current_fence("fd_b5_lease2") is None
     assert all(params.get("status") != "eq.processing" for params in writes)
-

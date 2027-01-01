@@ -73,13 +73,17 @@ function resolveReleaseContract_(payload) {
 }
 
 function hasInternalArtefactPath_(p) {
+  // Must stay identical to INTERNAL_PATH_MARKERS in app/engine/release_contract.py.
+  // Deliberately narrow: a client pack for a site called "Internal Fire Doors"
+  // (Internal_Fire_Doors_Quote.pdf) is a legitimate release, not an internal artefact.
+  var markers = ['_qs_review_', 'qs_review', '_bom_', '/internal/', '_internal_qs_', '_admin_'];
   var paths = [p.pdf_path, p.xlsx_path];
   for (var i = 0; i < paths.length; i++) {
     var value = String(paths[i] == null ? '' : paths[i]).toLowerCase();
     if (!value) { continue; }
-    if (value.indexOf('_qs_review_') !== -1) { return true; }
-    if (value.indexOf('qs_review') !== -1) { return true; }
-    if (value.indexOf('internal') !== -1) { return true; }
+    for (var m = 0; m < markers.length; m++) {
+      if (value.indexOf(markers[m]) !== -1) { return true; }
+    }
   }
   return false;
 }
