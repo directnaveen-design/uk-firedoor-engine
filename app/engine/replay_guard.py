@@ -9,6 +9,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
 
+from app.engine.webhook_secret import assess_webhook_secret, secrets_match
+
 
 # Process-local replay cache; persistent job-level dedupe lives in delivered_jobs.
 _REPLAY_TTL_SECONDS = 300
@@ -57,12 +59,20 @@ def verify_request(*, raw_body: bytes, timestamp: str | None, signature: str | N
             or os.getenv("ENV", "").strip().lower() in {"prod", "production"}
             or os.getenv("RENDER", "").strip().lower() == "true"
         )
+    if strict_mode:
+        # A strict deployment must never authenticate with a weak/placeholder secret.
+        for candidate in (secret, legacy_secret):
+            if not candidate:
+                continue
+            acceptable, secret_reason = assess_webhook_secret(candidate)
+            if not acceptable:
+                return ReplayAuthResult(False, reason=f"weak_secret:{secret_reason}")
     if not timestamp:
         if strict_mode or not legacy_secret:
             return ReplayAuthResult(False, reason="timestamp_required")
         if signature:
             return ReplayAuthResult(False, reason="timestamp_required")
-        ok = bool(secret and hmac.compare_digest(str(legacy_secret), str(secret)))
+        ok = secrets_match(legacy_secret, secret)
         return ReplayAuthResult(ok, legacy=ok, reason="legacy" if ok else "invalid_secret")
     if not isinstance(timestamp, str) or not timestamp.isascii() or not timestamp.isdigit():
         return ReplayAuthResult(False, reason="invalid_timestamp")

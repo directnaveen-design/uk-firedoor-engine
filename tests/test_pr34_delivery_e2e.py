@@ -134,7 +134,7 @@ def _install_pipeline_fakes(monkeypatch, *, customer_ready, audit_mode="normal")
     monkeypatch.setattr(main, "PRODUCTION_AI_ENABLED", False)
     monkeypatch.setattr(main, "SUPABASE_URL", "https://supabase.example.invalid")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-only-secret")
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "x" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://callback.example.invalid")
     monkeypatch.setattr(main, "run_track1_client_output_audit", _audit_mode(audit_mode))
 

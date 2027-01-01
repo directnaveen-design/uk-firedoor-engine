@@ -246,3 +246,59 @@ def classify_attachments(
         "has_separate_rate_card": bool(rate_cards),
         "has_addenda": bool(addenda),
     }
+
+
+_SNAPSHOT_ROLES = (
+    ("rate_card", _RATE_CARD_NAME_RE),
+    ("addendum", _ADDENDUM_NAME_RE),
+)
+
+
+def snapshot_attachments_meta(
+    attachments: list[dict[str, Any]] | None,
+    *,
+    max_items: int = 50,
+    scrub: Any = None,
+) -> list[dict[str, Any]] | None:
+    """Return a bounded, PII-scrubbed attachment snapshot for persistence (P1-02).
+
+    ``None`` is returned when the caller supplied no attachment metadata so the
+    column stays untouched and legacy payloads remain backward compatible.
+    """
+    if attachments is None:
+        return None
+    if not isinstance(attachments, list):
+        return []
+    clean: list[dict[str, Any]] = []
+    for att in attachments[:max_items]:
+        if not isinstance(att, dict):
+            clean.append({"filename": "malformed-attachment-entry", "role": "malformed"})
+            continue
+        filename = str(att.get("filename") or att.get("name") or "").strip()
+        if scrub is not None:
+            filename = scrub(filename)
+        lower_name = filename.casefold()
+        extension = "." + lower_name.rsplit(".", 1)[1] if "." in lower_name else ""
+        role = "other"
+        for label, pattern in _SNAPSHOT_ROLES:
+            if pattern.search(lower_name):
+                role = label
+                break
+        if role == "other" and extension in _SURVEY_EXTS:
+            role = "survey"
+        elif role == "other" and (extension in _INLINE_IMAGE_EXTS or str(att.get("content_type") or "").casefold().startswith("image/")):
+            role = "inline_image"
+        raw_size = att.get("size_bytes") if att.get("size_bytes") is not None else att.get("size")
+        try:
+            size_bytes = int(raw_size or 0)
+        except (TypeError, ValueError):
+            size_bytes = 0
+        clean.append({
+            "filename": filename[:200],
+            "extension": extension[:10],
+            "role": role,
+            "size_bytes": max(0, size_bytes),
+            "content_type": str(att.get("content_type") or att.get("mime_type") or "")[:120],
+            "is_inline": bool(att.get("is_inline") or att.get("disposition") == "inline"),
+        })
+    return clean

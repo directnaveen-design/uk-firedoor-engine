@@ -200,7 +200,7 @@ def test_simulated_llm_row_drop_triggers_hold_extraction_incomplete(monkeypatch)
     monkeypatch.setattr(main, "_schedule_ops_alert", lambda *_a, **_kw: None)
     monkeypatch.setattr(main, "SUPABASE_URL", "https://sb.example.invalid")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-secret")
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "x" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
 
     job = main.ProcessJobRequest(
         job_id="fd_censusdrop",

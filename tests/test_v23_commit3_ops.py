@@ -100,12 +100,12 @@ def test_revision_guard_prevents_double_charge_and_skips_identical_replay():
 def test_hmac_replay_strict_defaults_true_on_railway_production(monkeypatch):
     monkeypatch.delenv("HMAC_REPLAY_STRICT", raising=False)
     monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
-    res = verify_request(raw_body=b"{}", timestamp=None, signature=None, secret="x" * 40, legacy_secret="x" * 40)
+    res = verify_request(raw_body=b"{}", timestamp=None, signature=None, secret="B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx", legacy_secret="B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     assert not res.authenticated
     assert res.reason == "timestamp_required"
     ts = "1700000000"
-    sig = sign_request(b"{}", ts, "x" * 40)
-    ok = verify_request(raw_body=b"{}", timestamp=ts, signature=sig, secret="x" * 40, now=1700000010)
+    sig = sign_request(b"{}", ts, "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
+    ok = verify_request(raw_body=b"{}", timestamp=ts, signature=sig, secret="B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx", now=1700000010)
     assert ok.authenticated
 
 

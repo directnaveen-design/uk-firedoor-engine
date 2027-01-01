@@ -402,7 +402,7 @@ def test_fastapi_auth_and_corrupt_pdf_validation(monkeypatch):
     monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
     monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
@@ -828,13 +828,13 @@ def test_validate_door_extraction_schema_and_nullable_review_flags():
 
 def test_process_job_requires_matching_idempotency_key(monkeypatch):
     from fastapi.testclient import TestClient
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "A" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-supabase-key")
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
     with TestClient(main.app) as client:
-        auth = {"x-webhook-secret": "A" * 40}
+        auth = {"x-webhook-secret": "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"}
         missing = client.post("/api/v1/process-job", json={"job_id": "fd_idem123"}, headers=auth)
         mismatch = client.post("/api/v1/process-job", json={"job_id": "fd_idem123"},
                                headers={**auth, ("x-" + "idempotency-key"): "fd_other123"})
@@ -906,7 +906,7 @@ def _configure_ops_test_lifespan(monkeypatch):
     monkeypatch.setattr(main, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(main, "SUPABASE_SECRET_KEY", "test-service-role")
     monkeypatch.setattr(main, "N8N_CALLBACK_URL", "https://example.test/callback")
-    monkeypatch.setattr(main, "WEBHOOK_SECRET", "S" * 40)
+    monkeypatch.setattr(main, "WEBHOOK_SECRET", "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx")
     monkeypatch.setattr(main, "NVIDIA_API_KEY", "test-primary-key")
     monkeypatch.setattr(main, "GEMINI_API_KEYS", ["test-only-gemini-key"])
 
@@ -943,7 +943,7 @@ def test_ops_alert_endpoint_auth_and_background_queue(monkeypatch):
         good = client.post(
             "/api/v1/ops-alert",
             json={"event_code": "CREDIT_HOLD", "job_id": "fd_test123456", "severity": "WARN", "summary": "held"},
-            headers={"x-webhook-secret": "S" * 40},
+            headers={"x-webhook-secret": "B5k-7Qm2Vt9Zr4Lw8Nc3Hd6Ps1Yj5Tg0Kx"},
         )
         assert good.status_code == 202
         assert good.json()["status"] == "queued"
