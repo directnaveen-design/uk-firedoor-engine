@@ -16,6 +16,7 @@ TARGETS = (
 # Do not add pricing, rate, markup, VAT, labour, line-total, quote, or aggregation functions.
 GEOMETRY_ONLY_ALLOWLIST = {
     "engine_guard.py": {
+        "validate_pdf_image_budgets",
         "_page_image_area_ratio",
         "_page_has_large_image",
         "_rendered_max_image_area_ratio",

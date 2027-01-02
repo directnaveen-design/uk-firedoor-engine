@@ -13,8 +13,8 @@ from pydantic import BaseModel, Field
 from app.engine.purge_retry import retry_purge_for_job
 from app.engine.replay_guard import verify_request
 from app.engine.review_clear import ReviewClearError, clear_review, server_secret_ready
-from app.engine.validation_requote import calculate_quote
 from app.engine.rate_card import RateCardMetadataError, verify_rate_card_metadata
+from app.engine.validation_requote import calculate_quote
 from app.security.pii_scrubber import scrub
 
 router = APIRouter()
@@ -59,6 +59,8 @@ async def _supabase_get(path: str, params: dict[str, str]) -> list[dict]:
     if not isinstance(rows, list):
         raise RuntimeError("Unexpected database response")
     return rows
+
+
 def _missing_optional_metadata_column(exc: httpx.HTTPStatusError) -> bool:
     response = exc.response
     if response.status_code != 400:

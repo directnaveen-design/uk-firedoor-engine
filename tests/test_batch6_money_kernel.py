@@ -161,7 +161,7 @@ def test_replacement_fail_closed_gates_cover_rating_config_rate_and_overlap():
          "required_works": "Replace complete fire doorset", "materials": []},
         {"door_id": "A-04", "rating": "FD30", "leaf_count": 1,
          "required_works": "Replace complete fire doorset",
-         "materials": [{"part_code": "UNKNOWN_COMPONENT"}]},
+         "materials": [{"part_code": "DOORSET_FD30_SINGLE"}, {"part_code": "UNKNOWN_COMPONENT"}]},
     ]
     holds = replacement_fail_closed_holds(doors, card)
     by_door = {}

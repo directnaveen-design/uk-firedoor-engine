@@ -221,9 +221,14 @@ def replacement_fail_closed_holds(
             holds.append({"door_id": door_id, "code": "AMBIGUOUS_DOOR_LEAF_CONFIG"})
         if rating is not None and rating not in rate_card.full_leaf_replacement_rates and rating not in rate_card.full_doorset_replacement_rates:
             holds.append({"door_id": door_id, "code": "UNPRICED_DEFECT_RATE_MISSING"})
+        minor_items = [
+            item for item in (door.get("materials") or [])
+            if isinstance(item, dict)
+            and not any(token in str(item.get("part_code") or "").upper()
+                        for token in ("DOORSET", "FULL_LEAF_REPLACEMENT", "COMPLETE_LEAF"))
+        ]
         _kept, overlaps = replacement_compatibility(
-            [m for m in (door.get("materials") or []) if isinstance(m, dict)],
-            full_leaf_replacement=True, rate_card=rate_card,
+            minor_items, full_leaf_replacement=True, rate_card=rate_card,
         )
         for overlap in overlaps:
             holds.append({"door_id": door_id, "code": "REPLACEMENT_OVERLAP_REVIEW", "detail": overlap})
