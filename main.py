@@ -1107,9 +1107,13 @@ def apply_customer_rate_cards(
                     mat_qty = int(math.ceil(qty / pack_size_val))
                     if mat_qty < 1:
                         raise InvalidOperation
-                else:
-                    pack_rule = pack_rule or "UNIT"
+                elif pack_rule in {"UNIT", "PACK_EXEMPT"}:
                     mat_qty = qty
+                else:
+                    reason = f"Rate-card SKU {row['canonical_sku']} missing or unsupported pack_rule; pricing held."
+                    material["review_reason"] = reason
+                    review_reasons.append(f"Door {door.get('door_id')}: {reason}")
+                    raise InvalidOperation
                 line = (rate * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
             except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
@@ -1173,11 +1177,12 @@ async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str |
             headers=sb_headers(content_type=""), timeout=8.0,
         )
         if _is_missing_column_error(r):
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/customer_rate_cards",
-                params={"select": rc_base_select, "customer_id": f"eq.{customer_id}", "active": "eq.true", "confirmed_at": "not.is.null"},
-                headers=sb_headers(content_type=""), timeout=8.0,
-            )
+            # Pack metadata is financially material. Never downgrade to a schema
+            # that cannot distinguish UNIT from CEIL_PACK: no rates is a hard hold.
+            sentry_breadcrumb("customer rate-card pack schema unavailable; pricing held",
+                              category="pricing.rate_card", level="error",
+                              data={"customer_id_present": True})
+            return [], None
         r.raise_for_status()
         rows = r.json()
         if not isinstance(rows, list):
