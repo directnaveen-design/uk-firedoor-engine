@@ -314,8 +314,8 @@ def _message_from_payload(payload: Mapping[str, Any]) -> str:
         "",
         "DOOR CENSUS BREAKDOWN",
         f"Total Doors Detected = {census['total_doors_detected']} = Compliant {census['compliant']} + Remedial {census['remedial']} + Full Replacement {census['full_replacement']} + No Access {census['no_access']} + Flagged/Excluded {census['flagged_excluded']}",
-        f"No Access: {census['no_access']}",
-        f"Flagged / Excluded: {census['flagged_excluded']}",
+        f"{census['no_access']} No Access",
+        f"{census['flagged_excluded']} Flagged / Excluded",
         "",
         "FINANCIAL SUMMARY",
         f"Subtotal (£): £{fin['subtotal_gbp']}",
@@ -452,7 +452,7 @@ def _render_pdf(payload: Mapping[str, Any]) -> bytes:
             ("TOPPADDING", (0, 0), (-1, -1), 4),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
         ]))
-        story.extend([census_table, para("Explicit counts: No Access = " + str(census["no_access"]) + "; Flagged / Excluded = " + str(census["flagged_excluded"]), small_style), para("Financial Summary", section_style)])
+        story.extend([census_table, para("Explicit counts: " + str(census["no_access"]) + " No Access; " + str(census["flagged_excluded"]) + " Flagged / Excluded", small_style), para("Financial Summary", section_style)])
         fin = payload["financial_summary"]
         financial_rows = [
             [para("Subtotal (£)", header_style), para("Prelims (£)", header_style), para("VAT Mode", header_style), para("VAT Amount (£)", header_style), para("Grand Total (£)", header_style)],
