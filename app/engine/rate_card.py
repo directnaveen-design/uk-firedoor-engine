@@ -260,18 +260,34 @@ def qs_remedial_outlier_advisories(
         denominator = q2(base_rate * rate_card.door_leaf_multipliers[config], "replacement_reference_cost")
         if denominator <= Decimal("0.00"):
             continue
-        numerator = Decimal("0.00")
+        material_base = Decimal("0.00")
         complete = True
         for item in (door.get("materials") or []):
             if not isinstance(item, dict) or item.get("line_total_gbp") in (None, ""):
                 complete = False
                 break
             try:
-                numerator += decimal_value(item["line_total_gbp"], "minor_remedial_line_total")
+                material_base += decimal_value(item["line_total_gbp"], "minor_remedial_line_total")
             except (TypeError, ValueError):
                 complete = False
                 break
-        if not complete or numerator <= Decimal("0.85") * denominator:
+        raw_minutes = door.get("labour_mins")
+        if isinstance(raw_minutes, bool) or raw_minutes in (None, ""):
+            complete = False
+        if not complete:
+            continue
+        try:
+            minutes = decimal_value(raw_minutes, "minor_remedial_labour_minutes")
+            if minutes < 0 or minutes != minutes.to_integral_value():
+                continue
+            # Match the canonical quote's per-door ex-VAT calculation: material markup
+            # and rounded labour are included; job-level prelims and VAT are excluded.
+            material_total = q2(material_base * (Decimal("1.00") + rate_card.material_markup_pct))
+            labour_total = q2((minutes * rate_card.labour_hourly_rate) / Decimal("60"))
+            numerator = q2(material_total + labour_total)
+        except (TypeError, ValueError):
+            continue
+        if numerator <= Decimal("0.85") * denominator:
             continue
         ratio = (numerator / denominator * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         warning = {

@@ -126,21 +126,27 @@ def test_qs_85_percent_advisory_uses_decimal_and_skips_no_access_replacement_and
         door_leaf_multipliers={"SINGLE": "1", "DOUBLE_LEAF": "2"},
     ))
     doors = [
-        {"door_id": "A-01", "status": "fail", "rating": "FD30", "leaf_count": 1,
+        {"door_id": "A-01", "status": "fail", "rating": "FD30", "leaf_count": 1, "labour_mins": 0,
          "materials": [{"line_total_gbp": "85.01"}, {"line_total_gbp": "0.01"}]},
-        {"door_id": "A-02", "status": "no_access", "rating": "FD30", "leaf_count": 1,
+        {"door_id": "A-02", "status": "no_access", "rating": "FD30", "leaf_count": 1, "labour_mins": 0,
          "materials": [{"line_total_gbp": "99.00"}]},
-        {"door_id": "A-03", "status": "fail", "rating": "FD30S", "leaf_count": 1,
+        {"door_id": "A-03", "status": "fail", "rating": "FD30S", "leaf_count": 1, "labour_mins": 0,
          "required_works": "Replace complete fire doorset",
          "materials": [{"line_total_gbp": "999.00"}]},
-        {"door_id": "A-04", "status": "fail", "rating": "FD60", "leaf_count": 1,
+        {"door_id": "A-04", "status": "fail", "rating": "FD60", "leaf_count": 1, "labour_mins": 0,
          "materials": [{"line_total_gbp": "999.00"}]},
+        {"door_id": "A-05", "status": "fail", "rating": "FD30", "leaf_count": 1, "labour_mins": 60,
+         "materials": [{"line_total_gbp": "80.00"}]},
     ]
     warnings = qs_remedial_outlier_advisories(doors, card)
     assert warnings == [{
         "code": "QS_REMEDIAL_EXCEEDS_85_PCT_REPLACEMENT",
-        "door_id": "A-01", "minor_remedial_total": "85.02",
-        "replacement_reference_cost": "100.00", "ratio_pct": "85.02",
+        "door_id": "A-01", "minor_remedial_total": "97.77",
+        "replacement_reference_cost": "100.00", "ratio_pct": "97.77",
+    }, {
+        "code": "QS_REMEDIAL_EXCEEDS_85_PCT_REPLACEMENT",
+        "door_id": "A-05", "minor_remedial_total": "147.00",
+        "replacement_reference_cost": "100.00", "ratio_pct": "147.00",
     }]
     assert doors[0]["advisory_warning"] == warnings[0]
 
