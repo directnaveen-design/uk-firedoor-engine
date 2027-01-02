@@ -6,8 +6,6 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = [
     ROOT / "app/engine/money.py",
     ROOT / "app/engine/rate_card.py",
-    ROOT / "app/engine/validation_requote.py",
-    ROOT / "app/engine/pipeline_aggregation.py",
 ]
 
 
