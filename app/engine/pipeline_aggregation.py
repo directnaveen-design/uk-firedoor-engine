@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from app.engine.money import q2
+from app.engine.money import q2, serialize_money
 
 
 def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str, Any]:
@@ -54,10 +54,12 @@ def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str
     else:
         state = "READY"
     return {
-        # Compatibility boundary: main.py:4787-4788 consumes numeric JSON values; keep floats here
-        # while all commercial aggregation and penny rounding above remain Decimal-only.
-        "total_labour_hrs": float(total_hours),
-        "total_base_mat": None if missing_parts_door_ids else float(q2(sum(known_parts_totals, Decimal("0.00")), "total_base_mat")),
+        # Serialize diagnostics as exact decimal strings; never reintroduce binary floats
+        # at the pipeline/API boundary.
+        "total_labour_hrs": serialize_money(total_hours),
+        "total_base_mat": None if missing_parts_door_ids else serialize_money(
+            q2(sum(known_parts_totals, Decimal("0.00")), "total_base_mat")
+        ),
         "missing_parts_door_ids": missing_parts_door_ids,
         "missing_labour_door_ids": missing_labour_door_ids,
         "quote_blocked": blocked,
