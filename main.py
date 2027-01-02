@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from app.engine.money import decimal_value, line_total, q2, serialize_money
-from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
+from fastapi import FastAPI, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from typing import Literal
 from pydantic import (BaseModel, Field, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError, field_validator)
@@ -5661,9 +5661,13 @@ def healthz():
     return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 
+def _reject_nonfinite_json_constant(value: str):
+    raise ValueError(f"Non-finite JSON number is forbidden: {value}")
+
+
 @app.post("/api/v1/process-job", status_code=202)
 async def start_job(
-    job: ProcessJobRequest,
+    request: Request,
     bg: BackgroundTasks,
     x_webhook_secret: str = Header(None),
     x_idempotency_key: str = Header(None),
@@ -5672,6 +5676,24 @@ async def start_job(
         raise HTTPException(status_code=500, detail="Server webhook secret misconfigured")
     if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret.strip(), WEBHOOK_SECRET):
         raise HTTPException(status_code=401, detail="Invalid secret")
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Content-Type must be application/json")
+    raw_body = await request.body()
+    try:
+        payload = json.loads(
+            raw_body,
+            parse_float=Decimal,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Malformed or non-finite JSON body") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="JSON body must be an object")
+    try:
+        job = ProcessJobRequest.model_validate(payload)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid process-job payload") from None
     if not x_idempotency_key or not hmac.compare_digest(x_idempotency_key.strip(), job.job_id):
         raise HTTPException(status_code=400, detail="Missing or mismatched idempotency key")
     bg.add_task(execute_pipeline, job)
