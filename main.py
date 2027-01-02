@@ -1179,14 +1179,17 @@ async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str |
         if _is_missing_column_error(r):
             # Pack metadata is financially material. Never downgrade to a schema
             # that cannot distinguish UNIT from CEIL_PACK: no rates is a hard hold.
+            # Continue to load the independent contractor profile for VAT-mode
+            # validation and other non-item commercial checks.
             sentry_breadcrumb("customer rate-card pack schema unavailable; pricing held",
                               category="pricing.rate_card", level="error",
                               data={"customer_id_present": True})
-            return [], None
-        r.raise_for_status()
-        rows = r.json()
-        if not isinstance(rows, list):
-            return [], None
+            rows = []
+        else:
+            r.raise_for_status()
+            rows = r.json()
+            if not isinstance(rows, list):
+                return [], None
 
         prof_full_select = "customer_id,hourly_rate,material_markup,vat_rate,vat_treatment,vat_mode,site_fee,active,confirmed_at"
         prof_mode_select = "customer_id,hourly_rate,material_markup,vat_rate,vat_mode,site_fee,active,confirmed_at"
