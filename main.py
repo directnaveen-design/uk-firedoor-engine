@@ -3947,8 +3947,10 @@ def run_predraft_xray_audit(
                 continue
             raw_unit_cost = material.get("unit_cost_gbp")
             try:
-                unit_cost = float(raw_unit_cost) if raw_unit_cost is not None else None
-            except (TypeError, ValueError):
+                unit_cost = Decimal(str(raw_unit_cost)) if raw_unit_cost is not None else None
+                if unit_cost is not None and not unit_cost.is_finite():
+                    unit_cost = None
+            except (InvalidOperation, TypeError, ValueError):
                 unit_cost = None
             if material.get("is_unmapped") or unit_cost is None or unit_cost <= 0:
                 page = door.get("source_page") or "?"
@@ -3996,13 +3998,13 @@ def run_predraft_xray_audit(
 
     details.append(
         "APPLIED RATES: "
-        + (f"£{float(commercial['hourly_rate']):.2f}/hr" if commercial.get("hourly_rate") is not None else "Hourly rate NOT SUPPLIED")
+        + (f"£{Decimal(str(commercial['hourly_rate'])):.2f}/hr" if commercial.get("hourly_rate") is not None else "Hourly rate NOT SUPPLIED")
         + " | "
-        + (f"Markup {float(commercial['material_markup']) * 100:.1f}%" if commercial.get("material_markup") is not None else "Markup NOT SUPPLIED")
+        + (f"Markup {Decimal(str(commercial['material_markup'])) * 100:.1f}%" if commercial.get("material_markup") is not None else "Markup NOT SUPPLIED")
         + " | "
-        + (f"Fee £{float(commercial['setup_fee_gbp']):.2f}" if commercial.get("setup_fee_gbp") is not None else "Setup fee NOT SUPPLIED")
+        + (f"Fee £{Decimal(str(commercial['setup_fee_gbp'])):.2f}" if commercial.get("setup_fee_gbp") is not None else "Setup fee NOT SUPPLIED")
         + " | "
-        + (f"VAT {float(commercial['vat_rate']) * 100:.1f}%." if commercial.get("vat_rate") is not None else "VAT rate NOT SUPPLIED.")
+        + (f"VAT {Decimal(str(commercial['vat_rate'])) * 100:.1f}%." if commercial.get("vat_rate") is not None else "VAT rate NOT SUPPLIED.")
     )
 
     excel_integrity = True
