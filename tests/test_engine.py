@@ -1322,8 +1322,7 @@ def test_non_fail_statuses_do_not_emit_missing_priority_time_or_quantity_flags()
     assert result["_review_reasons"] == []
 
 
-@pytest.mark.asyncio
-async def test_http_json_numbers_are_decimal_at_ingress_but_direct_float_is_rejected(monkeypatch):
+def test_http_json_numbers_are_decimal_at_ingress_but_direct_float_is_rejected(monkeypatch):
     from decimal import Decimal
 
     secret = "test-webhook-secret-with-more-than-32-characters"
