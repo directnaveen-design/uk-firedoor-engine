@@ -4,6 +4,7 @@ import io
 import os
 import re
 from pypdf import PdfReader, PdfWriter
+from app.engine.money import line_total, q2, serialize_money
 
 # API tier controls provider pacing only; memory tier independently controls parallelism.
 API_TIER = os.getenv("API_TIER", "free").strip().lower()
@@ -248,14 +249,15 @@ def parse_email_rates_local(email_text: str, defaults: dict) -> tuple[dict, bool
     negative amounts), discounts/credits/rebates, and conflicting duplicate rate mentions in
     out['_anomalies'] and out['_commercial_flags'] instead of silently truncating or ignoring them.
     """
-    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    from decimal import Decimal, InvalidOperation
     from app.engine.email_preprocessor import sanitize_email_text
+    from app.engine.money import q2
 
     san = sanitize_email_text(email_text)
     txt = san["clean_text"].strip()
     out = dict(defaults)
     out.setdefault("site_fee_gbp", defaults.get("setup_fee_gbp"))
-    out.setdefault("certification_fee_gbp", 0.0)
+    out.setdefault("certification_fee_gbp", "0.00")
     detected: set[str] = set()
     anomalies: list[str] = []
 
@@ -285,7 +287,7 @@ def parse_email_rates_local(email_text: str, defaults: dict) -> tuple[dict, bool
         if not (minimum <= val <= maximum):
             anomalies.append(f"OUT_OF_RANGE_{name.upper()}: {val}")
             return
-        out[name] = float(val)
+        out[name] = serialize_money(q2(val, name))
         detected.add(name)
 
     if txt:
@@ -370,7 +372,7 @@ def parse_email_rates_local(email_text: str, defaults: dict) -> tuple[dict, bool
 
     sf = Decimal(str(out.get("site_fee_gbp") or 0))
     cf = Decimal(str(out.get("certification_fee_gbp") or 0))
-    out["setup_fee_gbp"] = float((sf + cf).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    out["setup_fee_gbp"] = serialize_money(q2(sf + cf, "setup_fee_gbp"))
     out["_detected_fields"] = detected
     out["_anomalies"] = list(dict.fromkeys(anomalies))
     out["_commercial_flags"] = list(out["_anomalies"])
@@ -435,8 +437,8 @@ def apply_trial_cap(
 
 def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_labour_fn) -> bool:
     """Merge duplicate SKUs at max quantity; preserve malformed entries as UNMAPPED and avoid 600-min cap."""
-    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-    money = Decimal("0.01")
+    from decimal import Decimal, InvalidOperation
+    from app.engine.money import line_total, q2
     old = existing_door.get("materials") or []
     incoming = new_door.get("materials") or []
 
@@ -492,7 +494,7 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
                 rate = Decimal(str(current.get("unit_cost_gbp"))) if current.get("unit_cost_gbp") not in (None, "") else None
             except (InvalidOperation, TypeError, ValueError):
                 rate = None
-            current["line_total_gbp"] = float((rate * qty).quantize(money, rounding=ROUND_HALF_UP)) if rate is not None else None
+            current["line_total_gbp"] = serialize_money(line_total(qty, rate)) if rate is not None else None
             changed = True
     if not changed:
         return False
@@ -516,8 +518,8 @@ def merge_same_page_failed_door(existing_door: dict, new_door: dict, standard_la
         m.get("is_unmapped") or m.get("line_total_gbp") in (None, "")
         for m in old if isinstance(m, dict)
     )
-    existing_door["total_parts_gbp"] = None if has_missing_total else float(
-        sum((Decimal(str(m["line_total_gbp"])) for m in old if isinstance(m, dict)), Decimal("0.00")).quantize(money, rounding=ROUND_HALF_UP)
+    existing_door["total_parts_gbp"] = None if has_missing_total else serialize_money(
+        q2(sum((Decimal(str(m["line_total_gbp"])) for m in old if isinstance(m, dict)), Decimal("0.00")), "total_parts_gbp")
     )
     existing_door["is_unmapped"] = any(bool(m.get("is_unmapped")) for m in old if isinstance(m, dict))
     if existing_door.get("has_est_time") and new_door.get("has_est_time"):

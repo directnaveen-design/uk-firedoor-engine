@@ -7,6 +7,8 @@ import hashlib
 import json
 import math
 
+from app.engine.money import decimal_value, line_total, q2
+
 MONEY = Decimal("0.01")
 RATINGS = {
     "FD20", "FD20S", "FD30", "FD30S", "FD60", "FD60S", "FD90", "FD90S", "FD120", "FD120S",
@@ -20,24 +22,13 @@ DRC_CIS_NOTICE = (
 
 
 def money(value) -> Decimal:
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, ValueError, TypeError) as exc:
-        raise ValueError("Invalid monetary value") from exc
-    if not amount.is_finite() or amount < 0:
-        raise ValueError("Rates and amounts must be finite and non-negative")
-    return amount.quantize(MONEY, rounding=ROUND_HALF_UP)
+    """Canonical 2dp GBP amount; raw binary floats are rejected by the money kernel."""
+    return q2(value, "money")
 
 
 def _decimal_rate(value) -> Decimal:
     """Parse a finite non-negative ratio/percentage rate WITHOUT rounding to 2dp."""
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, ValueError, TypeError) as exc:
-        raise ValueError("Invalid rate value") from exc
-    if not amount.is_finite() or amount < 0:
-        raise ValueError("Rates and amounts must be finite and non-negative")
-    return amount
+    return decimal_value(value, "rate")
 
 
 def normalise_vat_treatment(raw: str | None) -> str:
@@ -49,11 +40,12 @@ def normalise_vat_treatment(raw: str | None) -> str:
     if raw is None or not str(raw).strip():
         raise ValueError("VAT treatment must be explicitly specified (standard, drc_20, not_vat_registered, or exempt)")
     token = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
-    if token in {"drc", "drc_20", "reverse_charge", "domestic_reverse_charge", "section_55a"}:
+    if token in {"drc", "drc_20", "reverse_charge", "domestic_reverse_charge", "section_55a",
+                  "cis_reverse_charge_0", "cis_reverse_charge"}:
         return "drc_20"
-    if token in {"non_vat", "not_vat_registered", "no_vat", "unregistered"}:
+    if token in {"non_vat", "not_vat_registered", "no_vat", "unregistered", "not_vat_registered_0"}:
         return "not_vat_registered"
-    if token in {"exempt", "vat_exempt"}:
+    if token in {"exempt", "vat_exempt", "exempt_0"}:
         return "exempt"
     if token in {"vat", "standard", "standard_20", "std"}:
         return "standard"
@@ -184,13 +176,26 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         or payload.get("vat_treatment")
         or rates.get("vat_treatment")
     )
-    if raw_vat_treatment is None or not str(raw_vat_treatment).strip():
+    raw_vat_mode = (
+        adjustments.get("vat_mode")
+        or payload.get("vat_mode")
+        or rates.get("vat_mode")
+    )
+    mode_treatment = normalise_vat_treatment(raw_vat_mode) if raw_vat_mode is not None and str(raw_vat_mode).strip() else None
+    treatment = normalise_vat_treatment(raw_vat_treatment) if raw_vat_treatment is not None and str(raw_vat_treatment).strip() else None
+    if mode_treatment and treatment and mode_treatment != treatment:
+        return {
+            "status": "HOLD_VAT_MODE_CONFLICT",
+            "quote_blocked": True,
+            "reason": "VAT mode and VAT treatment conflict; confirm the contractor profile before repricing",
+        }
+    vat_treatment = mode_treatment or treatment
+    if vat_treatment is None:
         return {
             "status": "HOLD_VAT_TREATMENT",
             "quote_blocked": True,
-            "reason": "Explicit VAT treatment is missing (standard, drc_20, not_vat_registered, or exempt required)",
+            "reason": "Explicit VAT treatment or supported VAT mode is missing",
         }
-    vat_treatment = normalise_vat_treatment(raw_vat_treatment)
     if vat_treatment == "exempt":
         return {
             "status": "HOLD_VAT_EXEMPT",
@@ -231,9 +236,13 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
             "material_markup_gbp": "0.00",
             "material_total_gbp": "0.00",
             "site_fee_gbp": "0.00",
+            "prelims_gbp": "0.00",
             "subtotal_gbp": "0.00",
+            "job_subtotal": "0.00",
             "vat_gbp": "0.00",
+            "vat_amount": "0.00",
             "gross_gbp": "0.00",
+            "grand_total": "0.00",
             "net_total_gbp": "0.00",
             "vat_total_gbp": "0.00",
             "gross_total_gbp": "0.00",
@@ -250,6 +259,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
     labour_minutes = 0
     material_base = Decimal("0.00")
     lines = []
+    door_cost_rows = []
     for door in active_doors:
         door_id = str(door.get("door_id", ""))
         door_uid = str(door.get("door_uid") or door_id)
@@ -266,6 +276,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 }
         door_lines_start = len(lines)
         door_line_mins_sum = 0
+        door_material_base = Decimal("0.00")
         any_material_mins_explicit = False
         for material in materials:
             code = str(material.get("part_code") or "")
@@ -284,9 +295,12 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
                         "reason": "Rate-card pack_rule is missing; manual specification review is required"}
             pack_rule = pack_rule_raw
+            if pack_rule not in {"CEIL_PACK", "UNIT", "PACK_EXEMPT", "ADJUSTMENT"}:
+                return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
+                        "reason": f"Unsupported pack_rule '{pack_rule}'; manual review is required"}
             pack_size_raw = material.get("pack_size")
             pack_size_val: int | None = None
-            if pack_rule == "CEIL_PACK" or ("PACK" in pack_rule_raw and pack_rule_raw != "PACK_EXEMPT"):
+            if pack_rule == "CEIL_PACK":
                 if pack_size_raw in (None, ""):
                     return {
                         "status": "HOLD_UNMAPPED",
@@ -300,27 +314,32 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                         "quote_blocked": True,
                         "reason": "CEIL_PACK pack_size must be a positive integer; manual specification review is required",
                     }
-            if material.get("mat_billing_qty") is not None:
-                mat_qty = _strict_int(material.get("mat_billing_qty"), minimum=0)
-                if mat_qty is None:
+            supplied_mat_qty = material.get("mat_billing_qty")
+            supplied_mat_qty_val = None
+            if supplied_mat_qty is not None:
+                supplied_mat_qty_val = _strict_int(supplied_mat_qty, minimum=0)
+                if supplied_mat_qty_val is None:
                     return {
                         "status": "HOLD_UNMAPPED",
                         "quote_blocked": True,
                         "reason": "Material billing quantity is invalid or negative; manual specification review is required",
                     }
-            elif pack_rule == "CEIL_PACK":
-                mat_qty = (qty + pack_size_val - 1) // pack_size_val
-                if mat_qty < 1:
+            if pack_rule == "CEIL_PACK":
+                expected_mat_qty = (qty + pack_size_val - 1) // pack_size_val
+                if expected_mat_qty < 1 or (supplied_mat_qty_val is not None and supplied_mat_qty_val != expected_mat_qty):
                     return {
                         "status": "HOLD_UNMAPPED",
                         "quote_blocked": True,
-                        "reason": "Computed CEIL_PACK billing quantity is invalid; manual specification review is required",
+                        "reason": "CEIL_PACK billing quantity conflicts with validated quantity/pack_size; manual review is required",
                     }
-            elif pack_rule in {"UNIT", "PACK_EXEMPT", "ADJUSTMENT"}:
+                mat_qty = expected_mat_qty
+            elif pack_rule in {"UNIT", "PACK_EXEMPT"}:
+                if supplied_mat_qty_val is not None and supplied_mat_qty_val != qty:
+                    return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
+                            "reason": "UNIT/PACK_EXEMPT billing quantity conflicts with physical quantity"}
                 mat_qty = qty
-            else:
-                return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
-                        "reason": f"Unsupported pack_rule '{pack_rule}'; manual review is required"}
+            else:  # ADJUSTMENT is the only rule with an independently supplied billing quantity.
+                mat_qty = supplied_mat_qty_val if supplied_mat_qty_val is not None else qty
             if material.get("lab_install_qty") is not None:
                 lab_qty = _strict_int(material.get("lab_install_qty"), minimum=0)
                 if lab_qty is None:
@@ -379,8 +398,9 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                     "reason": "Zero-price ordinary SKU is not permitted without explicit allow_zero_rate authorisation",
                 }
 
-            line = (unit * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
-            material_base += line
+            line = line_total(mat_qty, unit)
+            material_base = q2(material_base + line, "material_base_gbp")
+            door_material_base = q2(door_material_base + line, "door_material_base_gbp")
             door_line_mins_sum += lab_qty * unit_mins
             description = str(
                 material.get("description")
@@ -405,6 +425,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 "unit_labour_mins": unit_mins,
                 "unit_cost_gbp": str(unit),
                 "unit_material_gbp": str(unit),
+                "line_total": str(line),
                 "line_total_gbp": str(line),
             }
             if pack_size_val is not None:
@@ -421,20 +442,48 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 orig_lab_qty = first_line["lab_install_qty"]
                 if orig_lab_qty > 0 and door_mins_explicit % orig_lab_qty == 0:
                     first_line["unit_labour_mins"] = door_mins_explicit // orig_lab_qty
+            door_labour_minutes = door_mins_explicit
             labour_minutes += door_mins_explicit
         else:
+            door_labour_minutes = door_line_mins_sum
             labour_minutes += door_line_mins_sum
+        door_cost_rows.append({
+            "door_id": door_id,
+            "labour_minutes": door_labour_minutes,
+            "material_base": door_material_base,
+        })
 
-    # Multiply before dividing to avoid repeating-decimal noise on 1/60 half-penny ties.
-    labour = ((Decimal(labour_minutes) * labour_rate) / Decimal(60)).quantize(MONEY, rounding=ROUND_HALF_UP)
-    material_markup_gbp = (material_base * markup).quantize(MONEY, rounding=ROUND_HALF_UP)
-    material_total = (material_base + material_markup_gbp).quantize(MONEY, rounding=ROUND_HALF_UP)
-    subtotal = (labour + material_total + site_fee).quantize(MONEY, rounding=ROUND_HALF_UP)
+    # Round each priced door once, then conserve every penny through job subtotal, VAT and grand total.
+    door_subtotals = []
+    labour = Decimal("0.00")
+    material_markup_gbp = Decimal("0.00")
+    door_subtotal_sum = Decimal("0.00")
+    for door_row in door_cost_rows:
+        door_labour = q2((Decimal(door_row["labour_minutes"]) * labour_rate) / Decimal("60"), "door_labour_gbp")
+        door_markup = q2(door_row["material_base"] * markup, "door_material_markup_gbp")
+        door_material_total = q2(door_row["material_base"] + door_markup, "door_material_total_gbp")
+        door_subtotal = q2(door_labour + door_material_total, "door_subtotal")
+        labour = q2(labour + door_labour, "labour_gbp")
+        material_markup_gbp = q2(material_markup_gbp + door_markup, "material_markup_gbp")
+        door_subtotal_sum = q2(door_subtotal_sum + door_subtotal, "door_subtotal_sum")
+        door_subtotals.append({
+            "door_id": door_row["door_id"],
+            "labour_gbp": str(door_labour),
+            "material_base_gbp": str(door_row["material_base"]),
+            "material_markup_gbp": str(door_markup),
+            "material_total_gbp": str(door_material_total),
+            "door_subtotal": str(door_subtotal),
+            "door_subtotal_gbp": str(door_subtotal),
+        })
+    material_total = q2(material_base + material_markup_gbp, "material_total_gbp")
+    prelims = q2(site_fee, "prelims_gbp")
+    job_subtotal = q2(door_subtotal_sum + prelims, "job_subtotal")
+    subtotal = job_subtotal
 
     if vat_treatment == "drc_20":
         effective_vat_rate = Decimal("0.00")
         vat = Decimal("0.00")
-        indicative_drc_vat = (subtotal * Decimal("0.20")).quantize(MONEY, rounding=ROUND_HALF_UP)
+        indicative_drc_vat = q2(subtotal * Decimal("0.20"), "indicative_drc_vat_gbp")
         cis_drc_notice = DRC_CIS_NOTICE
     elif vat_treatment == "not_vat_registered":
         effective_vat_rate = Decimal("0.00")
@@ -443,7 +492,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         cis_drc_notice = None
     else:
         effective_vat_rate = vat_rate_input
-        vat = (subtotal * effective_vat_rate).quantize(MONEY, rounding=ROUND_HALF_UP)
+        vat = q2(subtotal * effective_vat_rate, "vat_amount")
         indicative_drc_vat = Decimal("0.00")
         # Never claim "no VAT is charged" when standard VAT > 0 is actually charged!
         cis_drc_notice = (
@@ -452,7 +501,7 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
             else None
         )
 
-    gross = (subtotal + vat).quantize(MONEY, rounding=ROUND_HALF_UP)
+    gross = q2(subtotal + vat, "grand_total")
     result = {
         "status": "REQUOTE_READY",
         "hourly_rate_gbp": str(labour_rate),
@@ -463,12 +512,17 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
         "material_markup_gbp": str(material_markup_gbp),
         "material_total_gbp": str(material_total),
         "site_fee_gbp": str(site_fee),
-        "subtotal_gbp": str(subtotal),
+        "prelims_gbp": str(prelims),
+        "subtotal_gbp": str(job_subtotal),
+        "job_subtotal": str(job_subtotal),
         "vat_gbp": str(vat),
+        "vat_amount": str(vat),
         "gross_gbp": str(gross),
-        "net_total_gbp": str(subtotal),
+        "grand_total": str(gross),
+        "net_total_gbp": str(job_subtotal),
         "vat_total_gbp": str(vat),
         "gross_total_gbp": str(gross),
+        "door_subtotals": door_subtotals,
         "indicative_drc_vat_gbp": str(indicative_drc_vat),
         "vat_treatment": vat_treatment,
         "effective_vat_rate": str(effective_vat_rate),

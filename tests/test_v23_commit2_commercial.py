@@ -162,8 +162,8 @@ def test_normalize_status_unknown_and_email_rate_regex_tightening():
         {},
     )
     assert rates.get("hourly_rate") is None
-    assert rates.get("setup_fee_gbp") == 0.0
-    assert rates.get("certification_fee_gbp") == 0.0
+    assert rates.get("setup_fee_gbp") == "0.00"
+    assert rates.get("certification_fee_gbp") == "0.00"
     assert not rates.get("_detected_fields")
 
 

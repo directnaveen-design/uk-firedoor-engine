@@ -21,6 +21,7 @@ from urllib.parse import urlsplit, parse_qs
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from app.engine.money import decimal_value, line_total, q2, serialize_money
 from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
 from fastapi.responses import JSONResponse
 from typing import Literal
@@ -323,10 +324,11 @@ class ProcessJobRequest(BaseModel):
     sender_email: str = Field(default="", max_length=320)
     client_name: str = Field(default="UK Fire Contractor", max_length=200)
     building_name: str = Field(default="Commercial Site", max_length=240)
-    hourly_rate: float | None = None
-    material_markup: float | None = None
-    site_fee: float | None = None
-    vat_rate: float | None = None
+    hourly_rate: Decimal | None = None
+    material_markup: Decimal | None = None
+    site_fee: Decimal | None = None
+    vat_rate: Decimal | None = None
+    vat_mode: str | None = Field(default=None, max_length=40)
     email_text: str = Field(default="", max_length=500000)
     attachments_meta: list[dict] | None = None
     parent_job_id: str | None = Field(default=None, max_length=70)
@@ -343,37 +345,47 @@ class ProcessJobRequest(BaseModel):
             raise ValueError("Invalid job_id format")
         return cleaned
 
+    @_field_validator("hourly_rate", "material_markup", "site_fee", "vat_rate", mode="before")
+    def reject_binary_float_money_inputs(cls, v):
+        if isinstance(v, float):
+            raise ValueError("Monetary/rate inputs must be exact JSON strings or integers; raw floats are rejected")
+        return v
+
     @_field_validator("hourly_rate")
-    def check_hourly_rate(cls, v: float | None) -> float | None:
+    def check_hourly_rate(cls, v: Decimal | None) -> Decimal | None:
         if v is None:
             return None
-        if not math.isfinite(v) or v <= 0 or v > 500:
+        amount = q2(v, "hourly_rate")
+        if amount <= 0 or amount > Decimal("500.00"):
             raise ValueError("hourly_rate must be finite and within (0, 500]")
-        return float(v)
+        return amount
 
     @_field_validator("material_markup")
-    def check_markup(cls, v: float | None) -> float | None:
+    def check_markup(cls, v: Decimal | None) -> Decimal | None:
         if v is None:
             return None
-        if not math.isfinite(v) or v < 0 or v > 1.0:
+        amount = decimal_value(v, "material_markup")
+        if amount > 1:
             raise ValueError("material_markup must be finite and within [0, 1.0]")
-        return float(v)
+        return amount
 
     @_field_validator("vat_rate")
-    def check_vat(cls, v: float | None) -> float | None:
+    def check_vat(cls, v: Decimal | None) -> Decimal | None:
         if v is None:
             return None
-        if not math.isfinite(v) or v < 0 or v > 0.50:
+        amount = decimal_value(v, "vat_rate")
+        if amount > Decimal("0.50"):
             raise ValueError("vat_rate must be finite and within [0, 0.50]")
-        return float(v)
+        return amount
 
     @_field_validator("site_fee")
-    def check_site_fee(cls, v: float | None) -> float | None:
+    def check_site_fee(cls, v: Decimal | None) -> Decimal | None:
         if v is None:
             return None
-        if not math.isfinite(v) or v < 0 or v > 50000:
+        amount = q2(v, "site_fee")
+        if amount > Decimal("50000.00"):
             raise ValueError("site_fee must be finite and within [0, 50000]")
-        return float(v)
+        return amount
 
 
 
@@ -709,13 +721,11 @@ def is_permanent_db_write_error(exc: Exception, stage: str = "") -> bool:
 
 
 def safe_nonnegative_money(value):
+    """Return exact 2dp GBP text for JSON/DB persistence; never emit binary floats."""
     if value is None or isinstance(value, bool):
         return None
     try:
-        amount = Decimal(str(value))
-        if not amount.is_finite() or amount < 0:
-            return None
-        return float(amount.quantize(MONEY, rounding=ROUND_HALF_UP))
+        return serialize_money(value)
     except (InvalidOperation, TypeError, ValueError, OverflowError):
         return None
 
@@ -956,7 +966,7 @@ def apply_customer_rate_cards(
             # Explicit labour-only doors (e.g. client-supplied or adjustment-only) remain valid
             # only if they already carry confirmed labour minutes; never silently invent zero-cost parts.
             if door.get("has_est_time") and door.get("labour_mins") is not None:
-                door.update({"is_unmapped": False, "total_parts_gbp": 0.0})
+                door.update({"is_unmapped": False, "total_parts_gbp": "0.00"})
                 continue
             door.update({"is_unmapped": True, "total_parts_gbp": None, "labour_mins": None,
                          "has_est_time": False, "labour_manual_review": False})
@@ -1114,7 +1124,7 @@ def apply_customer_rate_cards(
                     material["review_reason"] = reason
                     review_reasons.append(f"Door {door.get('door_id')}: {reason}")
                     raise InvalidOperation
-                line = (rate * mat_qty).quantize(MONEY, rounding=ROUND_HALF_UP)
+                line = line_total(mat_qty, rate)
             except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
                 material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
                 door_unmapped = True
@@ -1129,7 +1139,7 @@ def apply_customer_rate_cards(
                 "mat_billing_qty": mat_qty,
                 "lab_install_qty": qty,
                 "unit_labour_mins": minutes,
-                "unit_cost_gbp": str(rate.quantize(MONEY, rounding=ROUND_HALF_UP)),
+                "unit_cost_gbp": str(q2(rate, "unit_cost_gbp")),
                 "line_total_gbp": str(line),
                 "is_unmapped": False,
             }
@@ -1145,7 +1155,7 @@ def apply_customer_rate_cards(
                          "has_est_time": False, "labour_manual_review": False})
             unmapped.append(str(door.get("door_id") or "Unknown"))
         else:
-            door.update({"is_unmapped": False, "total_parts_gbp": str(total.quantize(MONEY, rounding=ROUND_HALF_UP)),
+            door.update({"is_unmapped": False, "total_parts_gbp": str(q2(total, "total_parts_gbp")),
                          "labour_mins": labour_minutes, "has_est_time": True, "labour_manual_review": False})
             door["materials_summary"] = "; ".join(f"{x.get('qty')}x {x.get('part_needed')}" for x in door["materials"])
             primary = door["materials"][0]
@@ -1209,12 +1219,27 @@ async def fetch_customer_rate_card(client: httpx.AsyncClient, customer_id: str |
         if not isinstance(profiles, list) or len(profiles) != 1 or str(profiles[0].get("customer_id") or "") != str(customer_id):
             return rows, None
         profile = dict(profiles[0])
-        if not str(profile.get("vat_treatment") or "").strip():
-            raw_vat_mode = str(profile.get("vat_mode") or "").strip()
-            norm_mode = raw_vat_mode.lower().replace("-", "_").replace(" ", "_")
-            # P5-03: Preserve 'exempt' distinctly; never default to 'standard' or conflate with 'not_vat_registered'.
-            if raw_vat_mode:
-                profile["vat_treatment"] = "exempt" if norm_mode == "exempt" else raw_vat_mode
+        raw_vat_mode = str(profile.get("vat_mode") or "").strip()
+        norm_mode = raw_vat_mode.lower().replace("-", "_").replace(" ", "_")
+        mode_treatments = {
+            "standard_20": "standard",
+            "cis_reverse_charge_0": "drc_20",
+            "exempt_0": "exempt",
+            "not_vat_registered_0": "not_vat_registered",
+        }
+        mapped_mode = mode_treatments.get(norm_mode)
+        existing_treatment = str(profile.get("vat_treatment") or "").strip()
+        if mapped_mode and existing_treatment:
+            from app.engine.validation_requote import normalise_vat_treatment
+            try:
+                if normalise_vat_treatment(existing_treatment) != mapped_mode:
+                    profile["vat_mode_conflict"] = True
+            except ValueError:
+                profile["vat_mode_conflict"] = True
+        elif mapped_mode:
+            profile["vat_treatment"] = mapped_mode
+        elif not existing_treatment and raw_vat_mode:
+            profile["vat_treatment"] = raw_vat_mode
         return rows, profile
     except Exception as exc:
         sentry_breadcrumb("Customer-scoped rate-card lookup unavailable; pricing held",
@@ -1281,23 +1306,28 @@ def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | Non
     markup = commercial.get("material_markup")
     vat_rate = commercial.get("vat_rate")
     vat_treatment = commercial.get("vat_treatment")
+    vat_mode = commercial.get("vat_mode")
     site_fee = commercial.get("setup_fee_gbp") if commercial.get("setup_fee_gbp") is not None else commercial.get("site_fee")
     if hourly_rate is None or markup is None or vat_rate is None:
         return None
-    if vat_treatment is None or not str(vat_treatment).strip():
+    if (vat_treatment is None or not str(vat_treatment).strip()) and (vat_mode is None or not str(vat_mode).strip()):
+        return None
+    if commercial.get("vat_mode_conflict"):
         return None
     from app.engine.validation_requote import is_explicit_site_fee
     if not is_explicit_site_fee(site_fee):
         return None
     quote = calculate_quote({
         "vat_treatment": vat_treatment,
+        "vat_mode": commercial.get("vat_mode"),
         "cis_mentioned": bool(commercial.get("cis_mentioned", False)),
         "client_show_markup": bool(commercial.get("client_show_markup", False)),
         "rates": {
-            "labour_rate_gbp": hourly_rate,
-            "material_markup": markup,
-            "vat_rate": vat_rate,
-            "site_fee_gbp": site_fee,
+            "labour_rate_gbp": str(hourly_rate),
+            "material_markup": str(markup),
+            "vat_rate": str(vat_rate),
+            "site_fee_gbp": str(site_fee),
+            "vat_mode": commercial.get("vat_mode"),
         },
         "doors": failed_doors,
     })
@@ -1325,7 +1355,7 @@ _FINANCIAL_MATERIAL_FIELDS = (
 
 _FINANCIAL_BINFO_FIELDS = (
     "quote_totals", "hourly_rate", "material_markup", "material_markup_pct",
-    "setup_fee_gbp", "site_fee", "vat_rate", "vat_treatment",
+    "setup_fee_gbp", "site_fee", "vat_rate", "vat_treatment", "vat_mode",
 )
 
 
@@ -2327,10 +2357,21 @@ async def extract_commercial_from_email(
 ) -> tuple[dict, list[str]]:
     """Parse untrusted active email pricing hints locally; compare exact Decimal against confirmed profile."""
     # Prefer the authoritative confirmed contractor profile over caller request defaults.
-    auth_hourly = confirmed_profile.get("hourly_rate") if confirmed_profile else job.hourly_rate
-    auth_markup = confirmed_profile.get("material_markup") if confirmed_profile else job.material_markup
-    auth_site_fee = confirmed_profile.get("site_fee") if confirmed_profile else job.site_fee
-    auth_vat = confirmed_profile.get("vat_rate") if confirmed_profile else job.vat_rate
+    def _exact_rate_text(value):
+        if value is None:
+            return None
+        try:
+            amount = Decimal(str(value))
+            if not amount.is_finite() or amount < 0:
+                return None
+            return format(amount, "f")
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+
+    auth_hourly = _exact_rate_text(confirmed_profile.get("hourly_rate") if confirmed_profile else job.hourly_rate)
+    auth_markup = _exact_rate_text(confirmed_profile.get("material_markup") if confirmed_profile else job.material_markup)
+    auth_site_fee = _exact_rate_text(confirmed_profile.get("site_fee") if confirmed_profile else job.site_fee)
+    auth_vat = _exact_rate_text(confirmed_profile.get("vat_rate") if confirmed_profile else job.vat_rate)
 
     defaults = {"hourly_rate": auth_hourly, "material_markup": auth_markup,
                 "setup_fee_gbp": auth_site_fee, "site_fee_gbp": auth_site_fee,
@@ -2343,7 +2384,11 @@ async def extract_commercial_from_email(
     detected = set(suggestions.pop("_detected_fields", set()))
     anomalies = list(suggestions.pop("_anomalies", None) or [])
     comm_flags = list(suggestions.pop("_commercial_flags", None) or [])
-    hints = {key: suggestions.get(key) for key in ("hourly_rate", "material_markup", "site_fee_gbp", "certification_fee_gbp", "vat_rate") if key in detected}
+    hints = {
+        key: _exact_rate_text(suggestions.get(key))
+        for key in ("hourly_rate", "material_markup", "site_fee_gbp", "certification_fee_gbp", "vat_rate")
+        if key in detected
+    }
     applied = {"hourly_rate": auth_hourly, "material_markup": auth_markup,
                "site_fee_gbp": auth_site_fee, "setup_fee_gbp": auth_site_fee,
                "certification_fee_gbp": None, "vat_rate": auth_vat,
@@ -3367,17 +3412,17 @@ def process_extracted_doors(raw_doors: list) -> tuple[list, list, list, list, li
             )
             total_parts_gbp = (
                 None if door_has_unmapped
-                else float(sum(
+                else str(q2(sum(
                     (Decimal(str(m["line_total_gbp"])) for m in mats),
                     Decimal("0.00"),
-                ).quantize(MONEY, rounding=ROUND_HALF_UP))
+                ), "total_parts_gbp"))
             )
 
             if client_supplied or not mats:
                 primary_code = "NO_PARTS_REQ"
                 primary_desc = "Client-Supplied (Labour Only)" if client_supplied else "Labour Only — No Parts Required"
                 primary_qty = 0
-                primary_unit_cost = 0.0
+                primary_unit_cost = "0.00"
                 materials_summary = primary_desc
             else:
                 primary = mats[0]
@@ -3902,8 +3947,10 @@ def run_predraft_xray_audit(
                 continue
             raw_unit_cost = material.get("unit_cost_gbp")
             try:
-                unit_cost = float(raw_unit_cost) if raw_unit_cost is not None else None
-            except (TypeError, ValueError):
+                unit_cost = Decimal(str(raw_unit_cost)) if raw_unit_cost is not None else None
+                if unit_cost is not None and not unit_cost.is_finite():
+                    unit_cost = None
+            except (InvalidOperation, TypeError, ValueError):
                 unit_cost = None
             if material.get("is_unmapped") or unit_cost is None or unit_cost <= 0:
                 page = door.get("source_page") or "?"
@@ -3951,13 +3998,13 @@ def run_predraft_xray_audit(
 
     details.append(
         "APPLIED RATES: "
-        + (f"£{float(commercial['hourly_rate']):.2f}/hr" if commercial.get("hourly_rate") is not None else "Hourly rate NOT SUPPLIED")
+        + (f"£{Decimal(str(commercial['hourly_rate'])):.2f}/hr" if commercial.get("hourly_rate") is not None else "Hourly rate NOT SUPPLIED")
         + " | "
-        + (f"Markup {float(commercial['material_markup']) * 100:.1f}%" if commercial.get("material_markup") is not None else "Markup NOT SUPPLIED")
+        + (f"Markup {Decimal(str(commercial['material_markup'])) * 100:.1f}%" if commercial.get("material_markup") is not None else "Markup NOT SUPPLIED")
         + " | "
-        + (f"Fee £{float(commercial['setup_fee_gbp']):.2f}" if commercial.get("setup_fee_gbp") is not None else "Setup fee NOT SUPPLIED")
+        + (f"Fee £{Decimal(str(commercial['setup_fee_gbp'])):.2f}" if commercial.get("setup_fee_gbp") is not None else "Setup fee NOT SUPPLIED")
         + " | "
-        + (f"VAT {float(commercial['vat_rate']) * 100:.1f}%." if commercial.get("vat_rate") is not None else "VAT rate NOT SUPPLIED.")
+        + (f"VAT {Decimal(str(commercial['vat_rate'])) * 100:.1f}%." if commercial.get("vat_rate") is not None else "VAT rate NOT SUPPLIED.")
     )
 
     excel_integrity = True
@@ -4444,8 +4491,9 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "material_markup": job.material_markup,
                 "site_fee_gbp": job.site_fee,
                 "setup_fee_gbp": job.site_fee,
-                "vat_rate": job.vat_rate,
+                "vat_rate": str(job.vat_rate) if job.vat_rate is not None else None,
                 "vat_treatment": job.vat_treatment,
+                "vat_mode": job.vat_mode,
                 "cis_mentioned": bool(job.cis_mentioned),
                 "client_show_markup": bool(job.client_show_markup),
                 "email_rate_suggestions": {},
@@ -4676,12 +4724,14 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
             )
             commercial = {
                 **commercial,
-                "hourly_rate": confirmed_profile.get("hourly_rate") if confirmed_profile else None,
-                "material_markup": confirmed_profile.get("material_markup") if confirmed_profile else None,
-                "vat_rate": confirmed_profile.get("vat_rate") if confirmed_profile else None,
-                "setup_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None,
-                "site_fee_gbp": confirmed_profile.get("site_fee") if confirmed_profile else None,
-                "vat_treatment": job.vat_treatment or (confirmed_profile.get("vat_treatment") if confirmed_profile else None),
+                "hourly_rate": str(confirmed_profile.get("hourly_rate")) if confirmed_profile and confirmed_profile.get("hourly_rate") is not None else None,
+                "material_markup": str(confirmed_profile.get("material_markup")) if confirmed_profile and confirmed_profile.get("material_markup") is not None else None,
+                "vat_rate": str(confirmed_profile.get("vat_rate")) if confirmed_profile and confirmed_profile.get("vat_rate") is not None else None,
+                "setup_fee_gbp": str(confirmed_profile.get("site_fee")) if confirmed_profile and confirmed_profile.get("site_fee") is not None else None,
+                "site_fee_gbp": str(confirmed_profile.get("site_fee")) if confirmed_profile and confirmed_profile.get("site_fee") is not None else None,
+                "vat_treatment": confirmed_profile.get("vat_treatment") if confirmed_profile else job.vat_treatment,
+                "vat_mode": confirmed_profile.get("vat_mode") if confirmed_profile else job.vat_mode,
+                "vat_mode_conflict": bool(confirmed_profile.get("vat_mode_conflict")) if confirmed_profile else False,
                 "cis_mentioned": bool(job.cis_mentioned),
                 "client_show_markup": bool(job.client_show_markup),
             }
@@ -4904,7 +4954,8 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "setup_fee_gbp": commercial["setup_fee_gbp"],
                 "site_fee": commercial["setup_fee_gbp"],
                 "vat_rate": commercial["vat_rate"],
-                "vat_treatment": job.vat_treatment,
+                "vat_treatment": commercial.get("vat_treatment"),
+                "vat_mode": commercial.get("vat_mode"),
                 "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
             }

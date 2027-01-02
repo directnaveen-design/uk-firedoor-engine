@@ -1,8 +1,10 @@
 """Nullable-safe summary aggregation for deterministic pipeline handoff."""
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from typing import Any
+
+from app.engine.money import q2, serialize_money
 
 
 def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str, Any]:
@@ -41,9 +43,9 @@ def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str
         if not amount.is_finite() or amount < 0:
             missing_parts_door_ids.append(door_label)
             continue
-        known_parts_totals.append(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        known_parts_totals.append(q2(amount, "total_parts_gbp"))
 
-    total_hours = (labour_minutes / Decimal("60")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_hours = q2(labour_minutes / Decimal("60"), "total_labour_hrs")
     blocked = bool(missing_parts_door_ids or missing_labour_door_ids)
     if not records:
         state = "NO_REMEDIALS_REQUIRED"
@@ -52,8 +54,12 @@ def aggregate_failed_door_totals(failed_doors: list[dict[str, Any]]) -> dict[str
     else:
         state = "READY"
     return {
-        "total_labour_hrs": float(total_hours),
-        "total_base_mat": None if missing_parts_door_ids else float(sum(known_parts_totals, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        # Serialize diagnostics as exact decimal strings; never reintroduce binary floats
+        # at the pipeline/API boundary.
+        "total_labour_hrs": serialize_money(total_hours),
+        "total_base_mat": None if missing_parts_door_ids else serialize_money(
+            q2(sum(known_parts_totals, Decimal("0.00")), "total_base_mat")
+        ),
         "missing_parts_door_ids": missing_parts_door_ids,
         "missing_labour_door_ids": missing_labour_door_ids,
         "quote_blocked": blocked,
