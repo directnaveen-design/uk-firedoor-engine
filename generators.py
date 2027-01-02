@@ -188,8 +188,9 @@ def set_safe_text_cell(cell, val, default: str = "") -> str:
     cell.value = s
     cell.data_type = "s"
     cell.number_format = "@"
-    if s and s.startswith(_OOXML_TEXT_PREFIXES):
-        cell.quotePrefix = True
+    # Keep the OOXML text marker on every text cell, preserving the explicit
+    # legacy formula-injection guard for all string cells.
+    cell.quotePrefix = True
     return s
 
 

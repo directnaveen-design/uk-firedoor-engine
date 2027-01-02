@@ -541,10 +541,10 @@ def test_s03_conflicting_email_vs_attached_addendum_or_rate_card_holds(monkeypat
     confirmed_profile = {
         "customer_id": "00000000-0000-4000-8000-000000000003",
         "rates_confirmed": True,
-        "hourly_rate": 58.0,
-        "material_markup": 0.10,
-        "site_fee": 0.0,
-        "vat_rate": 0.20,
+        "hourly_rate": "58.0",
+        "material_markup": "0.10",
+        "site_fee": "0.0",
+        "vat_rate": "0.20",
         "vat_treatment": "standard",
     }
     status_updates, callbacks = _install_pipeline_fakes(
@@ -579,10 +579,10 @@ def test_s03_conflicting_email_vs_attached_addendum_or_rate_card_holds(monkeypat
         job_id=f"fd_s03_{extra_kind[:4]}",
         customer_id="00000000-0000-4000-8000-000000000003",
         source_format="csv",
-        hourly_rate=58.0,
-        material_markup=0.10,
-        site_fee=0.0,
-        vat_rate=0.20,
+        hourly_rate="58.0",
+        material_markup="0.10",
+        site_fee="0.0",
+        vat_rate="0.20",
         email_text=email_text,
         attachments_meta=attachments_meta,
     )
@@ -653,10 +653,10 @@ def test_s04a_partial_clarification_5_to_3_resolved_keeps_2_open_holds(monkeypat
     confirmed_profile = {
         "customer_id": "00000000-0000-4000-8000-000000000004",
         "rates_confirmed": True,
-        "hourly_rate": 60.0,
-        "material_markup": 0.10,
-        "site_fee": 0.0,
-        "vat_rate": 0.20,
+        "hourly_rate": "60.0",
+        "material_markup": "0.10",
+        "site_fee": "0.0",
+        "vat_rate": "0.20",
         "vat_treatment": "standard",
     }
     status_updates, callbacks = _install_pipeline_fakes(
@@ -697,10 +697,10 @@ def test_s04a_partial_clarification_5_to_3_resolved_keeps_2_open_holds(monkeypat
         is_clarification_reply=True,
         customer_id="00000000-0000-4000-8000-000000000004",
         source_format="csv",
-        hourly_rate=60.0,
-        material_markup=0.10,
-        site_fee=0.0,
-        vat_rate=0.20,
+        hourly_rate="60.0",
+        material_markup="0.10",
+        site_fee="0.0",
+        vat_rate="0.20",
         email_text=reply_email,
     )
     asyncio.run(main._execute_pipeline_core(job, {}))
@@ -745,10 +745,10 @@ def test_s04b_parent_job_db_outage_fails_closed(monkeypatch, outage_kind):
     confirmed_profile = {
         "customer_id": "00000000-0000-4000-8000-000000000004",
         "rates_confirmed": True,
-        "hourly_rate": 60.0,
-        "material_markup": 0.10,
-        "site_fee": 0.0,
-        "vat_rate": 0.20,
+        "hourly_rate": "60.0",
+        "material_markup": "0.10",
+        "site_fee": "0.0",
+        "vat_rate": "0.20",
         "vat_treatment": "standard",
     }
     status_updates, callbacks = _install_pipeline_fakes(
@@ -783,10 +783,10 @@ def test_s04b_parent_job_db_outage_fails_closed(monkeypatch, outage_kind):
         is_clarification_reply=True,
         customer_id="00000000-0000-4000-8000-000000000004",
         source_format="csv",
-        hourly_rate=60.0,
-        material_markup=0.10,
-        site_fee=0.0,
-        vat_rate=0.20,
+        hourly_rate="60.0",
+        material_markup="0.10",
+        site_fee="0.0",
+        vat_rate="0.20",
     )
     try:
         asyncio.run(main._execute_pipeline_core(job, {}))
@@ -833,7 +833,7 @@ def test_s04c_evaluate_revision_guard_recognises_hold_tier_b_manual():
 # ===========================================================================
 
 def test_s05a_parse_email_rates_local_0_pct_decimal_and_zero_site_fee():
-    defaults = {"hourly_rate": 60.0, "material_markup": 0.15, "setup_fee_gbp": 25.0, "vat_rate": 0.20}
+    defaults = {"hourly_rate": "60.00", "material_markup": "0.15", "setup_fee_gbp": "25.00", "vat_rate": "0.20"}
     zero_out, _ = engine_guard.parse_email_rates_local(
         "0% material markup, £57.50/hr, £0 site fee, 20% VAT", defaults,
     )
@@ -981,10 +981,10 @@ def test_s05c_discount_and_negative_line_email_triggers_hold():
     job = main.ProcessJobRequest(
         job_id="fd_s05_disc",
         customer_id="00000000-0000-4000-8000-000000000005",
-        hourly_rate=57.50,
-        material_markup=0.10,
-        site_fee=0.0,
-        vat_rate=0.20,
+        hourly_rate="57.50",
+        material_markup="0.10",
+        site_fee="0.0",
+        vat_rate="0.20",
         email_text=email_text,
     )
     applied, warnings = asyncio.run(
