@@ -1059,7 +1059,15 @@ def apply_customer_rate_cards(
                     matches = list(phrase_hits.values())
             unique = {str(row.get("canonical_sku")): row for row in matches if not row.get("_ambiguous")}
             if len(unique) != 1 or any(row.get("_ambiguous") for row in matches) or qty <= 0:
-                material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                if not unique and not any(row.get("_ambiguous") for row in matches):
+                    reason = f"UNPRICED_DEFECT_RATE_MISSING: {raw_code or (desc_candidates[0] if desc_candidates else 'UNKNOWN_SKU')}"
+                else:
+                    reason = f"AMBIGUOUS_RATE_CARD_SKU_MATCH: {raw_code or (desc_candidates[0] if desc_candidates else 'UNKNOWN_SKU')}"
+                review_reasons.append(f"Door {door.get('door_id')}: {reason}")
+                material.update({
+                    "is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None,
+                    "part_code": "UNMAPPED", "review_reason": reason,
+                })
                 door_unmapped = True
                 continue
             row = next(iter(unique.values()))

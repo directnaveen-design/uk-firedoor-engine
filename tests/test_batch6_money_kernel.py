@@ -77,3 +77,97 @@ def test_seeded_500_case_penny_conservation():
         assert job + vat == grand
         assert grand >= Decimal("0.00")
         assert_no_floats({"doors": subtotals, "prelims": prelims, "job": job, "vat": vat, "grand": grand})
+
+
+def test_versioned_rate_card_metadata_hash_binding_and_tamper_detection():
+    from app.engine.rate_card import RateCardMetadataError, verify_rate_card_metadata
+
+    payload = base_card()
+    digest = validate_rate_card(payload).rate_card_hash
+    payload["rate_card_hash"] = digest
+    rows = [{
+        "customer_id": "tenant-a", "canonical_sku": "HINGE_REPLACE",
+        "rate_card_id": "rc-a", "rate_card_version": 1, "rate_card_hash": digest,
+    }]
+    provenance, card = verify_rate_card_metadata(rows, payload, require_versioned=False)
+    assert provenance == {
+        "rate_card_provenance_status": "VERIFIED",
+        "rate_card_id": "rc-a", "rate_card_version": 1, "rate_card_hash": digest,
+    }
+    assert card is not None and card.rate_card_hash == digest
+
+    tampered = dict(payload)
+    tampered["labour_hourly_rate"] = "99.99"
+    with pytest.raises(RateCardMetadataError) as exc:
+        verify_rate_card_metadata(rows, tampered, require_versioned=False)
+    assert exc.value.code == "RATE_CARD_HASH_MISMATCH"
+
+
+def test_unversioned_rate_card_is_advisory_by_default_and_holds_when_required(monkeypatch):
+    from app.engine.rate_card import RateCardMetadataError, verify_rate_card_metadata
+
+    rows = [{"customer_id": "tenant-a", "canonical_sku": "HINGE_REPLACE"}]
+    monkeypatch.setenv("REQUIRE_VERSIONED_RATE_CARD", "false")
+    provenance, card = verify_rate_card_metadata(rows)
+    assert provenance["rate_card_provenance_status"] == "UNVERSIONED_LEGACY"
+    assert card is None
+    monkeypatch.setenv("REQUIRE_VERSIONED_RATE_CARD", "true")
+    with pytest.raises(RateCardMetadataError) as exc:
+        verify_rate_card_metadata(rows)
+    assert exc.value.code == "RATE_CARD_NOT_FOUND_OR_INVALID"
+
+
+def test_qs_85_percent_advisory_uses_decimal_and_skips_no_access_replacement_and_unknown_rates():
+    from app.engine.rate_card import qs_remedial_outlier_advisories
+
+    card = validate_rate_card(base_card(
+        full_leaf_replacement_rates={"FD30": "100.00"},
+        full_doorset_replacement_rates={"FD30S": "500.00"},
+        door_leaf_multipliers={"SINGLE": "1", "DOUBLE_LEAF": "2"},
+    ))
+    doors = [
+        {"door_id": "A-01", "status": "fail", "rating": "FD30", "leaf_count": 1,
+         "materials": [{"line_total_gbp": "85.01"}, {"line_total_gbp": "0.01"}]},
+        {"door_id": "A-02", "status": "no_access", "rating": "FD30", "leaf_count": 1,
+         "materials": [{"line_total_gbp": "99.00"}]},
+        {"door_id": "A-03", "status": "fail", "rating": "FD30S", "leaf_count": 1,
+         "required_works": "Replace complete fire doorset",
+         "materials": [{"line_total_gbp": "999.00"}]},
+        {"door_id": "A-04", "status": "fail", "rating": "FD60", "leaf_count": 1,
+         "materials": [{"line_total_gbp": "999.00"}]},
+    ]
+    warnings = qs_remedial_outlier_advisories(doors, card)
+    assert warnings == [{
+        "code": "QS_REMEDIAL_EXCEEDS_85_PCT_REPLACEMENT",
+        "door_id": "A-01", "minor_remedial_total": "85.02",
+        "replacement_reference_cost": "100.00", "ratio_pct": "85.02",
+    }]
+    assert doors[0]["advisory_warning"] == warnings[0]
+
+
+def test_replacement_fail_closed_gates_cover_rating_config_rate_and_overlap():
+    from app.engine.rate_card import replacement_fail_closed_holds
+
+    card = validate_rate_card(base_card(
+        full_leaf_replacement_rates={"FD30": "350.00"},
+        full_doorset_replacement_rates={"FD30": "650.00"},
+    ))
+    doors = [
+        {"door_id": "A-01", "rating": "unknown", "leaf_count": 1,
+         "required_works": "Replace complete fire doorset", "materials": []},
+        {"door_id": "A-02", "rating": "FD30",
+         "required_works": "Replace complete fire doorset", "materials": []},
+        {"door_id": "A-03", "rating": "FD60", "leaf_count": 1,
+         "required_works": "Replace complete fire doorset", "materials": []},
+        {"door_id": "A-04", "rating": "FD30", "leaf_count": 1,
+         "required_works": "Replace complete fire doorset",
+         "materials": [{"part_code": "UNKNOWN_COMPONENT"}]},
+    ]
+    holds = replacement_fail_closed_holds(doors, card)
+    by_door = {}
+    for hold in holds:
+        by_door.setdefault(hold["door_id"], set()).add(hold["code"])
+    assert "AMBIGUOUS_FIRE_RATING_FOR_PRICING" in by_door["A-01"]
+    assert "AMBIGUOUS_DOOR_LEAF_CONFIG" in by_door["A-02"]
+    assert "UNPRICED_DEFECT_RATE_MISSING" in by_door["A-03"]
+    assert "REPLACEMENT_OVERLAP_REVIEW" in by_door["A-04"]

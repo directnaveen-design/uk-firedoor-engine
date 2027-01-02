@@ -172,8 +172,8 @@ def _replacement_door(door: dict[str, Any]) -> bool:
     text = " ".join(str(door.get(k) or "") for k in
                     ("required_works", "proposed_action", "remedial_action", "actions_verbatim"))
     return bool(re.search(
-        r"(?i)\\b(?:full|complete|entire)\\b.{0,30}\\b(?:fire\\s+)?(?:door\\s+)?(?:leaf|doorset|door\\s+set)\\b"
-        r"|\\b(?:replace|replacement)\\b.{0,40}\\b(?:complete|full|entire)\\b.{0,20}\\b(?:leaf|doorset|door\\s+set)\\b",
+        r"(?i)\b(?:full|complete|entire)\b.{0,30}\b(?:fire\s+)?(?:door\s+)?(?:leaf|doorset|door\s+set)\b"
+        r"|\b(?:replace|replacement)\b.{0,40}\b(?:complete|full|entire)\b.{0,20}\b(?:leaf|doorset|door\s+set)\b",
         text,
     )) or any(
         any(token in str(item.get("part_code") or "").upper()
