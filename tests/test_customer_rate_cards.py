@@ -202,3 +202,12 @@ def test_missing_or_conflicting_action_quantity_and_missing_customer_card_hold()
     failed, *_ = main.process_extracted_doors([record])
     assert failed[0]["materials"][0]["part_needed"] == action
     assert main.apply_customer_rate_cards(failed, [], CUSTOMER_A)["release_state"] == "QUOTE_BLOCKED"
+
+
+def test_unpriced_defect_rate_missing_is_explicit_and_fail_closed():
+    door = _door(sku="SKU_NOT_IN_CUSTOMER_CARD")
+    result = main.apply_customer_rate_cards([door], [], CUSTOMER_A)
+    assert result["ready"] is False
+    assert result["release_state"] == "QUOTE_BLOCKED"
+    assert door["materials"][0]["is_unmapped"] is True
+    assert any("UNPRICED_DEFECT_RATE_MISSING" in reason for reason in result["review_reasons"])
