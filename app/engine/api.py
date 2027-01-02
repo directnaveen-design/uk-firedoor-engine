@@ -14,6 +14,7 @@ from app.engine.purge_retry import retry_purge_for_job
 from app.engine.replay_guard import verify_request
 from app.engine.review_clear import ReviewClearError, clear_review, server_secret_ready
 from app.engine.validation_requote import calculate_quote
+from app.engine.rate_card import RateCardMetadataError, verify_rate_card_metadata
 from app.security.pii_scrubber import scrub
 
 router = APIRouter()
@@ -58,6 +59,14 @@ async def _supabase_get(path: str, params: dict[str, str]) -> list[dict]:
     if not isinstance(rows, list):
         raise RuntimeError("Unexpected database response")
     return rows
+def _missing_optional_metadata_column(exc: httpx.HTTPStatusError) -> bool:
+    response = exc.response
+    if response.status_code != 400:
+        return False
+    body = (response.text or "").lower()
+    return any(token in body for token in ("does not exist", "pgrst204", "42703", "could not find"))
+
+
 async def _supabase_rpc(function_name: str, payload: dict[str, Any]) -> list[dict]:
     """Call a PostgREST RPC and fail closed on transport or response-shape errors."""
     if function_name not in {"reclaim_stale_leases"}:
@@ -168,14 +177,52 @@ async def requote(request: Request, payload: RequoteRequest,
             "select": "customer_id,hourly_rate,material_markup,vat_rate,vat_treatment,vat_mode,site_fee,active,confirmed_at",
             "limit": "2",
         })
-        rate_rows = await _supabase_get("customer_rate_cards", {
-            "customer_id": f"eq.{payload.customer_id}",
-            "active": "eq.true",
-            "confirmed_at": "not.is.null",
-            "select": "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,allow_zero_rate,active,confirmed_at",
-        })
+        rate_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,allow_zero_rate,rate_card_id,rate_card_version,rate_card_hash,active,confirmed_at"
+        legacy_select = "customer_id,canonical_sku,match_aliases,description,unit,unit_material_rate_gbp,labour_minutes,pack_rule,pack_size,allow_zero_rate,active,confirmed_at"
+        try:
+            rate_rows = await _supabase_get("customer_rate_cards", {
+                "customer_id": f"eq.{payload.customer_id}",
+                "active": "eq.true",
+                "confirmed_at": "not.is.null",
+                "select": rate_select,
+            })
+        except httpx.HTTPStatusError as exc:
+            if not _missing_optional_metadata_column(exc):
+                raise
+            # Preserve mandatory pack fields when older schemas lack provenance columns.
+            rate_rows = await _supabase_get("customer_rate_cards", {
+                "customer_id": f"eq.{payload.customer_id}",
+                "active": "eq.true",
+                "confirmed_at": "not.is.null",
+                "select": legacy_select,
+            })
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Authoritative rate lookup unavailable") from exc
+
+    metadata_rows = [
+        row for row in rate_rows if isinstance(row, dict) and
+        any(row.get(k) not in (None, "") for k in ("rate_card_id", "rate_card_version", "rate_card_hash"))
+    ]
+    metadata_payload = None
+    if metadata_rows:
+        binding = metadata_rows[0]
+        try:
+            payload_rows = await _supabase_get("customer_rate_card_metadata", {
+                "customer_id": f"eq.{payload.customer_id}",
+                "rate_card_id": f"eq.{binding.get('rate_card_id')}",
+                "rate_card_version": f"eq.{binding.get('rate_card_version')}",
+                "rate_card_hash": f"eq.{binding.get('rate_card_hash')}",
+                "select": "rate_card_payload",
+                "limit": "2",
+            })
+            if len(payload_rows) == 1 and isinstance(payload_rows[0].get("rate_card_payload"), dict):
+                metadata_payload = payload_rows[0]["rate_card_payload"]
+        except Exception:
+            metadata_payload = None
+    try:
+        rate_card_provenance, _verified_rate_card = verify_rate_card_metadata(rate_rows, metadata_payload)
+    except RateCardMetadataError as exc:
+        raise HTTPException(status_code=409, detail=f"HOLD: {exc.code}") from None
 
     if len(profile_rows) != 1 or str(profile_rows[0].get("customer_id") or "") != payload.customer_id:
         raise HTTPException(status_code=409, detail="Confirmed contractor profile required for re-quote")
@@ -262,6 +309,7 @@ async def requote(request: Request, payload: RequoteRequest,
                                     "delta": str(after - before)}
     return scrub({"job_id": payload.job_id, "customer_id": payload.customer_id,
                   "credit_mutations": 0, "llm_calls": 0, "revision_diff": revision_diff,
+                  **rate_card_provenance,
                   "previous_result": baseline, "result": result})
 
 

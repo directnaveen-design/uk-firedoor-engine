@@ -4716,6 +4716,70 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 alias_mappings=alias_rows,
                 contractor_sku_overrides=override_rows,
             )
+            from app.engine.rate_card import (
+                RateCardMetadataError, verify_rate_card_metadata,
+                replacement_fail_closed_holds, qs_remedial_outlier_advisories,
+            )
+            rate_card_provenance = {"rate_card_provenance_status": "UNVERSIONED_LEGACY"}
+            active_rate_card = None
+            rate_card_hold = None
+            rate_card_advisory_warnings = []
+            metadata_payload = next(
+                (row.get("_rate_card_payload") for row in customer_rate_rows
+                 if isinstance(row, dict) and isinstance(row.get("_rate_card_payload"), dict)),
+                None,
+            )
+            try:
+                rate_card_provenance, active_rate_card = verify_rate_card_metadata(
+                    customer_rate_rows, metadata_payload
+                )
+            except RateCardMetadataError as exc:
+                rate_card_hold = exc.code
+                rate_card_provenance = {
+                    "rate_card_provenance_status": "INVALID",
+                    "rate_card_hold_reason": exc.code,
+                }
+                proc_warnings.append(f"HOLD: {exc.code}")
+            if rate_card_provenance["rate_card_provenance_status"] == "UNVERSIONED_LEGACY":
+                rate_card_advisory_warnings.append({
+                    "code": "RATE_CARD_UNVERSIONED_LEGACY",
+                    "message": "Legacy rate rows have no versioned canonical payload; metadata backfill is pending.",
+                })
+            if rate_card_hold:
+                customer_pricing["ready"] = False
+                customer_pricing["release_state"] = "QUOTE_BLOCKED"
+                for door in failed_doors:
+                    door["is_unmapped"] = True
+                    door["total_parts_gbp"] = None
+                    for material in (door.get("materials") or []):
+                        if isinstance(material, dict):
+                            material.update({
+                                "unit_cost_gbp": None, "line_total_gbp": None,
+                                "is_unmapped": True, "part_code": "UNMAPPED",
+                                "review_reason": f"HOLD: {rate_card_hold}",
+                            })
+            elif active_rate_card is not None:
+                replacement_holds = replacement_fail_closed_holds(failed_doors, active_rate_card)
+                held_door_ids = {hold["door_id"] for hold in replacement_holds}
+                for hold in replacement_holds:
+                    proc_warnings.append(f"HOLD: {hold['code']}: {hold['door_id']}")
+                for door in failed_doors:
+                    if str(door.get("door_id") or "Unknown") in held_door_ids:
+                        door["is_unmapped"] = True
+                        door["total_parts_gbp"] = None
+                        for material in (door.get("materials") or []):
+                            if isinstance(material, dict):
+                                material.update({
+                                    "unit_cost_gbp": None, "line_total_gbp": None,
+                                    "is_unmapped": True,
+                                    "review_reason": "HOLD: replacement pricing review required",
+                                })
+                if replacement_holds:
+                    customer_pricing["ready"] = False
+                    customer_pricing["release_state"] = "QUOTE_BLOCKED"
+                rate_card_advisory_warnings.extend(
+                    qs_remedial_outlier_advisories(failed_doors, active_rate_card)
+                )
             pricing_rates_source = "profile_confirmed" if confirmed_profile else "missing"
 
             stage = "PARSE_EMAIL_RATES"
@@ -4958,6 +5022,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "vat_mode": commercial.get("vat_mode"),
                 "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
+                "rate_card_provenance_status": rate_card_provenance.get("rate_card_provenance_status"),
+                "rate_card_id": rate_card_provenance.get("rate_card_id"),
+                "rate_card_version": rate_card_provenance.get("rate_card_version"),
+                "rate_card_hash": rate_card_provenance.get("rate_card_hash"),
+                "advisory_warnings": rate_card_advisory_warnings,
             }
             if eligible_for_priced_pack:
                 b_info["quote_totals"] = priced_quote
@@ -5181,6 +5250,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xray_passed": bool(xray_result.get("integrity_pass")) if xray_result else False,
                 "priced_pack_ready": bool(release_state == RELEASE_READY and not job.is_trial and priced_quote),
                 "pricing_rates_source": pricing_rates_source,
+                "rate_card_provenance_status": rate_card_provenance.get("rate_card_provenance_status"),
+                "rate_card_id": rate_card_provenance.get("rate_card_id"),
+                "rate_card_version": rate_card_provenance.get("rate_card_version"),
+                "rate_card_hash": rate_card_provenance.get("rate_card_hash"),
+                "advisory_warnings": rate_card_advisory_warnings,
                 **completion_contract,
             }
             if release_state == RELEASE_READY and not job.is_trial and priced_quote:
