@@ -1320,3 +1320,66 @@ def test_non_fail_statuses_do_not_emit_missing_priority_time_or_quantity_flags()
         ]
     })
     assert result["_review_reasons"] == []
+
+
+def test_http_json_numbers_are_decimal_at_ingress_but_direct_float_is_rejected(monkeypatch):
+    import asyncio
+    from decimal import Decimal
+
+    async def scenario():
+        secret = "test-webhook-secret-with-more-than-32-characters"
+        monkeypatch.setattr(main, "WEBHOOK_SECRET", secret)
+        captured = []
+
+        async def capture(job):
+            captured.append(job)
+
+        monkeypatch.setattr(main, "execute_pipeline", capture)
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/v1/process-job",
+                content=b'{"job_id":"fd_http_decimal01","hourly_rate":65.5}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Webhook-Secret": secret,
+                    "X-Idempotency-Key": "fd_http_decimal01",
+                },
+            )
+        assert response.status_code == 202, response.text
+        assert len(captured) == 1
+        assert isinstance(captured[0].hourly_rate, Decimal)
+        assert captured[0].hourly_rate == Decimal("65.50")
+        with pytest.raises(ValidationError):
+            main.ProcessJobRequest(job_id="fd_direct_float01", hourly_rate=65.5)
+
+    asyncio.run(scenario())
+
+
+def test_http_json_ingress_rejects_nonfinite_and_malformed_json(monkeypatch):
+    import asyncio
+
+    async def scenario():
+        secret = "test-webhook-secret-with-more-than-32-characters"
+        monkeypatch.setattr(main, "WEBHOOK_SECRET", secret)
+        transport = httpx.ASGITransport(app=main.app)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Webhook-Secret": secret,
+            "X-Idempotency-Key": "fd_http_invalid01",
+        }
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            nonfinite = await client.post(
+                "/api/v1/process-job",
+                content=b'{"job_id":"fd_http_invalid01","hourly_rate":NaN}',
+                headers=headers,
+            )
+            malformed = await client.post(
+                "/api/v1/process-job",
+                content=b'{"job_id":"fd_http_invalid01","hourly_rate":',
+                headers=headers,
+            )
+        assert nonfinite.status_code == 400
+        assert malformed.status_code == 400
+
+    asyncio.run(scenario())

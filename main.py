@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from app.engine.money import decimal_value, line_total, q2, serialize_money
-from fastapi import FastAPI, BackgroundTasks, Header, HTTPException
+from fastapi import FastAPI, BackgroundTasks, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from typing import Literal
 from pydantic import (BaseModel, Field, ConfigDict, StrictBool, StrictInt, StrictStr, ValidationError, field_validator)
@@ -1059,7 +1059,15 @@ def apply_customer_rate_cards(
                     matches = list(phrase_hits.values())
             unique = {str(row.get("canonical_sku")): row for row in matches if not row.get("_ambiguous")}
             if len(unique) != 1 or any(row.get("_ambiguous") for row in matches) or qty <= 0:
-                material.update({"is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None, "part_code": "UNMAPPED"})
+                if not unique and not any(row.get("_ambiguous") for row in matches):
+                    reason = f"UNPRICED_DEFECT_RATE_MISSING: {raw_code or (desc_candidates[0] if desc_candidates else 'UNKNOWN_SKU')}"
+                else:
+                    reason = f"AMBIGUOUS_RATE_CARD_SKU_MATCH: {raw_code or (desc_candidates[0] if desc_candidates else 'UNKNOWN_SKU')}"
+                review_reasons.append(f"Door {door.get('door_id')}: {reason}")
+                material.update({
+                    "is_unmapped": True, "unit_cost_gbp": None, "line_total_gbp": None,
+                    "part_code": "UNMAPPED", "review_reason": reason,
+                })
                 door_unmapped = True
                 continue
             row = next(iter(unique.values()))
@@ -4716,6 +4724,70 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 alias_mappings=alias_rows,
                 contractor_sku_overrides=override_rows,
             )
+            from app.engine.rate_card import (
+                RateCardMetadataError, verify_rate_card_metadata,
+                replacement_fail_closed_holds, qs_remedial_outlier_advisories,
+            )
+            rate_card_provenance = {"rate_card_provenance_status": "UNVERSIONED_LEGACY"}
+            active_rate_card = None
+            rate_card_hold = None
+            rate_card_advisory_warnings = []
+            metadata_payload = next(
+                (row.get("_rate_card_payload") for row in customer_rate_rows
+                 if isinstance(row, dict) and isinstance(row.get("_rate_card_payload"), dict)),
+                None,
+            )
+            try:
+                rate_card_provenance, active_rate_card = verify_rate_card_metadata(
+                    customer_rate_rows, metadata_payload
+                )
+            except RateCardMetadataError as exc:
+                rate_card_hold = exc.code
+                rate_card_provenance = {
+                    "rate_card_provenance_status": "INVALID",
+                    "rate_card_hold_reason": exc.code,
+                }
+                proc_warnings.append(f"HOLD: {exc.code}")
+            if rate_card_provenance["rate_card_provenance_status"] == "UNVERSIONED_LEGACY":
+                rate_card_advisory_warnings.append({
+                    "code": "RATE_CARD_UNVERSIONED_LEGACY",
+                    "message": "Legacy rate rows have no versioned canonical payload; metadata backfill is pending.",
+                })
+            if rate_card_hold:
+                customer_pricing["ready"] = False
+                customer_pricing["release_state"] = "QUOTE_BLOCKED"
+                for door in failed_doors:
+                    door["is_unmapped"] = True
+                    door["total_parts_gbp"] = None
+                    for material in (door.get("materials") or []):
+                        if isinstance(material, dict):
+                            material.update({
+                                "unit_cost_gbp": None, "line_total_gbp": None,
+                                "is_unmapped": True, "part_code": "UNMAPPED",
+                                "review_reason": f"HOLD: {rate_card_hold}",
+                            })
+            elif active_rate_card is not None:
+                replacement_holds = replacement_fail_closed_holds(failed_doors, active_rate_card)
+                held_door_ids = {hold["door_id"] for hold in replacement_holds}
+                for hold in replacement_holds:
+                    proc_warnings.append(f"HOLD: {hold['code']}: {hold['door_id']}")
+                for door in failed_doors:
+                    if str(door.get("door_id") or "Unknown") in held_door_ids:
+                        door["is_unmapped"] = True
+                        door["total_parts_gbp"] = None
+                        for material in (door.get("materials") or []):
+                            if isinstance(material, dict):
+                                material.update({
+                                    "unit_cost_gbp": None, "line_total_gbp": None,
+                                    "is_unmapped": True,
+                                    "review_reason": "HOLD: replacement pricing review required",
+                                })
+                if replacement_holds:
+                    customer_pricing["ready"] = False
+                    customer_pricing["release_state"] = "QUOTE_BLOCKED"
+                rate_card_advisory_warnings.extend(
+                    qs_remedial_outlier_advisories(failed_doors, active_rate_card)
+                )
             pricing_rates_source = "profile_confirmed" if confirmed_profile else "missing"
 
             stage = "PARSE_EMAIL_RATES"
@@ -4958,6 +5030,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "vat_mode": commercial.get("vat_mode"),
                 "cis_mentioned": job.cis_mentioned,
                 "email_rate_suggestions": commercial.get("email_rate_suggestions", {}),
+                "rate_card_provenance_status": rate_card_provenance.get("rate_card_provenance_status"),
+                "rate_card_id": rate_card_provenance.get("rate_card_id"),
+                "rate_card_version": rate_card_provenance.get("rate_card_version"),
+                "rate_card_hash": rate_card_provenance.get("rate_card_hash"),
+                "advisory_warnings": rate_card_advisory_warnings,
             }
             if eligible_for_priced_pack:
                 b_info["quote_totals"] = priced_quote
@@ -5181,6 +5258,11 @@ async def _execute_pipeline_core(job: ProcessJobRequest, delivery_state: dict | 
                 "xray_passed": bool(xray_result.get("integrity_pass")) if xray_result else False,
                 "priced_pack_ready": bool(release_state == RELEASE_READY and not job.is_trial and priced_quote),
                 "pricing_rates_source": pricing_rates_source,
+                "rate_card_provenance_status": rate_card_provenance.get("rate_card_provenance_status"),
+                "rate_card_id": rate_card_provenance.get("rate_card_id"),
+                "rate_card_version": rate_card_provenance.get("rate_card_version"),
+                "rate_card_hash": rate_card_provenance.get("rate_card_hash"),
+                "advisory_warnings": rate_card_advisory_warnings,
                 **completion_contract,
             }
             if release_state == RELEASE_READY and not job.is_trial and priced_quote:
@@ -5579,9 +5661,13 @@ def healthz():
     return JSONResponse(status_code=200 if ready else 503, content=payload)
 
 
+def _reject_nonfinite_json_constant(value: str):
+    raise ValueError(f"Non-finite JSON number is forbidden: {value}")
+
+
 @app.post("/api/v1/process-job", status_code=202)
 async def start_job(
-    job: ProcessJobRequest,
+    request: Request,
     bg: BackgroundTasks,
     x_webhook_secret: str = Header(None),
     x_idempotency_key: str = Header(None),
@@ -5590,6 +5676,24 @@ async def start_job(
         raise HTTPException(status_code=500, detail="Server webhook secret misconfigured")
     if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret.strip(), WEBHOOK_SECRET):
         raise HTTPException(status_code=401, detail="Invalid secret")
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Content-Type must be application/json")
+    raw_body = await request.body()
+    try:
+        payload = json.loads(
+            raw_body,
+            parse_float=Decimal,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Malformed or non-finite JSON body") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="JSON body must be an object")
+    try:
+        job = ProcessJobRequest.model_validate(payload)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid process-job payload") from None
     if not x_idempotency_key or not hmac.compare_digest(x_idempotency_key.strip(), job.job_id):
         raise HTTPException(status_code=400, detail="Missing or mismatched idempotency key")
     bg.add_task(execute_pipeline, job)
