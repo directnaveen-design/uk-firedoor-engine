@@ -218,12 +218,12 @@ async def requote(request: Request, payload: RequoteRequest,
             mat["unit_labour_mins"] = rrow.get("labour_minutes")
             mat["description"] = rrow.get("description") or mat.get("part_needed") or sku
             mat["unit"] = rrow.get("unit") or mat.get("unit")
-            if rrow.get("pack_rule") is not None:
-                mat["pack_rule"] = rrow.get("pack_rule")
-            if rrow.get("pack_size") is not None:
-                mat["pack_size"] = rrow.get("pack_size")
-            if rrow.get("allow_zero_rate") is True:
-                mat["allow_zero_rate"] = True
+            # The database row is authoritative, including explicit False and NULL.
+            # Overwrite saved extraction metadata so stale caller/snapshot values cannot
+            # survive a re-quote; missing pack metadata remains missing and fails closed.
+            mat["pack_rule"] = rrow.get("pack_rule")
+            mat["pack_size"] = rrow.get("pack_size")
+            mat["allow_zero_rate"] = rrow.get("allow_zero_rate")
             try:
                 qty_val = int(mat.get("qty") or 0)
                 mins_val = int(rrow.get("labour_minutes") or 0)
