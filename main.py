@@ -1314,11 +1314,8 @@ def build_priced_quote(failed_doors: list[dict], commercial: dict) -> dict | Non
         return None
     if commercial.get("vat_mode_conflict"):
         return None
-        return None
     from app.engine.validation_requote import is_explicit_site_fee
     if not is_explicit_site_fee(site_fee):
-        return None
-    if commercial.get("vat_mode_conflict") or commercial.get("vat_mode_conflict") is True:
         return None
     quote = calculate_quote({
         "vat_treatment": vat_treatment,
