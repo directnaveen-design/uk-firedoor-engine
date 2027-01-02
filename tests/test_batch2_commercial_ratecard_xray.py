@@ -34,7 +34,7 @@ def _rate_row(
     rate: str = "12.50",
     minutes: int = 15,
     aliases: list[str] | None = None,
-    pack_rule: str | None = None,
+    pack_rule: str | None = "UNIT",
     pack_size: int | None = None,
     allow_zero_rate: bool = False,
 ) -> dict:

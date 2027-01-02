@@ -93,7 +93,7 @@ def test_fetch_customer_rate_card_schema_fallbacks_and_vat_mode(monkeypatch):
             return await main.fetch_customer_rate_card(client, cust)
 
     rows, profile = asyncio.run(run())
-    assert len(rows) == 1 and rows[0]["canonical_sku"] == "CLOSER_OH_EN3"
+    assert rows == [], "Missing pack columns must fail closed rather than return unpriced legacy rows"
     assert profile is not None and profile["vat_treatment"] == "standard"
     assert any("pack_rule" in s for s in seen_selects)
     assert any("vat_treatment" in s for s in seen_selects)

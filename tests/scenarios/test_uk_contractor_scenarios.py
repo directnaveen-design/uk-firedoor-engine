@@ -881,7 +881,7 @@ def test_s05b_calculate_quote_and_ready_xlsx_exact_decimal_boundaries(tmp_path):
         "doors": [{
             "door_id": "FD-01",
             "labour_mins": 1,
-            "materials": [{"part_code": "SEAL_INTUM", "qty": 1, "unit_cost_gbp": "10.01"}],
+            "materials": [{"part_code": "SEAL_INTUM", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "10.01"}],
         }],
     })
     assert q0["status"] == "REQUOTE_READY"
@@ -900,7 +900,7 @@ def test_s05b_calculate_quote_and_ready_xlsx_exact_decimal_boundaries(tmp_path):
         "doors": [{
             "door_id": "FD-01",
             "labour_mins": 1,  # 1 * 1.50 / 60 = 0.025 -> £0.03
-            "materials": [{"part_code": "SCREW_PK", "qty": 1, "unit_cost_gbp": "0.05"}],
+            "materials": [{"part_code": "SCREW_PK", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "0.05"}],
         }],
     })
     assert q_half["labour_gbp"] == "0.03"
@@ -913,7 +913,7 @@ def test_s05b_calculate_quote_and_ready_xlsx_exact_decimal_boundaries(tmp_path):
         "doors": [{
             "door_id": "FD-01",
             "labour_mins": 3,  # 3 * 57.50 / 60 = 2.875 -> £2.88
-            "materials": [{"part_code": "HINGE_GD13", "qty": 1, "unit_cost_gbp": "10.01"}],
+            "materials": [{"part_code": "HINGE_GD13", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "10.01"}],
         }],
     })
     assert q100["status"] == "REQUOTE_READY"
@@ -1014,7 +1014,7 @@ def test_s05d_standard_vat_with_cis_mentioned_never_emits_contradictory_drc_text
         "doors": [{
             "door_id": "FD-01",
             "labour_mins": 60,
-            "materials": [{"part_code": "CLOSER_OH_EN3", "qty": 1, "unit_cost_gbp": "40.00"}],
+            "materials": [{"part_code": "CLOSER_OH_EN3", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "40.00"}],
         }],
     })
     assert Decimal(quote["vat_gbp"]) > Decimal("0.00")

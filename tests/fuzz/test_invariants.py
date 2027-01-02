@@ -1423,7 +1423,7 @@ def test_targeted_generator_formula_injection_and_currency_leakage(mode: str, tm
         quote = calculate_quote({
             "rates": {"labour_rate_gbp": "60.00", "material_markup": "0.15", "vat_rate": "0.20", "site_fee_gbp": "0.00"},
             "vat_treatment": "standard",
-            "doors": [{"door_id": d["door_id"], "labour_mins": 30, "materials": [{"part_code": "S1", "qty": 1, "unit_cost_gbp": "10.00"}]} for d in doors],
+            "doors": [{"door_id": d["door_id"], "labour_mins": 30, "materials": [{"part_code": "S1", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "10.00"}]} for d in doors],
         })
         items = [{
             "door_uid": d["door_uid"], "door_id": d["door_id"], "part_code": "S1",

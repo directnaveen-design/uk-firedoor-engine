@@ -108,6 +108,7 @@ def test_001_clean_40_door_survey_exact_counts_and_quote_totals():
                 {
                     "part_code": "CLOSER_OH_EN3",
                     "qty": 1,
+                    "pack_rule": "UNIT",
                     "unit_cost_gbp": "68.00",
                 }
             ],
@@ -454,7 +455,7 @@ def test_013_repeat_run_is_deterministic_for_business_content_and_totals():
                 "door_id": "DET-001",
                 "labour_mins": 30,
                 "materials": [
-                    {"part_code": "DROP_SEAL_915", "qty": 2, "unit_cost_gbp": "48.00"}
+                    {"part_code": "DROP_SEAL_915", "qty": 2, "pack_rule": "UNIT", "unit_cost_gbp": "48.00"}
                 ],
             }
         ],
@@ -655,9 +656,9 @@ def test_015_backup_snapshot_recovers_exact_profile_version_and_pricing_basis():
 def test_calculate_quote_allows_omitted_site_fee_and_reconciles_decimal_pennies():
     materials = [
         {"part_code": "CLOSER_OH_EN3", "qty": 1,
-         "unit_cost_gbp": "68.00"},
+         "pack_rule": "UNIT", "unit_cost_gbp": "68.00"},
         {"part_code": "DROP_SEAL_915", "qty": 2,
-         "unit_cost_gbp": "48.00"},
+         "pack_rule": "UNIT", "unit_cost_gbp": "48.00"},
     ]
     held_none = calculate_quote({
         "vat_treatment": "standard",
@@ -718,10 +719,10 @@ def test_priced_workbook_live_formulas_match_pdf_totals_to_the_penny(tmp_path):
         "materials": [
             {"part_code": "CLOSER_OH_EN3", "part_needed": "Customer-confirmed overhead closer",
              "unit": "Each", "qty": 1,
-             "unit_cost_gbp": "68.00", "is_unmapped": False},
+             "unit_cost_gbp": "68.00", "pack_rule": "UNIT", "is_unmapped": False},
             {"part_code": "DROP_SEAL_915", "part_needed": "Customer-confirmed drop seal",
              "unit": "Each", "qty": 2,
-             "unit_cost_gbp": "48.00", "is_unmapped": False},
+             "unit_cost_gbp": "48.00", "pack_rule": "UNIT", "is_unmapped": False},
         ],
     }]
     quote = calculate_quote({
