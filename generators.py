@@ -1,6 +1,5 @@
 
 import json
-import math
 import os
 import re
 import zipfile
@@ -26,6 +25,7 @@ from reportlab.graphics.shapes import Drawing
 from reportlab.graphics import renderPDF
 from reportlab.lib.utils import simpleSplit
 from catalog import CATALOG_VERSION, LAST_VERIFIED_DATE
+from app.engine.money import decimal_value, q2
 
 # Register bundled DejaVuSans TrueType fonts for full UK/technical Unicode (£ ≥ ≤ ± – • ▪).
 _FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
@@ -224,9 +224,9 @@ def _is_ready_deliverable(building_info: dict) -> bool:
     if totals.get("status") not in (None, "REQUOTE_READY"):
         return False
     try:
-        net = Decimal(str(totals["net_total_gbp"]))
-        vat = Decimal(str(totals["vat_total_gbp"]))
-        gross = Decimal(str(totals["gross_total_gbp"]))
+        net = q2(totals["net_total_gbp"], "net_total")
+        vat = q2(totals["vat_total_gbp"], "vat_total")
+        gross = q2(totals["gross_total_gbp"], "gross_total")
         if not (net.is_finite() and vat.is_finite() and gross.is_finite()):
             return False
         if net < 0 or vat < 0 or gross < 0:
@@ -343,9 +343,9 @@ def generate_plain_text_email_draft(
         "",
     ]
     if is_ready and totals is not None:
-        net_d = Decimal(str(totals["net_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        vat_d = Decimal(str(totals["vat_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        gross_d = Decimal(str(totals["gross_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        net_d = q2(totals["net_total_gbp"], "email_net_total")
+        vat_d = q2(totals["vat_total_gbp"], "email_vat_total")
+        gross_d = q2(totals["gross_total_gbp"], "email_gross_total")
         vat_mode = str(totals.get("vat_treatment") or building_info.get("vat_treatment") or "standard").lower()
         lines.extend([
             "Status: READY FOR CONTRACTOR QS REVIEW",
@@ -354,7 +354,7 @@ def generate_plain_text_email_draft(
             f"Total Payable: £{gross_d:,.2f}",
         ])
         if vat_mode == "drc_20":
-            ind_d = Decimal(str(totals.get("indicative_drc_vat_gbp", "0.00"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            ind_d = q2(totals.get("indicative_drc_vat_gbp", "0.00"), "email_indicative_drc_vat")
             lines.append(DRC_SECTION_55A_TEXT)
             lines.append(f"Indicative 20% Reverse-Charge VAT: £{ind_d:,.2f}")
     elif is_no_remedials:
@@ -384,11 +384,12 @@ def clean_contractor_name(raw_name: str, client_company: str = "") -> str:
     return s
 
 
-def _safe_float(val, default: float | None = 0.0) -> float | None:
+def _safe_decimal(val, default: Decimal | None = Decimal("0.00")) -> Decimal | None:
+    if val is None or isinstance(val, float):
+        return default
     try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except (ValueError, TypeError):
+        return decimal_value(val, "commercial_input")
+    except (TypeError, ValueError):
         return default
 
 
@@ -410,11 +411,11 @@ def _safe_int(val, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     try:
-        f = float(val)
-        if not math.isfinite(f):
+        dec = Decimal(str(val))
+        if not dec.is_finite():
             return default
-        return int(round(f))
-    except (ValueError, TypeError):
+        return int(dec.to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, TypeError):
         return default
 
 
@@ -422,11 +423,11 @@ def _parse_strict_qty(val) -> tuple[int | None, bool]:
     if val is None or isinstance(val, bool):
         return None, True
     try:
-        f = float(val)
-        if not math.isfinite(f) or f <= 0 or not f.is_integer():
+        dec = Decimal(str(val))
+        if not dec.is_finite() or dec <= 0 or dec != dec.to_integral_value():
             return None, True
-        return int(f), False
-    except (ValueError, TypeError):
+        return int(dec), False
+    except (InvalidOperation, ValueError, TypeError):
         return None, True
 
 
@@ -480,7 +481,8 @@ def get_door_materials(d: dict) -> list[dict]:
                 or "MANUAL TRADE QUOTE" in raw_name.upper()
             )
             qty, bad_qty = _parse_strict_qty(m.get("qty"))
-            unit_cost = _safe_float(m.get("unit_cost_gbp", 0.0), 0.0)
+            unit_cost_raw = _safe_decimal(m.get("unit_cost_gbp", "0.00"), Decimal("0.00"))
+            unit_cost = q2(unit_cost_raw, "material_unit_cost") if unit_cost_raw is not None else None
             if bad_qty or qty is None:
                 is_unm = True
                 qty = None
@@ -515,7 +517,8 @@ def get_door_materials(d: dict) -> list[dict]:
         or "MANUAL TRADE QUOTE" in part_name.upper()
     )
     qty, bad_qty = _parse_strict_qty(d.get("qty"))
-    unit_cost = _safe_float(d.get("unit_cost_gbp", 0.0), 0.0)
+    unit_cost_raw = _safe_decimal(d.get("unit_cost_gbp", "0.00"), Decimal("0.00"))
+    unit_cost = q2(unit_cost_raw, "material_unit_cost") if unit_cost_raw is not None else None
     if bad_qty or qty is None:
         is_unm = True
         qty = None
@@ -790,7 +793,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         mats = get_door_materials(d)
         if len(mats) == 0:
             mat_display = safe_excel_text(d.get("materials_summary") or d.get("part_needed"), "Labour Only / No Additional Parts")
-            unit_display = 0.0
+            unit_display = Decimal("0.00")
         elif len(mats) == 1:
             mat_display = safe_excel_text(mats[0]["part_needed"], UNMAPPED_LABEL)
             # Dynamic formula so manual price edits in Material_Breakdown flow back here automatically
@@ -846,7 +849,7 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
                 cell.font = reg_font
             cell.border = border
             cell.alignment = Alignment(vertical="center", wrap_text=True)
-            if c_idx == 8 and (isinstance(val, (int, float)) or str(val).startswith("=")):
+            if c_idx == 8 and (isinstance(val, (int, float, Decimal)) or str(val).startswith("=")):
                 cell.number_format = GBP_FMT
             if c_idx == 9:
                 cell.number_format = GBP_FMT
@@ -990,10 +993,12 @@ def generate_excel_pack(building_info: dict, doors: list, output_path: str):
         ws_q[col].font = white_bold
         ws_q[col].border = border
 
-    hourly_rate = _safe_float(building_info.get("hourly_rate"), None)
-    material_markup = _safe_float(building_info.get("material_markup"), None)
-    vat_rate = _safe_float(building_info.get("vat_rate"), None)
-    site_fee = _safe_float(building_info.get("site_fee"), 0.0)
+    hourly_raw = _safe_decimal(building_info.get("hourly_rate"), None)
+    hourly_rate = q2(hourly_raw, "hourly_rate") if hourly_raw is not None else None
+    material_markup = _safe_decimal(building_info.get("material_markup"), None)
+    vat_rate = _safe_decimal(building_info.get("vat_rate"), None)
+    site_fee_raw = _safe_decimal(building_info.get("site_fee"), Decimal("0.00"))
+    site_fee = q2(site_fee_raw, "site_fee") if site_fee_raw is not None else None
 
     quote_rows = [
         ("Joiner Hourly Rate (\u00a3/hr)", hourly_rate, GBP_FMT, True),
@@ -1233,7 +1238,7 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
         for m in get_door_materials(d):
             if m["is_unmapped"] or m["unit_cost_gbp"] <= 0:
                 unmapped_count += 1
-    total_labour_hrs = round(total_labour_mins / 60.0, 2)
+    total_labour_hrs = q2(Decimal(total_labour_mins) / Decimal("60"), "total_labour_hours")
 
     needs_review = _parse_bool(building_info.get("needs_review", False)) or unmapped_count > 0
     review_reasons = building_info.get("review_reasons") or []
@@ -1451,9 +1456,9 @@ def generate_prework_pdf(building_info: dict, doors: list, output_path: str, cli
         quote_totals.get(key) not in (None, "") for key in ("net_total_gbp", "vat_total_gbp", "gross_total_gbp")
     ):
         try:
-            net_total = Decimal(str(quote_totals["net_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            vat_total = Decimal(str(quote_totals["vat_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            gross_total = Decimal(str(quote_totals["gross_total_gbp"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            net_total = q2(quote_totals["net_total_gbp"], "prework_net_total")
+            vat_total = q2(quote_totals["vat_total_gbp"], "prework_vat_total")
+            gross_total = q2(quote_totals["gross_total_gbp"], "prework_gross_total")
             if all(value.is_finite() and value >= 0 for value in (net_total, vat_total, gross_total)) and net_total + vat_total == gross_total:
                 elements.extend([
                     Spacer(1, 8),
@@ -1552,7 +1557,7 @@ class _QRBlock(Flowable):
 
 
 def _r2(val: Decimal) -> Decimal:
-    return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return q2(val, "generator_money")
 
 
 def _safe_page_sort_key(raw_page) -> int:
@@ -1587,13 +1592,12 @@ def _strict_nonneg_decimal(raw, label: str) -> Decimal:
     if raw is None or isinstance(raw, bool) or str(raw).strip() == "":
         raise ValueError(f"Missing required numeric field: {label}")
     try:
-        dec = Decimal(str(raw).strip())
+        dec = decimal_value(raw, label)
     except (InvalidOperation, ValueError, TypeError) as exc:
         raise ValueError(f"Invalid numeric field {label}: {raw!r}") from exc
-    if not dec.is_finite() or dec < 0:
+    if dec < 0:
         raise ValueError(f"Negative or non-finite field {label}: {raw!r}")
     return dec
-
 
 def _is_invalid_qty(raw) -> bool:
     if raw is None or isinstance(raw, bool):
@@ -2555,14 +2559,14 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
     flow.append(Spacer(1, 6))
 
     if is_ready and totals is not None:
-        net_d = _r2(Decimal(str(totals.get("net_total_gbp", "0.00"))))
-        vat_d = _r2(Decimal(str(totals.get("vat_total_gbp", "0.00"))))
-        gross_d = _r2(Decimal(str(totals.get("gross_total_gbp", "0.00"))))
-        lab_d = _r2(Decimal(str(totals.get("labour_gbp", "0.00"))))
-        mat_base_d = _r2(Decimal(str(totals.get("material_base_gbp", "0.00"))))
-        mat_mk_d = _r2(Decimal(str(totals.get("material_markup_gbp", "0.00"))))
-        mat_tot_d = _r2(Decimal(str(totals.get("material_total_gbp", "0.00"))))
-        sf_d = _r2(Decimal(str(totals.get("site_fee_gbp", "0.00"))))
+        net_d = q2(totals.get("net_total_gbp", "0.00"), "pdf_net_total")
+        vat_d = q2(totals.get("vat_total_gbp", "0.00"), "pdf_vat_total")
+        gross_d = q2(totals.get("gross_total_gbp", "0.00"), "pdf_gross_total")
+        lab_d = q2(totals.get("labour_gbp", "0.00"), "pdf_labour_total")
+        mat_base_d = q2(totals.get("material_base_gbp", "0.00"), "pdf_material_base")
+        mat_mk_d = q2(totals.get("material_markup_gbp", "0.00"), "pdf_material_markup")
+        mat_tot_d = q2(totals.get("material_total_gbp", "0.00"), "pdf_material_total")
+        sf_d = q2(totals.get("site_fee_gbp", "0.00"), "pdf_site_fee")
         vat_mode = str(totals.get("vat_treatment") or building_info.get("vat_treatment") or "standard").lower()
         show_markup = bool(totals.get("client_show_markup", building_info.get("client_show_markup", False)))
         cs_rows = [[Paragraph("<b>Commercial Summary</b>", head), Paragraph("<b>Amount (£)</b>", head)]]
@@ -2578,7 +2582,7 @@ def generate_client_tender_pack_pdf(building_info: dict, output_path: str):
             [Paragraph("<b>Total Payable</b>", body_cell), Paragraph(f"<b>£{gross_d:,.2f}</b>", body_cell)],
         ])
         if vat_mode == "drc_20":
-            ind_d = _r2(Decimal(str(totals.get("indicative_drc_vat_gbp", "0.00"))))
+            ind_d = q2(totals.get("indicative_drc_vat_gbp", "0.00"), "pdf_indicative_drc_vat")
             cs_rows.append([Paragraph("Indicative 20% Reverse-Charge VAT (Section 55A)", body_cell), Paragraph(f"£{ind_d:,.2f}", body_cell)])
         cs_tbl = Table(cs_rows, colWidths=[290, 120])
         cs_tbl.setStyle(TableStyle([
