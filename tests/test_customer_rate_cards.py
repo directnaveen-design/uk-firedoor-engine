@@ -16,7 +16,7 @@ def _row(customer_id=CUSTOMER_A, sku="HINGE_GRADE13_EACH", rate="7.25", minutes=
     return {"customer_id": customer_id, "canonical_sku": sku,
             "match_aliases": ["hinge grade 13", "grade 13 hinge"],
             "description": "Customer-confirmed Grade 13 hinge", "unit": "Each",
-            "unit_material_rate_gbp": rate, "labour_minutes": minutes,
+            "unit_material_rate_gbp": rate, "labour_minutes": minutes, "pack_rule": "UNIT",
             "active": True, "confirmed_at": "2026-12-26T10:00:00Z"}
 
 

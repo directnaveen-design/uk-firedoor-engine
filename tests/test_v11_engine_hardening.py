@@ -54,7 +54,7 @@ def test_unmapped_holds_and_prompt_injection_is_not_pricing():
     held = calculate_quote(payload)
     assert held["status"]=="HOLD_UNMAPPED"
     assert held["quote_blocked"] is True
-    payload["doors"][0]["materials"][0].update({"part_code":"SEAL","is_unmapped":False,"unit_cost_gbp":"10.005"})
+    payload["doors"][0]["materials"][0].update({"part_code":"SEAL","is_unmapped":False,"pack_rule":"UNIT","unit_cost_gbp":"10.005"})
     missing_qty = calculate_quote(payload)
     assert missing_qty["status"] == "HOLD_UNMAPPED"
     assert missing_qty["quote_blocked"] is True
@@ -72,7 +72,7 @@ def test_invalid_rates_rejected(rate):
 
 def test_quote_is_deterministic_and_exclusions_and_overrides():
     payload={"vat_treatment":"standard","rates":{"labour_rate_gbp":"60","material_markup":"0.1","vat_rate":"0.2","site_fee_gbp":"5"},
-             "doors":[{"door_id":"D1","labour_mins":30,"materials":[{"part_code":"S1","qty":2,"unit_cost_gbp":"10"}]}]}
+             "doors":[{"door_id":"D1","labour_mins":30,"materials":[{"part_code":"S1","qty":2,"pack_rule":"UNIT","unit_cost_gbp":"10"}]}]}
     a=calculate_quote(payload,{"contractor_sku_overrides":{"S1":"NEW"}})
     b=calculate_quote(payload,{"contractor_sku_overrides":{"S1":"NEW"}})
     assert a==b and a["material_lines"][0]["part_code"]=="NEW"

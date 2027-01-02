@@ -25,6 +25,7 @@ def _rate_row(
         "unit": unit,
         "unit_material_rate_gbp": rate,
         "labour_minutes": minutes,
+        "pack_rule": "UNIT",
         "match_aliases": aliases if aliases is not None else [],
         "active": active,
         "confirmed_at": confirmed_at,

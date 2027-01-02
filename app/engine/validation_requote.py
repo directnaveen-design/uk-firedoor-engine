@@ -280,7 +280,10 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                 }
             # Support CEIL_PACK material billing qty vs labour install qty strictly validated via Decimal.
             pack_rule_raw = str(material.get("pack_rule") or "").strip().upper()
-            pack_rule = pack_rule_raw or ("ADJUSTMENT" if code.upper() == "LABOUR_EASE_ADJUST" else "UNIT")
+            if not pack_rule_raw:
+                return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
+                        "reason": "Rate-card pack_rule is missing; manual specification review is required"}
+            pack_rule = pack_rule_raw
             pack_size_raw = material.get("pack_size")
             pack_size_val: int | None = None
             if pack_rule == "CEIL_PACK" or ("PACK" in pack_rule_raw and pack_rule_raw != "PACK_EXEMPT"):
@@ -306,15 +309,18 @@ def calculate_quote(payload: dict, adjustments: dict | None = None) -> dict:
                         "reason": "Material billing quantity is invalid or negative; manual specification review is required",
                     }
             elif pack_rule == "CEIL_PACK":
-                mat_qty = int(math.ceil(qty / pack_size_val))
+                mat_qty = (qty + pack_size_val - 1) // pack_size_val
                 if mat_qty < 1:
                     return {
                         "status": "HOLD_UNMAPPED",
                         "quote_blocked": True,
                         "reason": "Computed CEIL_PACK billing quantity is invalid; manual specification review is required",
                     }
-            else:
+            elif pack_rule in {"UNIT", "PACK_EXEMPT", "ADJUSTMENT"}:
                 mat_qty = qty
+            else:
+                return {"status": "HOLD_UNMAPPED", "quote_blocked": True,
+                        "reason": f"Unsupported pack_rule '{pack_rule}'; manual review is required"}
             if material.get("lab_install_qty") is not None:
                 lab_qty = _strict_int(material.get("lab_install_qty"), minimum=0)
                 if lab_qty is None:

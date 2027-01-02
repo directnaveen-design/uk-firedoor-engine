@@ -92,7 +92,7 @@ def test_ready_drc_20_show_markup_yes_with_numeric_site_fee(tmp_path):
         "vat_treatment": "drc_20",
         "cis_mentioned": True,
         "client_show_markup": True,
-        "doors": [{"door_id": "FD-01", "labour_mins": 60, "materials": [{"part_code": "CLOSER_OH_EN3", "qty": 1, "unit_cost_gbp": "80.00"}]}],
+        "doors": [{"door_id": "FD-01", "labour_mins": 60, "materials": [{"part_code": "CLOSER_OH_EN3", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "80.00"}]}],
     })
     assert quote["site_fee_gbp"] == "45.50"
     assert quote["vat_gbp"] == "0.00"
@@ -135,7 +135,7 @@ def test_ready_not_vat_registered_confirmed_zero_site_fee_numeric_b23(tmp_path):
     quote = calculate_quote({
         "rates": {"labour_rate_gbp": "50.00", "material_markup": "0.10", "vat_rate": "0.00", "site_fee_gbp": "CONFIRMED_ZERO"},
         "vat_treatment": "not_vat_registered",
-        "doors": [{"door_id": "FD-01", "labour_mins": 30, "materials": [{"part_code": "SIGN_1", "qty": 1, "unit_cost_gbp": "10.00"}]}],
+        "doors": [{"door_id": "FD-01", "labour_mins": 30, "materials": [{"part_code": "SIGN_1", "qty": 1, "pack_rule": "UNIT", "unit_cost_gbp": "10.00"}]}],
     })
     assert quote["vat_gbp"] == "0.00"
     assert quote["indicative_drc_vat_gbp"] == "0.00"
